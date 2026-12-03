@@ -9,6 +9,9 @@ testaudio/
 # Debug screenshots
 shot*.png
 
+# Local planning doc (not shipped)
+RELEASE_GOALS.md
+
 # Editors / OS
 .cache/
 .config/
