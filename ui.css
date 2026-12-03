@@ -100,3 +100,8 @@ button.transport {
   min-width: 36px;
   min-height: 36px;
 }
+
+button.mode-active {
+  background-color: alpha(#4f9cf7, 0.35);
+  border-color: #4f9cf7;
+}

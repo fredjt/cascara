@@ -29,6 +29,11 @@ double meta_duration_seconds(const char *path);                     /* -1 if unk
 
 typedef enum { PL_STOPPED, PL_PLAYING, PL_PAUSED } PlayerState;
 
+/* Repeat mode. Enum order matches MPRIS LoopStatus (None/Track/Playlist)
+ * so the D-Bus layer later maps with a one-line switch: off -> None,
+ * all -> Playlist, one -> Track. */
+typedef enum { REPEAT_OFF = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 } RepeatMode;
+
 typedef struct {
   GstElement *pipeline;   /* owned */
   GstElement *src;        /* borrowed from pipeline */
@@ -84,7 +89,18 @@ typedef struct {
   GtkWidget *volume_scale;
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
+  GtkWidget *repeat_button;
+  GtkWidget *repeat_icon;
+  GtkWidget *shuffle_button;
+  GtkWidget *shuffle_icon;
   GtkWidget *playlist_box;    /* GtkListBox */
+
+  RepeatMode repeat_mode;     /* off / all / one */
+  gboolean shuffle;           /* separate axis from repeat (MPRIS ShuffleStatus) */
+  guint *queue;               /* play-order permutation of track indices (owned) */
+  guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
+  gboolean queue_dirty;       /* set on add/remove/clear or shuffle toggle */
+
   guint tick_id;
 } AppWin;
 
@@ -290,6 +306,9 @@ static void update_now_playing(AppWin *w) {
   refresh_playlist_marks(w);
 }
 
+static void invalidate_queue(AppWin *w); /* defined with the repeat/shuffle code below */
+static int pick_next(AppWin *w);
+
 static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboolean play_first) {
   guint first_new = g_list_length(w->tracks);
   for (GList *l = paths; l; l = l->next) {
@@ -311,6 +330,7 @@ static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboo
     player_play(w);
     update_now_playing(w);
   }
+  invalidate_queue(w); /* the permutation no longer matches the list */
 }
 
 static void select_and_play(AppWin *w, guint index) {
@@ -334,9 +354,22 @@ static void select_and_play(AppWin *w, guint index) {
 static void advance(AppWin *w, int delta) {
   guint n = g_list_length(w->tracks);
   if (n == 0) return;
-  if (w->current == G_MAXUINT) w->current = 0;
-  w->current = (w->current + (guint)(delta < 0 ? n - (-delta) : delta)) % n;
-  select_and_play(w, w->current);
+  if (delta > 0) {
+    /* Forward: the same rules as auto-advance, so manual Next and
+     * end-of-stream always agree (shuffle queue, repeat modes). */
+    int next = pick_next(w);
+    if (next >= 0)
+      select_and_play(w, (guint)next);
+    else if (next == -2) /* repeat-one: re-play the current track */
+      select_and_play(w, w->current);
+    /* -1: end of list, repeat off — stay put */
+  } else {
+    /* Backward stays linear; shuffle queues are forward-only. */
+    if (w->current == G_MAXUINT) w->current = n - 1;
+    w->current = (w->current + (guint)(delta < 0 ? n - (-delta) : delta)) % n;
+    invalidate_queue(w);
+    select_and_play(w, w->current);
+  }
 }
 
 static void toggle_play_pause(AppWin *w) {
@@ -347,6 +380,163 @@ static void toggle_play_pause(AppWin *w) {
   else if (g_list_length(w->tracks) > 0)
     select_and_play(w, w->current == G_MAXUINT ? 0 : w->current);
   update_now_playing(w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Repeat / shuffle modes                                              */
+/* ------------------------------------------------------------------ */
+
+/* Settings live in a plain GKeyFile at $XDG_CONFIG_HOME/cascara/settings.ini.
+ * Not GSettings: that needs a stable app ID and a compiled schema install,
+ * and the app still uses the placeholder org.example.cascara. Migrate the
+ * two keys later if a real ID lands (RELEASE_GOALS §4). */
+static char *settings_path(void) {
+  const char *xdg = g_getenv("XDG_CONFIG_HOME");
+  if (xdg && xdg[0])
+    return g_build_filename(xdg, "cascara", "settings.ini", NULL);
+  return g_build_filename(g_get_user_config_dir(), "cascara", "settings.ini", NULL);
+}
+
+static void settings_load(AppWin *w) {
+  char *path = settings_path();
+  GKeyFile *kf = g_key_file_new();
+  if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    int rm = g_key_file_get_integer(kf, "playback", "repeat-mode", NULL);
+    if (rm >= REPEAT_OFF && rm <= REPEAT_ONE)
+      w->repeat_mode = rm;
+    w->shuffle = g_key_file_get_boolean(kf, "playback", "shuffle-enabled", NULL);
+  }
+  /* missing or corrupt file: keep the defaults */
+  g_key_file_free(kf);
+  g_free(path);
+}
+
+static void settings_save(AppWin *w) {
+  char *path = settings_path();
+  char *dir = g_path_get_dirname(path);
+  gboolean ok = (g_mkdir_with_parents(dir, 0755) >= 0)
+               || g_file_test(path, G_FILE_TEST_EXISTS);
+  g_free(dir);
+  if (!ok) { /* not fatal: the mode just won't persist */
+    g_free(path);
+    return;
+  }
+  GKeyFile *kf = g_key_file_new();
+  g_key_file_set_integer(kf, "playback", "repeat-mode", w->repeat_mode);
+  g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
+  char *data = g_key_file_to_data(kf, NULL, NULL);
+  if (data) {
+    g_file_set_contents(path, data, -1, NULL); /* best effort */
+    g_free(data);
+  }
+  g_key_file_free(kf);
+  g_free(path);
+}
+
+static void invalidate_queue(AppWin *w) { w->queue_dirty = TRUE; }
+
+/* Fisher–Yates permutation of the current playlist's indices, built with
+ * g_random_int_range. The current track (if still in the list) is pinned to
+ * the front so a rebuild never skips it. */
+static void build_queue(AppWin *w) {
+  guint n = g_list_length(w->tracks);
+  g_free(w->queue);
+  w->queue = NULL;
+  w->queue_len = w->queue_pos = 0;
+  w->queue_dirty = FALSE;
+  if (n == 0) return;
+
+  guint *q = g_new(guint, n);
+  for (guint i = 0; i < n; i++) q[i] = i;
+  for (guint i = n - 1; i > 0; i--) {
+    guint j = (guint)g_random_int_range(0, (int)(i + 1));
+    guint tmp = q[i]; q[i] = q[j]; q[j] = tmp;
+  }
+  if (w->current != G_MAXUINT && w->current < n) {
+    for (guint i = 0; i < n; i++)
+      if (q[i] == w->current) { q[i] = q[0]; q[0] = w->current; break; }
+  }
+  w->queue = q;
+  w->queue_len = n;
+  w->queue_pos = 0;
+}
+
+/* Pick the next track to play.
+ * Returns: index >= 0  -> play it
+ *          -1          -> stop (end of list, repeat off)
+ *          -2          -> replay the current track (repeat-one on EOS) */
+static int pick_next(AppWin *w) {
+  guint n = g_list_length(w->tracks);
+  if (n == 0) return -1;
+  if (w->current == G_MAXUINT || w->current >= n)
+    w->current = 0;
+
+  if (w->repeat_mode == REPEAT_ONE)
+    return -2; /* re-play the current track */
+
+  if (w->shuffle) {
+    gboolean exhausted = (w->queue_pos >= w->queue_len);
+    if (w->queue_dirty || exhausted)
+      build_queue(w); /* refillable: fresh permutation of the *current* list */
+    guint next = w->queue[w->queue_pos++];
+    /* Avoid immediate repetition when a redraw is possible. A rebuild
+     * pins the current track to the front, so an exhaustion landing on
+     * it would otherwise replay it at the cycle boundary: consume the
+     * pinned head instead (it was just played). */
+    if (next == w->current && n > 1) {
+      if (exhausted)
+        next = w->queue[w->queue_pos++];
+      else {
+        if (w->queue_dirty || w->queue_pos >= w->queue_len)
+          build_queue(w);
+        next = w->queue[w->queue_pos++];
+      }
+    }
+    return (int)next;
+  }
+
+  if (w->repeat_mode == REPEAT_ALL)
+    return (int)((w->current + 1) % n);
+  if (w->current + 1 < n)
+    return (int)(w->current + 1);
+  return -1; /* end of list, repeat off: today's stop behavior */
+}
+
+static void update_mode_buttons(AppWin *w) {
+  const char *icon;
+  switch (w->repeat_mode) {
+    case REPEAT_ALL: icon = "media-playlist-repeat-symbolic"; break;
+    case REPEAT_ONE: icon = "media-playlist-repeat-song-symbolic"; break;
+    default:         icon = NULL; break;
+  }
+  /* A NULL icon name leaves the image blank: an empty button means off. */
+  gtk_image_set_from_icon_name(GTK_IMAGE(w->repeat_icon), icon);
+  const char *tip = w->repeat_mode == REPEAT_ALL ? "Repeat: all (R)"
+                  : w->repeat_mode == REPEAT_ONE ? "Repeat: one (R)"
+                                                 : "Repeat: off (R)";
+  gtk_widget_set_tooltip_text(w->repeat_button, tip);
+
+  gtk_image_set_from_icon_name(GTK_IMAGE(w->shuffle_icon),
+                               "media-playlist-shuffle-symbolic");
+  if (w->shuffle)
+    gtk_widget_add_css_class(w->shuffle_button, "mode-active");
+  else
+    gtk_widget_remove_css_class(w->shuffle_button, "mode-active");
+  gtk_widget_set_tooltip_text(w->shuffle_button,
+                              w->shuffle ? "Shuffle: on (S)" : "Shuffle: off (S)");
+}
+
+static void cycle_repeat(AppWin *w) {
+  w->repeat_mode = (RepeatMode)((w->repeat_mode + 1) % 3);
+  settings_save(w);
+  update_mode_buttons(w);
+}
+
+static void toggle_shuffle(AppWin *w) {
+  w->shuffle = !w->shuffle;
+  invalidate_queue(w); /* on: rebuild from the current track; off: discard */
+  settings_save(w);
+  update_mode_buttons(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -371,14 +561,22 @@ static gboolean on_tick(gpointer user_data) {
 
   /* auto-advance when a track finished on its own */
   if (w->player.state == PL_STOPPED && w->player.eos) {
-    guint n = g_list_length(w->tracks);
-    if (n > 0 && w->current + 1 < n)
-      select_and_play(w, w->current + 1);
+    /* Consume the flag: this end-of-stream is handled exactly once, so a
+     * later mode change while stopped at the end cannot re-trigger it. */
+    w->player.eos = FALSE;
+    int next = pick_next(w);
+    if (next >= 0)
+      select_and_play(w, (guint)next);
+    else if (next == -2) /* repeat-one: re-play the current track */
+      select_and_play(w, w->current);
     else
-      update_now_playing(w); /* last track: stay put */
+      update_now_playing(w); /* end of list, repeat off: stay put */
   }
   return G_SOURCE_CONTINUE;
 }
+
+static void on_repeat_clicked(GtkButton *b, gpointer u) { (void)b; cycle_repeat(u); }
+static void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); }
 
 /* Seek when the slider moves away from the real position (click/drag/release). */
 static void on_seek_changed(GtkAdjustment *adj, gpointer user_data) {
@@ -478,6 +676,7 @@ static void on_remove_clicked(GtkButton *b, gpointer user_data) {
     w->current--;
   }
 
+  invalidate_queue(w);
   update_now_playing(w);
 }
 
@@ -500,6 +699,7 @@ static void on_clear_clicked(GtkButton *b, gpointer user_data) {
     c = next;
   }
   w->current = G_MAXUINT;
+  invalidate_queue(w);
   gtk_adjustment_set_value(w->pos_adj, 0);
   gtk_label_set_text(GTK_LABEL(w->time_label), "0:00");
   gtk_label_set_text(GTK_LABEL(w->total_label), "--:--");
@@ -607,8 +807,14 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
   AppWin *w = user_data;
   switch (keyval) {
     case GDK_KEY_space: toggle_play_pause(w); return TRUE;
-    case GDK_KEY_n: advance(w, 1); return TRUE;
-    case GDK_KEY_p: advance(w, -1); return TRUE;
+    case GDK_KEY_n:
+    case GDK_KEY_N: advance(w, 1); return TRUE;
+    case GDK_KEY_p:
+    case GDK_KEY_P: advance(w, -1); return TRUE;
+    case GDK_KEY_r:
+    case GDK_KEY_R: cycle_repeat(w); return TRUE;
+    case GDK_KEY_s:
+    case GDK_KEY_S: toggle_shuffle(w); return TRUE;
     default: return FALSE;
   }
 }
@@ -720,6 +926,20 @@ static void build_window(AppWin *w) {
   gtk_widget_set_tooltip_text(next_btn, "Next (N)");
   g_signal_connect(next_btn, "clicked", G_CALLBACK(on_next_clicked), w);
 
+  /* Repeat cycles off -> all -> one; the image is blank while off. */
+  w->repeat_icon = gtk_image_new_from_icon_name(NULL);
+  w->repeat_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->repeat_button), w->repeat_icon);
+  gtk_widget_add_css_class(w->repeat_button, "transport");
+  g_signal_connect(w->repeat_button, "clicked", G_CALLBACK(on_repeat_clicked), w);
+
+  /* Shuffle is a plain on/off toggle with an active state. */
+  w->shuffle_icon = gtk_image_new_from_icon_name("media-playlist-shuffle-symbolic");
+  w->shuffle_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->shuffle_button), w->shuffle_icon);
+  gtk_widget_add_css_class(w->shuffle_button, "transport");
+  g_signal_connect(w->shuffle_button, "clicked", G_CALLBACK(on_shuffle_clicked), w);
+
   GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(transport), prev_btn);
@@ -729,7 +949,11 @@ static void build_window(AppWin *w) {
   GtkWidget *controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
   gtk_widget_set_halign(controls, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(controls), transport);
+  gtk_box_append(GTK_BOX(controls), w->repeat_button);
+  gtk_box_append(GTK_BOX(controls), w->shuffle_button);
   gtk_box_append(GTK_BOX(controls), w->volume_scale);
+
+  update_mode_buttons(w);
 
   /* Playlist */
   w->playlist_box = gtk_list_box_new();
@@ -831,7 +1055,12 @@ int main(int argc, char **argv) {
   AppWin *w = g_new0(AppWin, 1);
   w->current = G_MAXUINT;
   w->player.state = PL_STOPPED;
+  w->repeat_mode = REPEAT_OFF;
+  w->shuffle = FALSE;
+  w->queue_dirty = TRUE;
   w->pending_paths = pending;
+
+  settings_load(w); /* repeat/shuffle modes persist across launches */
 
   w->app = gtk_application_new("org.example.cascara", G_APPLICATION_DEFAULT_FLAGS);
   g_signal_connect(w->app, "activate", G_CALLBACK(on_activate), w);
@@ -843,6 +1072,7 @@ int main(int argc, char **argv) {
 
   player_destroy(&w->player);
   if (w->tick_id) g_source_remove(w->tick_id);
+  g_free(w->queue);
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
   g_clear_object(&w->app);
