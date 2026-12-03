@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+*.o
+*.a
+
+# Test fixtures (regenerate locally)
+testaudio/
+
+# Debug screenshots
+shot*.png
+
+# Editors / OS
+.cache/
+.config/
+.local/
+.unsloth_attachments/
+unsloth-tmp/
+.DS_Store
+

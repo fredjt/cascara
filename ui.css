@@ -1,0 +1,102 @@
+/* Cascara — self-contained dark theme (does not depend on the system theme) */
+window {
+  background-color: #21232b;
+  color: #e8eaf0;
+}
+
+label, button {
+  color: #e8eaf0;
+}
+
+button {
+  background-image: none;
+  background-color: #2a2d37;
+  border: 1px solid alpha(#ffffff, 0.15);
+  border-radius: 8px;
+  padding: 6px 12px;
+}
+
+button:hover {
+  background-color: alpha(#ffffff, 0.12);
+}
+
+scale trough {
+  background-color: alpha(#ffffff, 0.25);
+  min-height: 4px;
+}
+
+scale highlight {
+  background-color: #4f9cf7;
+}
+
+scale slider {
+  background-color: #e8eaf0;
+  border-radius: 100%;
+  min-width: 12px;
+  min-height: 12px;
+}
+
+separator {
+  background-color: alpha(#ffffff, 0.15);
+  min-height: 1px;
+}
+
+list, list row {
+  background-color: transparent;
+  color: #e8eaf0;
+}
+
+list row:selected {
+  background-color: alpha(#4f9cf7, 0.35);
+  color: #ffffff;
+}
+
+list row:hover {
+  background-color: alpha(#ffffff, 0.06);
+}
+
+.song-title {
+  font-size: 21px;
+  font-weight: bold;
+}
+
+.song-artist {
+  color: alpha(currentColor, 0.55);
+  font-size: 13px;
+}
+
+.time-label {
+  min-width: 42px;
+  color: alpha(currentColor, 0.75);
+  font-variant-numeric: tabular-nums;
+}
+
+.playlist-header {
+  padding: 8px 16px;
+  border-bottom: 1px solid alpha(#ffffff, 0.12);
+  color: alpha(currentColor, 0.7);
+}
+
+.track-name {
+  font-size: 14px;
+}
+
+.track-name.current {
+  color: #4f9cf7;
+  font-weight: bold;
+}
+
+.track-duration {
+  color: alpha(currentColor, 0.5);
+  font-variant-numeric: tabular-nums;
+}
+
+button.play-button {
+  min-width: 48px;
+  min-height: 48px;
+}
+
+button.transport {
+  min-width: 36px;
+  min-height: 36px;
+}
