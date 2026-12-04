@@ -1040,6 +1040,81 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Media keys                                                          */
+/* ------------------------------------------------------------------ */
+/* Play/Pause/Next/Prev are exposed as GApplication actions on the app.
+ * action group (the "app." prefix — media control is app-wide, not
+ * per-window) and bound to the XF86 Audio* keyvals with
+ * gtk_application_set_accels_for_action. The accelerators fire when a
+ * Cascara window has keyboard focus (X11 delivers the keys straight to
+ * the focused window). Out-of-window control on Wayland — where the shell
+ * intercepts the media keys and routes them to the active MPRIS player —
+ * is provided by the §4 D-Bus layer, which reuses these same actions.
+ *
+ * The media keys are deliberately NOT also handled in on_key_pressed: a
+ * focused window would otherwise process one keypress twice (accelerator
+ * + controller). Space/N/P/R/S stay in on_key_pressed; Audio* live here. */
+
+static void on_play_action(GSimpleAction *a, GVariant *p, gpointer u) {
+  (void)a; (void)p;
+  toggle_play_pause(u);
+}
+static void on_pause_action(GSimpleAction *a, GVariant *p, gpointer u) {
+  (void)a; (void)p;
+  AppWin *w = u;
+  if (w->player.state == PL_PLAYING)
+    player_pause(w);
+  update_now_playing(w); /* refresh the play/pause icon */
+}
+static void on_next_action(GSimpleAction *a, GVariant *p, gpointer u) {
+  (void)a; (void)p;
+  advance(u, 1);
+}
+static void on_prev_action(GSimpleAction *a, GVariant *p, gpointer u) {
+  (void)a; (void)p;
+  advance(u, -1);
+}
+
+/* Runs once when the app registers on the bus, before the first activate.
+ * g_action_map_add_action takes ownership of each action, so we drop our
+ * local reference right after adding it. */
+static void on_startup(GApplication *app, gpointer user_data) {
+  AppWin *w = user_data;
+  GSimpleAction *a;
+
+  a = g_simple_action_new("play", NULL);
+  g_signal_connect(a, "activate", G_CALLBACK(on_play_action), w);
+  g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(a));
+  g_object_unref(a);
+
+  a = g_simple_action_new("pause", NULL);
+  g_signal_connect(a, "activate", G_CALLBACK(on_pause_action), w);
+  g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(a));
+  g_object_unref(a);
+
+  a = g_simple_action_new("next", NULL);
+  g_signal_connect(a, "activate", G_CALLBACK(on_next_action), w);
+  g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(a));
+  g_object_unref(a);
+
+  a = g_simple_action_new("previous", NULL);
+  g_signal_connect(a, "activate", G_CALLBACK(on_prev_action), w);
+  g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(a));
+  g_object_unref(a);
+
+  /* Bare names are accepted by gtk_accelerator_parse (verified: AudioPlay ->
+   * 0x1008ff14, etc.), so no numeric/modifier-prefixed spelling is needed. */
+  gtk_application_set_accels_for_action(GTK_APPLICATION(app), "app.play",
+                                        (const char *[]){"AudioPlay", NULL});
+  gtk_application_set_accels_for_action(GTK_APPLICATION(app), "app.pause",
+                                        (const char *[]){"AudioPause", NULL});
+  gtk_application_set_accels_for_action(GTK_APPLICATION(app), "app.next",
+                                        (const char *[]){"AudioNext", NULL});
+  gtk_application_set_accels_for_action(GTK_APPLICATION(app), "app.previous",
+                                        (const char *[]){"AudioPrev", NULL});
+}
+
 int main(int argc, char **argv) {
   /* Collect plain file arguments before GApplication strips its own. */
   GList *pending = NULL;
@@ -1063,6 +1138,7 @@ int main(int argc, char **argv) {
   settings_load(w); /* repeat/shuffle modes persist across launches */
 
   w->app = gtk_application_new("org.example.cascara", G_APPLICATION_DEFAULT_FLAGS);
+  g_signal_connect(w->app, "startup", G_CALLBACK(on_startup), w);
   g_signal_connect(w->app, "activate", G_CALLBACK(on_activate), w);
 
   // Keep the app alive: hold a reference until the window closes.
