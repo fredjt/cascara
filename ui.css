@@ -29,6 +29,20 @@ scale highlight {
   background-color: #4f9cf7;
 }
 
+/* Seek-in-flight state (RELEASE_GOALS §1 "Seek accuracy feedback"): the
+ * seekbar dims and the time label turns amber while it reads "seeking…". */
+scale.seeking trough {
+  background-color: alpha(#ffffff, 0.12);
+}
+
+scale.seeking highlight {
+  background-color: alpha(#4f9cf7, 0.4);
+}
+
+.time-label.seeking {
+  color: #f2b04e;
+}
+
 scale slider {
   background-color: #e8eaf0;
   border-radius: 100%;

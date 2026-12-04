@@ -219,9 +219,28 @@ typedef struct {
   gboolean queue_dirty;       /* set on add/remove/clear or shuffle toggle */
 
   guint tick_id;
+
+  /* Seek accuracy feedback (RELEASE_GOALS §1): optimistic slider gated by
+   * `seeking` + poll-to-confirm. While a user seek is in flight the tick
+   * suppresses its slider/label overwrite and shows a "seeking…" state;
+   * confirmation polls player_position() until it settles near the target
+   * (bus messages don't arrive per-seek — measured — so they are not used),
+   * then the slider snaps to the real queried position. `seek_gen` is bumped
+   * on track change/stop so a late confirmation is discarded. */
+  struct {
+    gboolean active;
+    double target;  /* where the user wants to land (drag moves it) */
+    double issued;  /* last target actually sent to the pipeline */
+    int stable;     /* consecutive polls within tolerance of target */
+    gint64 deadline;/* monotonic ms; after this accept the query result */
+    guint gen;      /* seek_gen when the seek started */
+  } seeking;
+  guint seek_gen;
 } AppWin;
 
 static const char *TRACK_CSS_CURRENT = "current";
+
+static void seek_cancel(AppWin *w); /* defined with the seek logic below */
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -441,6 +460,7 @@ static void player_pause(AppWin *w) {
 
 static void player_seek(AppWin *w, double seconds) {
   if (!w->player.pipeline || seconds < 0) return;
+  if (gap_debug()) g_printerr("[seek] -> %.2fs\n", seconds); /* seek-count instrumentation (validation plan) */
   gst_element_seek_simple(w->player.pipeline, GST_FORMAT_TIME,
                           GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
                           (gint64)(seconds * 1e9));
@@ -460,6 +480,93 @@ static double player_duration(AppWin *w) {
   if (gst_element_query_duration(w->player.pipeline, GST_FORMAT_TIME, &dur) && dur > 0)
     return (double)dur / 1e9;
   return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Seek accuracy feedback (RELEASE_GOALS §1)                           */
+/* ------------------------------------------------------------------ */
+/* Measured 2026-12 on this system: gst_element_seek_simple is
+ * non-blocking and query_position can transiently return -1 while the
+ * flush repositions (~20 ms for local files); no ASYNC_DONE or
+ * STREAM_START bus message arrives per user seek with playbin, so the
+ * bus watch cannot be the completion trigger. Completion is therefore
+ * confirmed by polling: once the position query succeeds, lands within
+ * SEEK_TOLERANCE_S of the target and holds there for SEEK_STABLE_POLLS
+ * consecutive 250 ms ticks, the "seeking…" state ends and the slider
+ * snaps to the real queried position (the "snap to the real position"
+ * the goal asks for). If the deadline expires first, the state ends by
+ * accepting whatever the query returns — graceful degradation if a seek
+ * never confirms. Everything runs on the existing tick; no new threads. */
+
+#define SEEK_DEADBAND_S   1.5  /* slider moves <= this are not user seeks */
+#define SEEK_TOLERANCE_S  1.0  /* "at target": query this close to target */
+#define SEEK_STABLE_POLLS 2    /* consecutive matching polls to confirm */
+#define SEEK_DEADLINE_MS  2000 /* accept the query result after this long */
+
+static void seek_ui_clear(AppWin *w) {
+  w->seeking.active = FALSE;
+  gtk_widget_remove_css_class(w->seekbar, "seeking");
+  gtk_widget_remove_css_class(w->time_label, "seeking");
+}
+
+/* Abandon an in-flight seek without snapping (track change or stop — the
+ * old pipeline's position is meaningless now). Also bumps seek_gen so a
+ * confirmation racing this call is still discarded. */
+static void seek_cancel(AppWin *w) {
+  if (!w->seeking.active) return;
+  w->seek_gen++;
+  seek_ui_clear(w);
+}
+
+/* End the seeking state; with pos >= 0, snap the slider and time label
+ * to the real (queried) position. */
+static void seek_end(AppWin *w, double pos) {
+  seek_ui_clear(w);
+  if (pos >= 0) {
+    gtk_adjustment_set_value(w->pos_adj, pos);
+    char buf[32];
+    fmt_time(pos, buf, sizeof buf);
+    gtk_label_set_text(GTK_LABEL(w->time_label), buf);
+  }
+}
+
+static void seek_begin(AppWin *w, double target) {
+  w->seeking.active = TRUE;
+  w->seeking.target = w->seeking.issued = target;
+  w->seeking.stable = 0;
+  w->seeking.deadline = g_get_monotonic_time() / 1000 + SEEK_DEADLINE_MS;
+  w->seeking.gen = w->seek_gen;
+  gtk_widget_add_css_class(w->seekbar, "seeking");
+  gtk_widget_add_css_class(w->time_label, "seeking");
+  gtk_label_set_text(GTK_LABEL(w->time_label), "seeking\xe2\x80\xa6"); /* seeking… */
+}
+
+/* Called from on_tick while seeking.active: re-seek (throttled to one per
+ * tick, so a drag cannot cause a seek storm) if the gesture moved the
+ * target, else poll the position for confirmation. */
+static void seek_poll(AppWin *w) {
+  if (w->seeking.gen != w->seek_gen || w->player.state == PL_STOPPED ||
+      !w->player.pipeline) {
+    seek_cancel(w);
+    return;
+  }
+  if (fabs(w->seeking.target - w->seeking.issued) > SEEK_DEADBAND_S) {
+    player_seek(w, w->seeking.target);
+    w->seeking.issued = w->seeking.target;
+    w->seeking.stable = 0;
+    return;
+  }
+  double pos = player_position(w);
+  if (pos >= 0 && fabs(pos - w->seeking.target) <= SEEK_TOLERANCE_S) {
+    if (++w->seeking.stable >= SEEK_STABLE_POLLS) {
+      seek_end(w, pos); /* confirmed: snap to the real position */
+      return;
+    }
+  } else {
+    w->seeking.stable = 0; /* -1 (flush window) or off target: keep polling */
+  }
+  if (g_get_monotonic_time() / 1000 >= w->seeking.deadline)
+    seek_end(w, pos); /* never confirmed: accept whatever the query returns */
 }
 
 /* ------------------------------------------------------------------ */
@@ -581,6 +688,7 @@ static void gap_cancel(AppWin *w) {
 
 static void select_and_play(AppWin *w, guint index) {
   if (index >= g_list_length(w->tracks)) return;
+  seek_cancel(w); /* the new track invalidates any in-flight user seek */
 
   /* Gapless fast path: if this track's pipeline was pre-rolled to PAUSED in
    * the worker thread, claim it and flip it to PLAYING — no teardown, no
@@ -676,6 +784,7 @@ static gboolean replay_current_cb(gpointer user_data) {
  * decoder stays warm. */
 static void auto_advance(AppWin *w) {
   Player *p = &w->player;
+  seek_cancel(w); /* EOS/advance replaces the pipeline: drop any user seek */
 
   gint64 eos_wall_us = 0, prev_last_end_us = 0;
   if (gap_debug()) {
@@ -916,7 +1025,6 @@ static void toggle_shuffle(AppWin *w) {
 
 static gboolean on_tick(gpointer user_data) {
   AppWin *w = user_data;
-  double pos = player_position(w);
   double dur = player_duration(w);
   if (dur > 0) {
     gtk_adjustment_set_upper(w->pos_adj, dur);
@@ -924,6 +1032,16 @@ static gboolean on_tick(gpointer user_data) {
     fmt_time(dur, buf, sizeof buf);
     gtk_label_set_text(GTK_LABEL(w->total_label), buf);
   }
+
+  /* A user seek is in flight: don't fight the slider or the drag, and don't
+   * overwrite the "seeking…" label — poll for confirmation instead
+   * (RELEASE_GOALS §1 seek accuracy feedback). */
+  if (w->seeking.active) {
+    seek_poll(w);
+    return G_SOURCE_CONTINUE;
+  }
+
+  double pos = player_position(w);
   if (pos >= 0)
     gtk_adjustment_set_value(w->pos_adj, pos);
   char buf[32];
@@ -947,14 +1065,25 @@ static gboolean on_tick(gpointer user_data) {
 static void on_repeat_clicked(GtkButton *b, gpointer u) { (void)b; cycle_repeat(u); }
 static void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); }
 
-/* Seek when the slider moves away from the real position (click/drag/release). */
+/* Seek when the slider moves away from the real position (click/drag/release).
+ * value-changed also fires for every tick-driven update: the 1.5 s deadband
+ * (and the seeking flag, which swallows even snap writes) is what keeps our
+ * own position updates from re-seeking. While a seek is in flight the handler
+ * only records the new target — on_tick issues the actual (throttled)
+ * re-seek and runs the confirmation poll. */
 static void on_seek_changed(GtkAdjustment *adj, gpointer user_data) {
   AppWin *w = user_data;
   if (w->player.state == PL_STOPPED) return;
-  double pos = player_position(w);
   double val = gtk_adjustment_get_value(adj);
-  if (pos >= 0 && fabs(val - pos) > 1.5)
-    player_seek(w, val);
+  if (w->seeking.active) {
+    if (fabs(val - w->seeking.target) > 0.25)
+      w->seeking.target = val;
+    return;
+  }
+  double pos = player_position(w);
+  if (pos >= 0 && fabs(val - pos) <= SEEK_DEADBAND_S) return;
+  seek_begin(w, val);
+  player_seek(w, val);
 }
 
 static void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
@@ -1038,6 +1167,7 @@ static void on_remove_clicked(GtkButton *b, gpointer user_data) {
   /* Keep the current index consistent. */
   gboolean was_current = (idx == w->current);
   if (was_current) {
+    seek_cancel(w);
     player_destroy(&w->player);
     if (w->current >= g_list_length(w->tracks))
       w->current = g_list_length(w->tracks) ? w->current - 1 : G_MAXUINT;
@@ -1059,6 +1189,7 @@ static void free_track(gpointer p) {
 static void on_clear_clicked(GtkButton *b, gpointer user_data) {
   (void)b;
   AppWin *w = user_data;
+  seek_cancel(w);
   player_destroy(&w->player);
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
