@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <limits.h>
+#include <stdatomic.h>
+#include <math.h>
 
 /* The metadata reader lives in C++ (metadata.cpp). */
 void meta_read_tags(const char *path, char **title, char **artist); /* caller frees */
@@ -34,29 +36,144 @@ typedef enum { PL_STOPPED, PL_PLAYING, PL_PAUSED } PlayerState;
  * all -> Playlist, one -> Track. */
 typedef enum { REPEAT_OFF = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 } RepeatMode;
 
+/* Opt-in inter-track gap logging for the RELEASE_GOALS §1 validation plan:
+ * CASCARA_GAP_DEBUG=1 prints, for every auto-advance, when EOS was handled and
+ * when the first buffer of the next track passed the volume element, plus how
+ * long the prewarm (if any) took. Wall-clock deltas only — they include the
+ * audio-server stream restart, which is the honest user-perceived number. */
+static int gap_debug_on = -1; /* -1 = not yet read */
+
+static gboolean gap_debug(void) {
+  if (gap_debug_on < 0)
+    gap_debug_on = (g_getenv("CASCARA_GAP_DEBUG") && g_getenv("CASCARA_GAP_DEBUG")[0] &&
+                    g_strcmp0(g_getenv("CASCARA_GAP_DEBUG"), "0") != 0) ? 1 : 0;
+  return gap_debug_on;
+}
+
+/* Time the audio: when the first buffer of a track passes `vol` and when the
+ * last one leaves it. The last sample's wall time is the reference point for
+ * the gap to the next track. */
+typedef struct {
+  _Atomic gint64 first_us; /* wall µs of first buffer, -1 until seen */
+  _Atomic gint64 last_end_us; /* wall µs the current track's audio ends */
+} AudioTrace;
+
+static AudioTrace trace_cur; /* buffers of the currently attached pipeline */
+
+static void trace_reset(AudioTrace *t) {
+  atomic_store(&t->first_us, -1);
+  atomic_store(&t->last_end_us, -1);
+}
+
+static gboolean on_buf_trace(GstPad *pad, GstPadProbeInfo *info, gpointer u) {
+  (void)pad;
+  AudioTrace *t = u;
+  GstBuffer *b = GST_PAD_PROBE_INFO_BUFFER(info);
+  if (!b || GST_BUFFER_PTS(b) == GST_CLOCK_TIME_NONE) return GST_PAD_PROBE_OK;
+  gint64 now = g_get_monotonic_time();
+  if (atomic_load(&t->first_us) < 0)
+    atomic_store(&t->first_us, now);
+  gint64 d = GST_BUFFER_DURATION(b);
+  if (d < 0) d = 0;
+  atomic_store(&t->last_end_us, now + d / 1000);
+  return GST_PAD_PROBE_OK;
+}
+
 typedef struct {
   GstElement *pipeline;   /* owned */
   GstElement *src;        /* borrowed from pipeline */
   GstElement *volume;     /* borrowed from pipeline */
   GstBus *bus;            /* owned, NULL when stopped */
   PlayerState state;
-  gboolean eos;           /* last stop was caused by end-of-stream */
+  guint watch_id;         /* GSource id of the bus watch (0 = none) */
+
+  /* Gapless prewarm (RELEASE_GOALS §1): while a track plays, the next track's
+   * pipeline is built and pre-rolled to PAUSED in a worker thread. At EOS the
+   * main loop claims it and flips it to PLAYING, instead of tearing everything
+   * down and cold-rebuilding (~400 ms: 250 ms tick wait + probe + decoder +
+   * fresh audio-server stream; measured 2026-12 on this machine).
+   *
+   * Ownership: the worker holds one ref on its pipeline for its whole life and
+   * publishes that single ref into prewarm_pipe when preroll succeeded (the
+   * main loop takes it over with atomic_exchange, and may unref it to cancel).
+   * A generation counter cancels stale work: the worker re-checks it before
+   * publishing and frees its own pipeline if a newer request replaced it.
+   * player_destroy() bumps the generation and waits (bounded) for the worker. */
+  _Atomic int prewarm_gen;
+  _Atomic int prewarm_active;          /* worker running right now */
+  _Atomic(GstElement *) prewarm_pipe;  /* one ref, NULL when none ready */
+  guint prewarm_index;                 /* track index of the ready pipeline */
+  _Atomic gint64 prewarm_start_us;     /* worker start, for gap_debug timing */
 } Player;
 
-static void player_destroy(Player *p) {
+/* Start pre-rolling the next track when this much time (s) remains. */
+#define PREWARM_MARGIN 5.0
+
+/* Build a playback pipeline for `path` in PAUSED-ready state, WITHOUT starting
+ * playback (used by the prewarm worker). Returns a pipeline with one ref taken
+ * (the floating ref is sunk) or NULL on failure. The caller owns the ref and
+ * the bus watch is NOT attached (the main loop attaches it after claiming). */
+static GstElement *build_paused_pipeline(const char *path, AudioTrace *trace) {
+  GError *err = NULL;
+  GstElement *pipe = gst_parse_launch(
+      "filesrc name=src ! decodebin ! audioconvert ! volume name=vol ! autoaudiosink", NULL);
+  if (!pipe)
+    return NULL;
+  g_object_ref_sink(pipe); /* take the floating ref: the caller owns it */
+  GstElement *src = gst_bin_get_by_name(GST_BIN(pipe), "src");
+  g_object_set(src, "location", path, NULL);
+  g_object_unref(src);
+
+  /* Preroll: to PAUSED and wait. This does the probe, decoder init and audio
+   * stream setup off the main thread, so the switch at EOS is just a state
+   * flip. GST_STATE_CHANGE_NO_PREROLL (live sources) is not a failure. */
+  if (trace) trace_reset(trace);
+  GstStateChangeReturn r = gst_element_set_state(pipe, GST_STATE_PAUSED);
+  if (r == GST_STATE_CHANGE_FAILURE) {
+    gst_element_set_state(pipe, GST_STATE_NULL);
+    g_object_unref(pipe);
+    return NULL;
+  }
+  return pipe;
+}
+
+static void player_detach_bus(Player *p) {
   if (p->bus) {
-    gst_bus_remove_watch(p->bus);
+    if (p->watch_id) {
+      g_source_remove(p->watch_id);
+      p->watch_id = 0;
+    }
     while (gst_bus_pop_filtered(p->bus,
                                 GST_MESSAGE_ERROR | GST_MESSAGE_EOS)) {}
     g_object_unref(p->bus);
     p->bus = NULL;
   }
+}
+
+/* Watch the pipeline's bus on the main loop: the bus "message" signal fires
+ * on a GStreamer worker thread, and touching GTK from there is unsafe. */
+
+/* Stop everything and drop the prewarm slot. Bounded wait for an in-flight
+ * worker: it holds its own pipeline ref, so destroying the player underneath
+ * it would race the publish (the worker re-checks the generation before
+ * publishing, so the only hazard left is a worker outliving this struct —
+ * the worker only touches atomics in Player and its own pipeline). */
+static void player_destroy(Player *p) {
+  atomic_fetch_add(&p->prewarm_gen, 1); /* cancel in-flight work */
+  for (int i = 0; i < 100 && atomic_load(&p->prewarm_active); i++)
+    g_usleep(10 * 1000);
+  player_detach_bus(p);
   if (p->pipeline) {
     gst_element_set_state(p->pipeline, GST_STATE_NULL);
     g_object_unref(p->pipeline);
     p->pipeline = NULL;
     p->src = p->volume = NULL;
     p->state = PL_STOPPED;
+  }
+  GstElement *left = atomic_exchange(&p->prewarm_pipe, NULL);
+  if (left) {
+    gst_element_set_state(left, GST_STATE_NULL);
+    g_object_unref(left);
   }
 }
 
@@ -146,6 +263,12 @@ static void show_alert(AppWin *w, const char *message, char *detail /* may be NU
 /* Player glue                                                         */
 /* ------------------------------------------------------------------ */
 
+static void auto_advance(AppWin *w); /* defined with the repeat/shuffle code */
+
+/* Watch the pipeline's bus on the main loop: the bus "message" signal fires
+ * on a GStreamer worker thread, and touching GTK from there is unsafe. */
+static void player_watch_bus(gpointer w, Player *p); /* defined below */
+
 /* Delivered on the main loop thread (gst_bus_add_watch), so it is safe to
  * touch GTK widgets here. */
 static gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
@@ -162,8 +285,13 @@ static gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data)
       break;
     }
     case GST_MESSAGE_EOS:
-      w->player.eos = TRUE;
-      player_destroy(&w->player);
+      /* The track finished on its own. Advance RIGHT HERE, from the bus
+       * watch on the main loop, instead of setting a flag and waiting for
+       * the next 250 ms UI tick: that wait alone was most of the audible
+       * inter-track silence (measured: of a ~400 ms total gap, ~250 ms).
+       * Only while PLAYING — a PAUSED pipeline does not emit EOS. */
+      if (w->player.state == PL_PLAYING)
+        auto_advance(w);
       break;
     default:
       break;
@@ -171,9 +299,118 @@ static gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data)
   return TRUE; /* keep watching */
 }
 
+/* Watch the pipeline's bus on the main loop: the bus "message" signal fires
+ * on a GStreamer worker thread, and touching GTK from there is unsafe. */
+static void player_watch_bus(gpointer w, Player *p) {
+  p->bus = gst_element_get_bus(p->pipeline);
+  p->watch_id = gst_bus_add_watch(p->bus, on_bus_message, w);
+}
+
+/* Take over an already-built pipeline (consumes one ref): handles, trace
+ * probe and bus watch. Used for both the cold path and the gapless switch-in
+ * of a prewarmed pipeline. */
+static void player_attach(AppWin *w, GstElement *pipe, AudioTrace *trace) {
+  Player *p = &w->player;
+  p->pipeline = pipe;
+  p->src = gst_bin_get_by_name(GST_BIN(pipe), "src");
+  p->volume = gst_bin_get_by_name(GST_BIN(pipe), "vol");
+  if (trace) {
+    /* Timestamp the first and last sample of this track (RELEASE_GOALS §1
+     * validation plan: measure the gap at the sink, not by bus-message timing). */
+    GstPad *vp = gst_element_get_static_pad(p->volume, "sink");
+    gst_pad_add_probe(vp, GST_PAD_PROBE_TYPE_BUFFER,
+                      (GstPadProbeCallback)on_buf_trace, trace, NULL);
+    g_object_unref(vp);
+  }
+  player_watch_bus(w, p);
+  /* keep the user's volume setting */
+  double v = gtk_range_get_value(GTK_RANGE(w->volume_scale));
+  g_object_set(p->volume, "volume", v, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Gapless prewarm (RELEASE_GOALS §1)                                 */
+/* ------------------------------------------------------------------ */
+
+static int pick_next(AppWin *w); /* defined with the repeat/shuffle code */
+
+/* Build + pre-roll the NEXT track in a worker thread while the current one
+ * plays. The worker holds the pipeline's only ref; on success it publishes it
+ * into prewarm_pipe (generation-checked), otherwise it frees its own copy. */
+typedef struct {
+  AppWin *w;
+  char *path;
+  int gen;
+} PrewarmJob;
+
+static gpointer prewarm_worker(gpointer data) {
+  PrewarmJob *job = data;
+  AppWin *w = job->w;
+  Player *p = &w->player;
+
+  GstElement *pipe = build_paused_pipeline(job->path, NULL);
+  if (pipe && atomic_load(&p->prewarm_gen) != job->gen) {
+    /* Cancelled by a newer request or a player destroy while prerolling. */
+    gst_element_set_state(pipe, GST_STATE_NULL);
+    g_object_unref(pipe);
+    pipe = NULL;
+  }
+  if (pipe && atomic_load(&p->prewarm_active)) {
+    atomic_store(&p->prewarm_pipe, pipe); /* publish our one ref */
+    if (gap_debug())
+      g_printerr("[gap] prewarm ready: %s (%.1f ms after request)\n", job->path,
+                 (double)(g_get_monotonic_time() - atomic_load(&p->prewarm_start_us)) / 1000.0);
+  } else if (pipe) {
+    gst_element_set_state(pipe, GST_STATE_NULL);
+    g_object_unref(pipe);
+  }
+
+  atomic_store(&p->prewarm_active, 0);
+  g_free(job->path);
+  g_free(job);
+  return NULL;
+}
+
+static void prewarm_start(AppWin *w) {
+  Player *p = &w->player;
+  int next = pick_next(w);
+  if (next < 0) return; /* end of list, repeat off: nothing to prewarm */
+  if (next == -2) return; /* repeat-one: replayed via seek, no new pipeline */
+
+  Track *t = g_list_nth_data(w->tracks, (guint)next);
+  if (!t) return;
+
+  PrewarmJob *job = g_new0(PrewarmJob, 1);
+  job->w = w;
+  job->path = g_strdup(t->path);
+  job->gen = atomic_load(&p->prewarm_gen);
+  p->prewarm_index = (guint)next;
+  atomic_store(&p->prewarm_start_us, g_get_monotonic_time());
+  atomic_store(&p->prewarm_active, 1);
+  g_thread_new("cascara-prewarm", prewarm_worker, job);
+}
+
+/* Claim the ready pipeline if it matches `index`; NULL otherwise (and frees a
+ * stale one, which can only be left over from a cancelled request). */
+static GstElement *gap_claim_prewarm(AppWin *w, guint index) {
+  Player *p = &w->player;
+  GstElement *pipe = atomic_exchange(&p->prewarm_pipe, NULL);
+  if (!pipe) return NULL;
+  if (p->prewarm_index != index) {
+    /* Wrong track (playlist changed since the request): drop it. */
+    gst_element_set_state(pipe, GST_STATE_NULL);
+    g_object_unref(pipe);
+    return NULL;
+  }
+  return pipe; /* caller owns the one ref */
+}
+
+static gboolean gap_prewarm_ready(AppWin *w) {
+  return atomic_load(&w->player.prewarm_pipe) != NULL;
+}
+
 static void player_load(AppWin *w, const char *path) {
   player_destroy(&w->player);
-  w->player.eos = FALSE;
 
   // Local files: filesrc -> decodebin. (uridecodebin is used by some players,
   // but on certain GStreamer builds it does not answer position queries; the
@@ -184,16 +421,10 @@ static void player_load(AppWin *w, const char *path) {
     show_alert(w, "Could not create playback pipeline", g_strdup(path));
     return;
   }
+  g_object_ref_sink(pipe); /* own the pipeline like the prewarm path does */
 
-  w->player.pipeline = pipe;
-  w->player.src = gst_bin_get_by_name(GST_BIN(pipe), "src");
-  w->player.volume = gst_bin_get_by_name(GST_BIN(pipe), "vol");
+  player_attach(w, pipe, &trace_cur);
   g_object_set(w->player.src, "location", path, NULL);
-
-  w->player.bus = gst_element_get_bus(pipe);
-  /* Watch on the main loop: the bus "message" signal fires on a GStreamer
-   * worker thread, and touching GTK from there is unsafe. */
-  gst_bus_add_watch(w->player.bus, on_bus_message, w);
 }
 
 static void player_play(AppWin *w) {
@@ -333,8 +564,55 @@ static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboo
   invalidate_queue(w); /* the permutation no longer matches the list */
 }
 
+/* A prewarmed pipeline for `index` exists. */
+static gboolean gap_prewarm_ready(AppWin *w);
+
+/* Drop any in-flight/ready prewarm work (playback was interrupted: manual
+ * next/prev, row activation, pause-state changes, remove/clear...). The next
+ * tick re-requests whatever the new track needs. */
+static void gap_cancel(AppWin *w) {
+  atomic_fetch_add(&w->player.prewarm_gen, 1);
+  GstElement *stale = atomic_exchange(&w->player.prewarm_pipe, NULL);
+  if (stale) {
+    gst_element_set_state(stale, GST_STATE_NULL);
+    g_object_unref(stale);
+  }
+}
+
 static void select_and_play(AppWin *w, guint index) {
   if (index >= g_list_length(w->tracks)) return;
+
+  /* Gapless fast path: if this track's pipeline was pre-rolled to PAUSED in
+   * the worker thread, claim it and flip it to PLAYING — no teardown, no
+   * probe, no cold decoder init, no new audio-server stream (RELEASE_GOALS §1).
+   * Claim BEFORE cancelling anything else; a prewarm for a DIFFERENT track is
+   * stale and gets dropped inside gap_claim_prewarm / gap_cancel below. */
+  GstElement *warm = gap_claim_prewarm(w, index);
+  if (!warm)
+    gap_cancel(w); /* anything pre-rolled for the old plan is stale now */
+  if (warm) {
+    w->current = index;
+    /* keep the UI selection in sync */
+    GList *rows = NULL;
+    for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
+      rows = g_list_prepend(rows, c);
+    rows = g_list_reverse(rows);
+    if (index < g_list_length(rows))
+      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(g_list_nth_data(rows, index)));
+    g_list_free(rows);
+    /* Tear the old pipeline down first (it is no longer wanted; the claim
+     * already took our warm pipeline out of the slot, and player_destroy
+     * bumps the generation, which only cancels OTHER stale work). */
+    player_destroy(&w->player);
+    trace_reset(&trace_cur);
+    player_attach(w, warm, &trace_cur);
+    /* PAUSED -> PLAYING: the preroll finished, audio starts immediately */
+    gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
+    w->player.state = PL_PLAYING;
+    update_now_playing(w);
+    return;
+  }
+
   w->current = index;
   /* move the listbox selection */
   GList *rows = NULL;
@@ -370,6 +648,99 @@ static void advance(AppWin *w, int delta) {
     invalidate_queue(w);
     select_and_play(w, w->current);
   }
+}
+
+/* Deferred repeat-one replay: seek the EOS'd pipeline back to 0 and resume.
+ * Runs on the next main-loop iteration (see auto_advance for why the seek
+ * cannot happen synchronously inside the EOS bus callback). */
+static gboolean replay_current_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  Player *p = &w->player;
+  if (!p->pipeline || p->state == PL_STOPPED)
+    return G_SOURCE_REMOVE; /* player went away meanwhile */
+  if (gap_debug()) g_printerr("[gap] repeat-one: replaying current track from 0\n");
+  player_detach_bus(p);
+  gst_element_seek_simple(p->pipeline, GST_FORMAT_TIME,
+                          GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE, 0);
+  gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
+  p->state = PL_PLAYING;
+  trace_reset(&trace_cur);
+  player_watch_bus(w, p);
+  return G_SOURCE_REMOVE;
+}
+
+/* End-of-track advance, called from the EOS bus message while the player is
+ * PLAYING (so no tick wait). Uses the same rules as manual Next via
+ * pick_next(), so shuffle/repeat behaviour stays identical. Repeat-one
+ * re-plays the SAME live pipeline by seeking to 0 — no teardown, and the
+ * decoder stays warm. */
+static void auto_advance(AppWin *w) {
+  Player *p = &w->player;
+
+  gint64 eos_wall_us = 0, prev_last_end_us = 0;
+  if (gap_debug()) {
+    eos_wall_us = g_get_monotonic_time();
+    prev_last_end_us = atomic_load(&trace_cur.last_end_us); /* trace is reset on attach */
+    g_printerr("[gap] EOS handled %ld us after the last buffer was pushed "
+               "(includes sink buffering); prewarm: %s\n",
+               prev_last_end_us > 0 ? (long)(eos_wall_us - prev_last_end_us) : -1L,
+               atomic_load(&p->prewarm_pipe) ? "ready" : "none");
+  }
+
+  /* The old pipeline is done: detach it. player_destroy() below also bumps
+   * the prewarm generation, so claim the warm pipeline BEFORE destroying. */
+  GstElement *warm = NULL;
+  int next = pick_next(w);
+  if (next == -2) {
+    /* repeat-one: replay the current track in place. The seek must be
+     * deferred to the next main-loop iteration: doing it synchronously
+     * inside the EOS bus callback swallows the pipeline's EOS reset and the
+     * track never plays a second time (verified against GStreamer 1.28:
+     * sync seek -> no second EOS; g_idle_add -> replays indefinitely). */
+    g_idle_add(replay_current_cb, w);
+  } else if (next >= 0) {
+    warm = gap_claim_prewarm(w, (guint)next); /* must claim before destroy cancels it */
+    p->state = PL_STOPPED;
+    player_destroy(p); /* bumps generation, cancels nothing we just claimed */
+    w->current = (guint)next;
+    if (warm) {
+      /* swap in the pre-rolled pipeline: state flip, not a cold start */
+      trace_reset(&trace_cur); /* first_us now tracks the NEW track */
+      player_attach(w, warm, &trace_cur);
+      gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
+      p->state = PL_PLAYING;
+    } else {
+      Track *t = g_list_nth_data(w->tracks, (guint)next);
+      player_load(w, t ? t->path : NULL);
+      player_play(w);
+    }
+    /* UI selection + labels follow the new track */
+    GList *rows = NULL;
+    for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
+      rows = g_list_prepend(rows, c);
+    rows = g_list_reverse(rows);
+    if (w->current < g_list_length(rows))
+      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(g_list_nth_data(rows, w->current)));
+    g_list_free(rows);
+  } else {
+    /* end of list, repeat off: stop, stay put */
+    p->state = PL_STOPPED;
+    player_destroy(p);
+    gtk_adjustment_set_value(w->pos_adj, 0);
+  }
+  if (gap_debug() && warm) {
+    /* The inter-track gap: from the last buffer of the old track (still held
+     * by the audio server's buffer) to the first buffer pushed through the
+     * new track's volume element. Both timestamps are wall-clock, so this is
+     * the honest user-perceived number. */
+    for (int i = 0; i < 500 && atomic_load(&trace_cur.first_us) < 0; i++)
+      g_usleep(1000);
+    gint64 fb = atomic_load(&trace_cur.first_us);
+    if (fb > 0)
+      g_printerr("[gap] prewarmed switch: first buffer of the new track %.1f ms "
+                 "after EOS handling\n", (double)(fb - eos_wall_us) / 1000.0);
+  }
+  update_now_playing(w);
 }
 
 static void toggle_play_pause(AppWin *w) {
@@ -559,19 +930,17 @@ static gboolean on_tick(gpointer user_data) {
   fmt_time(pos, buf, sizeof buf);
   gtk_label_set_text(GTK_LABEL(w->time_label), buf);
 
-  /* auto-advance when a track finished on its own */
-  if (w->player.state == PL_STOPPED && w->player.eos) {
-    /* Consume the flag: this end-of-stream is handled exactly once, so a
-     * later mode change while stopped at the end cannot re-trigger it. */
-    w->player.eos = FALSE;
-    int next = pick_next(w);
-    if (next >= 0)
-      select_and_play(w, (guint)next);
-    else if (next == -2) /* repeat-one: re-play the current track */
-      select_and_play(w, w->current);
-    else
-      update_now_playing(w); /* end of list, repeat off: stay put */
-  }
+  /* Gapless prewarm (RELEASE_GOALS §1): while playing, and within the
+   * PREWARM_MARGIN of the end, start building + pre-rolling the next
+   * track's pipeline in a worker thread. At EOS the main loop then swaps
+   * the warm pipeline in instead of cold-rebuilding. The tick's 250 ms
+   * granularity is far finer than the preroll takes (~10 ms measured), so
+   * triggering from the tick rather than an about-to-finish signal costs
+   * nothing and needs no urisourcebin restructure. */
+  if (w->player.state == PL_PLAYING && dur > 0 && pos >= 0 &&
+      dur - pos <= PREWARM_MARGIN && !atomic_load(&w->player.prewarm_active) &&
+      !gap_prewarm_ready(w))
+    prewarm_start(w);
   return G_SOURCE_CONTINUE;
 }
 
