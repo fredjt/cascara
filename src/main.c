@@ -204,6 +204,8 @@ typedef struct {
   GtkWidget *seekbar;
   GtkAdjustment *pos_adj;
   GtkWidget *volume_scale;
+  GtkWidget *mute_button;
+  GtkWidget *mute_icon;      /* image inside mute_button */
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
   GtkWidget *repeat_button;
@@ -214,6 +216,10 @@ typedef struct {
 
   RepeatMode repeat_mode;     /* off / all / one */
   gboolean shuffle;           /* separate axis from repeat (MPRIS ShuffleStatus) */
+  gboolean muted;             /* mute toggle (RELEASE_GOALS §1): the volume
+                               * element carries the real level, so unmuting
+                               * restores it with no extra bookkeeping */
+  double volume;              /* user's volume level, persisted in settings */
   guint *queue;               /* play-order permutation of track indices (owned) */
   guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
   gboolean queue_dirty;       /* set on add/remove/clear or shuffle toggle */
@@ -283,6 +289,7 @@ static void show_alert(AppWin *w, const char *message, char *detail /* may be NU
 /* ------------------------------------------------------------------ */
 
 static void auto_advance(AppWin *w); /* defined with the repeat/shuffle code */
+static void silent_reflip_schedule(AppWin *w); /* defined above auto_advance */
 
 /* Watch the pipeline's bus on the main loop: the bus "message" signal fires
  * on a GStreamer worker thread, and touching GTK from there is unsafe. */
@@ -342,9 +349,9 @@ static void player_attach(AppWin *w, GstElement *pipe, AudioTrace *trace) {
     g_object_unref(vp);
   }
   player_watch_bus(w, p);
-  /* keep the user's volume setting */
+  /* keep the user's volume + mute setting */
   double v = gtk_range_get_value(GTK_RANGE(w->volume_scale));
-  g_object_set(p->volume, "volume", v, NULL);
+  g_object_set(p->volume, "volume", v, "mute", w->muted, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -717,6 +724,7 @@ static void select_and_play(AppWin *w, guint index) {
     /* PAUSED -> PLAYING: the preroll finished, audio starts immediately */
     gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
     w->player.state = PL_PLAYING;
+    silent_reflip_schedule(w); /* silent-start resume quirk, see auto_advance */
     update_now_playing(w);
     return;
   }
@@ -782,6 +790,32 @@ static gboolean replay_current_cb(gpointer user_data) {
  * pick_next(), so shuffle/repeat behaviour stays identical. Repeat-one
  * re-plays the SAME live pipeline by seeking to 0 — no teardown, and the
  * decoder stays warm. */
+
+/* A pipeline that starts in total silence (mute on, or volume 0) and is
+ * resumed PAUSED->PLAYING from a pre-rolled state can stay stuck on this
+ * system's audio stack (pipewire-pulse over a virtualized PCI device):
+ * measured, its sink stream stays corked and the sink suspended, and the
+ * position never advances past 0 — while an audible start, a cold start at
+ * volume 0 and a mute toggle mid-play all work. A second PAUSED->PLAYING
+ * flip a beat after the switch recovers it (measured). The re-flip is only
+ * scheduled for silent starts, where a hiccup is inaudible; audible starts
+ * are never touched. */
+static gboolean silent_reflip_cb(gpointer u) {
+  AppWin *w = u;
+  if (w->player.state == PL_PLAYING && w->player.pipeline) {
+    gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
+    gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void silent_reflip_schedule(AppWin *w) {
+  double v = w->volume_scale
+             ? gtk_range_get_value(GTK_RANGE(w->volume_scale)) : 1.0;
+  if (!w->muted && v > 0.0) return; /* audible start: leave it alone */
+  g_timeout_add(150, silent_reflip_cb, w);
+}
+
 static void auto_advance(AppWin *w) {
   Player *p = &w->player;
   seek_cancel(w); /* EOS/advance replaces the pipeline: drop any user seek */
@@ -818,6 +852,7 @@ static void auto_advance(AppWin *w) {
       player_attach(w, warm, &trace_cur);
       gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
       p->state = PL_PLAYING;
+      silent_reflip_schedule(w); /* silent-start resume quirk, see above */
     } else {
       Track *t = g_list_nth_data(w->tracks, (guint)next);
       player_load(w, t ? t->path : NULL);
@@ -885,6 +920,11 @@ static void settings_load(AppWin *w) {
     if (rm >= REPEAT_OFF && rm <= REPEAT_ONE)
       w->repeat_mode = rm;
     w->shuffle = g_key_file_get_boolean(kf, "playback", "shuffle-enabled", NULL);
+    GError *e = NULL;
+    double vol = g_key_file_get_double(kf, "playback", "volume", &e);
+    if (!e && vol >= 0.0 && vol <= 1.0)
+      w->volume = vol;
+    g_clear_error(&e);
   }
   /* missing or corrupt file: keep the defaults */
   g_key_file_free(kf);
@@ -904,6 +944,9 @@ static void settings_save(AppWin *w) {
   GKeyFile *kf = g_key_file_new();
   g_key_file_set_integer(kf, "playback", "repeat-mode", w->repeat_mode);
   g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
+  if (w->volume_scale)
+    g_key_file_set_double(kf, "playback", "volume",
+                          gtk_range_get_value(GTK_RANGE(w->volume_scale)));
   char *data = g_key_file_to_data(kf, NULL, NULL);
   if (data) {
     g_file_set_contents(path, data, -1, NULL); /* best effort */
@@ -1019,6 +1062,34 @@ static void toggle_shuffle(AppWin *w) {
   update_mode_buttons(w);
 }
 
+/* Mute toggle (RELEASE_GOALS §1): the `volume` element's `mute` property
+ * is the mute store AND the "remember last non-mute level" store — it
+ * zeroes samples while muted but keeps `volume` untouched, so unmute
+ * restores exactly the slider value with no app-side bookkeeping. */
+static void update_mute_button(AppWin *w) {
+  const char *icon;
+  if (w->muted) {
+    icon = "audio-volume-muted-symbolic";
+  } else {
+    double v = w->volume_scale
+               ? gtk_range_get_value(GTK_RANGE(w->volume_scale)) : w->volume;
+    icon = v > 2.0 / 3 ? "audio-volume-high-symbolic"
+         : v > 1.0 / 3 ? "audio-volume-medium-symbolic"
+                       : "audio-volume-low-symbolic";
+  }
+  gtk_image_set_from_icon_name(GTK_IMAGE(w->mute_icon), icon);
+  gtk_widget_set_tooltip_text(w->mute_button,
+                              w->muted ? "Unmute (M)" : "Mute (M)");
+}
+
+static void toggle_mute(AppWin *w) {
+  w->muted = !w->muted;
+  if (w->player.volume)
+    g_object_set(w->player.volume, "mute", w->muted, NULL);
+  update_mute_button(w);
+  settings_save(w);
+}
+
 /* ------------------------------------------------------------------ */
 /* Signals                                                             */
 /* ------------------------------------------------------------------ */
@@ -1064,6 +1135,7 @@ static gboolean on_tick(gpointer user_data) {
 
 static void on_repeat_clicked(GtkButton *b, gpointer u) { (void)b; cycle_repeat(u); }
 static void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); }
+static void on_mute_clicked(GtkButton *b, gpointer u) { (void)b; toggle_mute(u); }
 
 /* Seek when the slider moves away from the real position (click/drag/release).
  * value-changed also fires for every tick-driven update: the 1.5 s deadband
@@ -1315,6 +1387,8 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
     case GDK_KEY_R: cycle_repeat(w); return TRUE;
     case GDK_KEY_s:
     case GDK_KEY_S: toggle_shuffle(w); return TRUE;
+    case GDK_KEY_m:
+    case GDK_KEY_M: toggle_mute(w); return TRUE;
     default: return FALSE;
   }
 }
@@ -1323,6 +1397,15 @@ static void on_volume_changed(GtkRange *range, gpointer user_data) {
   AppWin *w = user_data;
   if (w->player.volume)
     g_object_set(w->player.volume, "volume", gtk_range_get_value(range), NULL);
+  /* Moving the slider while muted unmutes, and the new slider value becomes
+   * the remembered level (RELEASE_GOALS §1 slider-while-muted semantics):
+   * what the slider shows is always what unmute restores. */
+  if (w->muted) {
+    w->muted = FALSE;
+    if (w->player.volume)
+      g_object_set(w->player.volume, "mute", FALSE, NULL);
+  }
+  update_mute_button(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1400,9 +1483,9 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(seek_box), w->seekbar);
   gtk_box_append(GTK_BOX(seek_box), w->total_label);
 
-  /* Volume */
+  /* Volume (level persists in settings.ini; 0.7 is the built-in default) */
   w->volume_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 1, 0.01);
-  gtk_adjustment_set_value(gtk_range_get_adjustment(GTK_RANGE(w->volume_scale)), 0.7);
+  gtk_adjustment_set_value(gtk_range_get_adjustment(GTK_RANGE(w->volume_scale)), w->volume);
   gtk_widget_set_size_request(w->volume_scale, 140, -1);
   g_signal_connect(w->volume_scale, "value-changed", G_CALLBACK(on_volume_changed), w);
 
@@ -1440,6 +1523,14 @@ static void build_window(AppWin *w) {
   gtk_widget_add_css_class(w->shuffle_button, "transport");
   g_signal_connect(w->shuffle_button, "clicked", G_CALLBACK(on_shuffle_clicked), w);
 
+  /* Mute: plain button + icon swapped on state change (repeat/shuffle
+   * pattern), directly next to the volume slider. */
+  w->mute_icon = gtk_image_new_from_icon_name("audio-volume-high-symbolic");
+  w->mute_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->mute_button), w->mute_icon);
+  gtk_widget_add_css_class(w->mute_button, "transport");
+  g_signal_connect(w->mute_button, "clicked", G_CALLBACK(on_mute_clicked), w);
+
   GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(transport), prev_btn);
@@ -1452,8 +1543,10 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(controls), w->repeat_button);
   gtk_box_append(GTK_BOX(controls), w->shuffle_button);
   gtk_box_append(GTK_BOX(controls), w->volume_scale);
+  gtk_box_append(GTK_BOX(controls), w->mute_button);
 
   update_mode_buttons(w);
+  update_mute_button(w);
 
   /* Playlist */
   w->playlist_box = gtk_list_box_new();
@@ -1632,10 +1725,11 @@ int main(int argc, char **argv) {
   w->player.state = PL_STOPPED;
   w->repeat_mode = REPEAT_OFF;
   w->shuffle = FALSE;
+  w->volume = 0.7; /* built-in default; settings_load may override */
   w->queue_dirty = TRUE;
   w->pending_paths = pending;
 
-  settings_load(w); /* repeat/shuffle modes persist across launches */
+  settings_load(w); /* repeat/shuffle modes + volume persist across launches */
 
   w->app = gtk_application_new("org.example.cascara", G_APPLICATION_DEFAULT_FLAGS);
   g_signal_connect(w->app, "startup", G_CALLBACK(on_startup), w);
