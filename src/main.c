@@ -1,7 +1,8 @@
 // Cascara — a simple GTK4 music player for Linux.
 //
 // UI:      GTK 4 (C)
-// Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! volume ! autoaudiosink"
+// Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! [rgvolume !] volume ! autoaudiosink"
+//          (rgvolume = optional per-track loudness normalization, RELEASE_GOALS §1)
 // Tags:    built-in ID3v2 / Vorbis-comment readers + FLAC/WAV duration (metadata.cpp, C++)
 
 #include <gtk/gtk.h>
@@ -109,20 +110,61 @@ typedef struct {
 /* Start pre-rolling the next track when this much time (s) remains. */
 #define PREWARM_MARGIN 5.0
 
-/* Build a playback pipeline for `path` in PAUSED-ready state, WITHOUT starting
- * playback (used by the prewarm worker). Returns a pipeline with one ref taken
- * (the floating ref is sunk) or NULL on failure. The caller owns the ref and
- * the bus watch is NOT attached (the main loop attaches it after claiming). */
-static GstElement *build_paused_pipeline(const char *path, AudioTrace *trace) {
+/* Loudness normalization (RELEASE_GOALS §1): the per-track `rgvolume` element
+ * (gst-plugins-good, tag-driven ReplayGain / EBU R128) is checked once at
+ * startup; when the plugin is missing the toggle is disabled instead of
+ * failing pipeline builds (plugin presence varies with distro packaging). */
+static gboolean rgvolume_available = FALSE;
+
+/* The single playback-pipeline shape (RELEASE_GOALS §1). With loudness
+ * normalization on, `rgvolume` goes between `audioconvert` and the user
+ * `volume` element: upstream so the slider/mute stay the final multiplier
+ * (downstream would re-boost muted audio and defeat mute). `album-mode=FALSE`
+ * forces per-track gain — the property defaults to TRUE and prefers album
+ * gain, which contradicts the per-track requirement. Tracks without
+ * ReplayGain/R128 tags get `fallback-gain` (0 dB: no change), so the element
+ * is inert on untagged libraries by design.
+ * Returns a pipeline with one ref taken (the floating ref is sunk) or NULL on
+ * failure; the caller owns the ref. The source location is already set. */
+static GstElement *build_playback_pipeline(const char *path, gboolean loudnorm) {
   GError *err = NULL;
   GstElement *pipe = gst_parse_launch(
-      "filesrc name=src ! decodebin ! audioconvert ! volume name=vol ! autoaudiosink", NULL);
-  if (!pipe)
+      loudnorm
+          ? "filesrc name=src ! decodebin ! audioconvert ! rgvolume name=lnorm"
+            " ! volume name=vol ! autoaudiosink"
+          : "filesrc name=src ! decodebin ! audioconvert ! volume name=vol"
+            " ! autoaudiosink",
+      &err);
+  if (!pipe) {
+    if (err)
+      g_error_free(err);
     return NULL;
+  }
   g_object_ref_sink(pipe); /* take the floating ref: the caller owns it */
   GstElement *src = gst_bin_get_by_name(GST_BIN(pipe), "src");
   g_object_set(src, "location", path, NULL);
   g_object_unref(src);
+  if (loudnorm) {
+    GstElement *ln = gst_bin_get_by_name(GST_BIN(pipe), "lnorm");
+    g_object_set(ln, "album-mode", FALSE, NULL); /* per-track gain, not album-preferring */
+    g_object_unref(ln);
+    if (gap_debug())
+      g_printerr("[gap] pipeline built with rgvolume (loudness normalization)\n");
+  }
+  return pipe;
+}
+
+/* Build a playback pipeline for `path` in PAUSED-ready state, WITHOUT starting
+ * playback (used by the prewarm worker). Returns a pipeline with one ref taken
+ * (the floating ref is sunk) or NULL on failure. The caller owns the ref and
+ * the bus watch is NOT attached (the main loop attaches it after claiming).
+ * `loudnorm` snapshots the toggle at request time so a mid-flight toggle
+ * cannot mix pipeline shapes inside one prewarm generation. */
+static GstElement *build_paused_pipeline(const char *path, AudioTrace *trace,
+                                         gboolean loudnorm) {
+  GstElement *pipe = build_playback_pipeline(path, loudnorm);
+  if (!pipe)
+    return NULL;
 
   /* Preroll: to PAUSED and wait. This does the probe, decoder init and audio
    * stream setup off the main thread, so the switch at EOS is just a state
@@ -206,6 +248,7 @@ typedef struct {
   GtkWidget *volume_scale;
   GtkWidget *mute_button;
   GtkWidget *mute_icon;      /* image inside mute_button */
+  GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
   GtkWidget *repeat_button;
@@ -219,6 +262,9 @@ typedef struct {
   gboolean muted;             /* mute toggle (RELEASE_GOALS §1): the volume
                                * element carries the real level, so unmuting
                                * restores it with no extra bookkeeping */
+  gboolean loudnorm;          /* loudness normalization (RELEASE_GOALS §1):
+                               * optional per-track rgvolume in the pipeline;
+                               * persisted, off by default */
   double volume;              /* user's volume level, persisted in settings */
   guint *queue;               /* play-order permutation of track indices (owned) */
   guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
@@ -367,6 +413,7 @@ typedef struct {
   AppWin *w;
   char *path;
   int gen;
+  gboolean loudnorm; /* snapshot of the toggle at request time */
 } PrewarmJob;
 
 static gpointer prewarm_worker(gpointer data) {
@@ -374,7 +421,7 @@ static gpointer prewarm_worker(gpointer data) {
   AppWin *w = job->w;
   Player *p = &w->player;
 
-  GstElement *pipe = build_paused_pipeline(job->path, NULL);
+  GstElement *pipe = build_paused_pipeline(job->path, NULL, job->loudnorm);
   if (pipe && atomic_load(&p->prewarm_gen) != job->gen) {
     /* Cancelled by a newer request or a player destroy while prerolling. */
     gst_element_set_state(pipe, GST_STATE_NULL);
@@ -410,6 +457,7 @@ static void prewarm_start(AppWin *w) {
   job->w = w;
   job->path = g_strdup(t->path);
   job->gen = atomic_load(&p->prewarm_gen);
+  job->loudnorm = w->loudnorm;
   p->prewarm_index = (guint)next;
   atomic_store(&p->prewarm_start_us, g_get_monotonic_time());
   atomic_store(&p->prewarm_active, 1);
@@ -440,17 +488,17 @@ static void player_load(AppWin *w, const char *path) {
 
   // Local files: filesrc -> decodebin. (uridecodebin is used by some players,
   // but on certain GStreamer builds it does not answer position queries; the
-  // explicit pipeline below works uniformly for local audio.)
-  GstElement *pipe = gst_parse_launch(
-      "filesrc name=src ! decodebin ! audioconvert ! volume name=vol ! autoaudiosink", NULL);
+  // explicit pipeline below works uniformly for local audio.) The optional
+  // per-track rgvolume element rides along when loudness normalization is on
+  // (RELEASE_GOALS §1) — same builder as the prewarm path, so every pipeline
+  // has one shape.
+  GstElement *pipe = build_playback_pipeline(path, w->loudnorm);
   if (!pipe) {
     show_alert(w, "Could not create playback pipeline", g_strdup(path));
     return;
   }
-  g_object_ref_sink(pipe); /* own the pipeline like the prewarm path does */
 
   player_attach(w, pipe, &trace_cur);
-  g_object_set(w->player.src, "location", path, NULL);
 }
 
 static void player_play(AppWin *w) {
@@ -925,6 +973,8 @@ static void settings_load(AppWin *w) {
     if (!e && vol >= 0.0 && vol <= 1.0)
       w->volume = vol;
     g_clear_error(&e);
+    /* Off when the key is missing (get_boolean returns FALSE on error). */
+    w->loudnorm = g_key_file_get_boolean(kf, "playback", "loudness-normalization", NULL);
   }
   /* missing or corrupt file: keep the defaults */
   g_key_file_free(kf);
@@ -944,6 +994,7 @@ static void settings_save(AppWin *w) {
   GKeyFile *kf = g_key_file_new();
   g_key_file_set_integer(kf, "playback", "repeat-mode", w->repeat_mode);
   g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
+  g_key_file_set_boolean(kf, "playback", "loudness-normalization", w->loudnorm);
   if (w->volume_scale)
     g_key_file_set_double(kf, "playback", "volume",
                           gtk_range_get_value(GTK_RANGE(w->volume_scale)));
@@ -1090,6 +1141,32 @@ static void toggle_mute(AppWin *w) {
   settings_save(w);
 }
 
+/* Loudness normalization toggle (RELEASE_GOALS §1): the rgvolume element is
+ * built into the pipeline per track, so toggling only affects pipelines built
+ * afterwards (cold loads, prewarm/gapless switch-ins) — the live pipeline is
+ * never re-linked. The button is disabled outright when the rgvolume plugin
+ * is missing (startup availability guard in main). */
+static void update_loudnorm_button(AppWin *w) {
+  if (w->loudnorm && rgvolume_available)
+    gtk_widget_add_css_class(w->loudnorm_button, "mode-active");
+  else
+    gtk_widget_remove_css_class(w->loudnorm_button, "mode-active");
+  const char *tip =
+      !rgvolume_available
+          ? "Loudness normalization: unavailable (rgvolume plugin missing)"
+          : w->loudnorm
+              ? "Loudness normalization: on (L) — ReplayGain tags applied to newly loaded tracks"
+              : "Loudness normalization: off (L)";
+  gtk_widget_set_tooltip_text(w->loudnorm_button, tip);
+}
+
+static void toggle_loudnorm(AppWin *w) {
+  if (!rgvolume_available) return;
+  w->loudnorm = !w->loudnorm;
+  settings_save(w);
+  update_loudnorm_button(w);
+}
+
 /* ------------------------------------------------------------------ */
 /* Signals                                                             */
 /* ------------------------------------------------------------------ */
@@ -1136,6 +1213,7 @@ static gboolean on_tick(gpointer user_data) {
 static void on_repeat_clicked(GtkButton *b, gpointer u) { (void)b; cycle_repeat(u); }
 static void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); }
 static void on_mute_clicked(GtkButton *b, gpointer u) { (void)b; toggle_mute(u); }
+static void on_loudnorm_clicked(GtkButton *b, gpointer u) { (void)b; toggle_loudnorm(u); }
 
 /* Seek when the slider moves away from the real position (click/drag/release).
  * value-changed also fires for every tick-driven update: the 1.5 s deadband
@@ -1389,6 +1467,8 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
     case GDK_KEY_S: toggle_shuffle(w); return TRUE;
     case GDK_KEY_m:
     case GDK_KEY_M: toggle_mute(w); return TRUE;
+    case GDK_KEY_l:
+    case GDK_KEY_L: toggle_loudnorm(w); return TRUE;
     default: return FALSE;
   }
 }
@@ -1531,6 +1611,15 @@ static void build_window(AppWin *w) {
   gtk_widget_add_css_class(w->mute_button, "transport");
   g_signal_connect(w->mute_button, "clicked", G_CALLBACK(on_mute_clicked), w);
 
+  /* Loudness normalization (RELEASE_GOALS §1): on/off toggle with the
+   * shuffle mode-active pattern; disabled when the rgvolume plugin is not
+   * installed (startup guard). */
+  w->loudnorm_button = gtk_button_new_with_label("Norm");
+  gtk_widget_add_css_class(w->loudnorm_button, "transport");
+  gtk_widget_set_sensitive(w->loudnorm_button, rgvolume_available);
+  gtk_widget_set_tooltip_text(w->loudnorm_button, "Loudness normalization (L)");
+  g_signal_connect(w->loudnorm_button, "clicked", G_CALLBACK(on_loudnorm_clicked), w);
+
   GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(transport), prev_btn);
@@ -1542,11 +1631,13 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(controls), transport);
   gtk_box_append(GTK_BOX(controls), w->repeat_button);
   gtk_box_append(GTK_BOX(controls), w->shuffle_button);
+  gtk_box_append(GTK_BOX(controls), w->loudnorm_button);
   gtk_box_append(GTK_BOX(controls), w->volume_scale);
   gtk_box_append(GTK_BOX(controls), w->mute_button);
 
   update_mode_buttons(w);
   update_mute_button(w);
+  update_loudnorm_button(w);
 
   /* Playlist */
   w->playlist_box = gtk_list_box_new();
@@ -1730,6 +1821,17 @@ int main(int argc, char **argv) {
   w->pending_paths = pending;
 
   settings_load(w); /* repeat/shuffle modes + volume persist across launches */
+
+  /* Loudness normalization availability guard (RELEASE_GOALS §1): rgvolume
+   * ships in gst-plugins-good, but plugin presence varies with distro
+   * packaging — if it is missing, drop the persisted setting and disable the
+   * toggle rather than failing every pipeline build. */
+  rgvolume_available = gst_element_factory_find("rgvolume") != NULL;
+  if (!rgvolume_available) {
+    if (w->loudnorm)
+      g_printerr("[cascara] rgvolume element not found: loudness normalization disabled\n");
+    w->loudnorm = FALSE;
+  }
 
   w->app = gtk_application_new("org.example.cascara", G_APPLICATION_DEFAULT_FLAGS);
   g_signal_connect(w->app, "startup", G_CALLBACK(on_startup), w);

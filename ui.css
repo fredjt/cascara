@@ -20,6 +20,13 @@ button:hover {
   background-color: alpha(#ffffff, 0.12);
 }
 
+/* Disabled state must be visible: the dark theme paints every button with
+ * the same background, so e.g. the loudness toggle without the rgvolume
+ * plugin would otherwise look identical to an enabled one. */
+button:disabled {
+  opacity: 0.45;
+}
+
 scale trough {
   background-color: alpha(#ffffff, 0.25);
   min-height: 4px;
