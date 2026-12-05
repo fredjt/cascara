@@ -1,4 +1,5 @@
 #include "metadata.hpp"
+#include "meta_c.h" /* C ABI implemented below */
 
 #include <glib.h>
 
@@ -56,10 +57,13 @@ long long syncsafe_int(const std::vector<uint8_t>& d, size_t off, size_t bytes) 
   return v;
 }
 
-std::string utf16be_to_utf8(const uint8_t* p, size_t n) {
+// UTF-16 -> UTF-8. `be` picks the byte order; the caller resolves it from the
+// BOM (or assumes big-endian when there is none, per the ID3v2 "$02 - UTF-16BE"
+// convention). Only the BMP is handled, as before.
+std::string utf16_to_utf8(const uint8_t* p, size_t n, bool be) {
   std::string out;
   for (size_t i = 0; i + 1 < n; i += 2) {
-    uint32_t cp = (p[i] << 8) | p[i + 1];
+    uint32_t cp = be ? ((p[i] << 8) | p[i + 1]) : ((p[i + 1] << 8) | p[i]);
     if (cp == 0xFEFF) continue; // BOM
     if (cp < 0x80)
       out += static_cast<char>(cp);
@@ -91,11 +95,14 @@ std::string decode_id3_text(uint8_t enc, const uint8_t* p, size_t n) {
       }
       return out;
     }
-    case 1: // UTF-16 with BOM
-      if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) return utf16be_to_utf8(p + 2, n - 2);
-      return utf16be_to_utf8(p, n);
+    case 1: // UTF-16 with BOM: the BOM decides the byte order. Taggers write
+      // the little-endian BOM (FF FE) far more often than the big-endian one,
+      // so honouring it is what makes real-world UTF-16 titles legible.
+      if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) return utf16_to_utf8(p + 2, n - 2, false);
+      if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) return utf16_to_utf8(p + 2, n - 2, true);
+      return utf16_to_utf8(p, n, true); /* no BOM: big-endian */
     case 2: // UTF-16BE
-      return utf16be_to_utf8(p, n);
+      return utf16_to_utf8(p, n, true);
     default:
       break; // UTF-8 (3) and others: pass through
   }
@@ -103,6 +110,22 @@ std::string decode_id3_text(uint8_t enc, const uint8_t* p, size_t n) {
   size_t nul = out.find('\0');
   if (nul != std::string::npos) out.erase(nul);
   return out;
+}
+
+// Leading integer of a track/disc string: "3" -> 3, "03" -> 3, "3/12" -> 3,
+// "" or "abc" -> 0. 0 means "unknown" everywhere it is used (callers sort
+// numerically and fall back to insertion order when it is 0).
+int parse_track_number(const std::string& s) {
+  size_t i = 0;
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+  long v = 0;
+  bool any = false;
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+    if (v < 10000) v = v * 10 + (s[i] - '0'); // clamp: only used for ordering
+    ++i;
+    any = true;
+  }
+  return any ? static_cast<int>(v) : 0;
 }
 
 // ID3v2 frame IDs are 4 chars from [A-Z0-9].
@@ -171,6 +194,24 @@ void read_id3v2(const std::vector<uint8_t>& d, Tags& t) {
         t.title = decode_id3_text(enc, body, blen);
       else if (std::strcmp(id, "TPE1") == 0)
         t.artist = decode_id3_text(enc, body, blen);
+      else if (std::strcmp(id, "TALB") == 0)
+        t.album = decode_id3_text(enc, body, blen);
+      else if (std::strcmp(id, "TPE2") == 0)
+        t.album_artist = decode_id3_text(enc, body, blen);
+      else if (std::strcmp(id, "TRCK") == 0)
+        t.track = parse_track_number(decode_id3_text(enc, body, blen));
+      else if (std::strcmp(id, "TPOS") == 0)
+        t.disc = parse_track_number(decode_id3_text(enc, body, blen));
+      else if (std::strcmp(id, "TDRC") == 0) {
+        // v2.4 date frame. Written unconditionally: some taggers emit the
+        // legacy v2.3 TYER alongside it, and TDRC is the authoritative one
+        // whichever order the frames appear in.
+        t.date = decode_id3_text(enc, body, blen);
+      } else if ((std::strcmp(id, "TYER") == 0 || std::strcmp(id, "TDATE") == 0) &&
+                 t.date.empty()) {
+        // v2.3 / v2.2 date frames: only when no v2.4 date was seen.
+        t.date = decode_id3_text(enc, body, blen);
+      }
     }
     off += 10 + static_cast<size_t>(fsz);
   }
@@ -243,6 +284,18 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t) {
         t.title = v;
       else if (k == "artist" && t.artist.empty())
         t.artist = v;
+      // Album fields (RELEASE_GOALS §2). Vorbis comment keys are case
+      // insensitive, hence the lowercased match above.
+      else if (k == "album" && t.album.empty())
+        t.album = v;
+      else if (k == "albumartist" && t.album_artist.empty())
+        t.album_artist = v;
+      else if (k == "date" && t.date.empty())
+        t.date = v;
+      else if ((k == "tracknumber" || k == "track") && t.track == 0)
+        t.track = parse_track_number(v);
+      else if ((k == "discnumber" || k == "disc") && t.disc == 0)
+        t.disc = parse_track_number(v);
       else if (k == "metadata_block_picture" && t.cover.empty()) {
         // Base64-encoded FLAC picture structure (see parse_flac_picture).
         // Some writers split the base64 over lines; keep only alphabet chars.
@@ -270,14 +323,18 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t) {
 void read_flac(const std::vector<uint8_t>& d, Tags& t) {
   if (d.size() < 8 || std::memcmp(d.data(), "fLaC", 4) != 0) return;
   size_t off = 4;
+  bool comment_parsed = false;
   for (int i = 0; i < 64 && off + 4 <= d.size(); ++i) {
     bool last = (d[off] & 0x80) != 0;
     uint8_t btype = d[off] & 0x7F;
     long long len = be_int(d, off + 1, 3);
     if (len < 0 || off + 4 + static_cast<size_t>(len) > d.size()) return;
-    if (btype == 4 && t.title.empty())
+    // One VORBIS_COMMENT block, parsed once: gating on "title already known"
+    // would skip the block entirely and lose the album fields with it.
+    if (btype == 4 && !comment_parsed) {
+      comment_parsed = true;
       parse_vorbis_comment_body(d.data() + off + 4, static_cast<size_t>(len), t);
-    else if (btype == 6 && t.cover.empty())
+    } else if (btype == 6 && t.cover.empty())
       parse_flac_picture(d.data() + off + 4, static_cast<size_t>(len), t.cover);
     off += 4 + static_cast<size_t>(len);
     if (last) return;
@@ -364,10 +421,31 @@ Cover read_cover(const std::string& path) {
 // ---------------------------------------------------------------------------
 double duration_seconds(const std::string& path); // fwd decl
 
-extern "C" void meta_read_tags(const char* path, char** title, char** artist) {
+static char* dup_or_null(const std::string& s) {
+  return s.empty() ? NULL : g_strdup(s.c_str());
+}
+
+extern "C" void meta_read_tags(const char* path, MetaTags* out) {
+  if (!out) return;
+  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0};
   Tags t = read_tags(path ? path : "");
-  if (title) *title = g_strdup(t.title.c_str());
-  if (artist) *artist = g_strdup(t.artist.c_str());
+  out->title = dup_or_null(t.title);
+  out->artist = dup_or_null(t.artist);
+  out->album = dup_or_null(t.album);
+  out->album_artist = dup_or_null(t.album_artist);
+  out->date = dup_or_null(t.date);
+  out->track = t.track;
+  out->disc = t.disc;
+}
+
+extern "C" void meta_tags_free(MetaTags* t) {
+  if (!t) return;
+  g_free(t->title);
+  g_free(t->artist);
+  g_free(t->album);
+  g_free(t->album_artist);
+  g_free(t->date);
+  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0};
 }
 
 // Embedded cover art of `path`, or nothing (both out-params NULL) when the

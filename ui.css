@@ -107,8 +107,36 @@ list row:hover {
   font-weight: bold;
 }
 
+.track-album {
+  color: alpha(currentColor, 0.6);
+  font-size: 13px;
+}
+
 .track-duration {
   color: alpha(currentColor, 0.5);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Album header rows of the grouped view (RELEASE_GOALS §2): a label, not an
+ * entry — no selection or hover feedback, just a slightly raised band. */
+list row.album-header {
+  background-color: alpha(#ffffff, 0.05);
+  border-top: 1px solid alpha(#ffffff, 0.10);
+}
+
+list row.album-header:first-child {
+  border-top: none;
+}
+
+.album-header-title {
+  color: #4f9cf7;
+  font-size: 13px;
+  font-weight: bold;
+}
+
+.album-header-meta {
+  color: alpha(currentColor, 0.55);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 

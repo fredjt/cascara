@@ -18,12 +18,9 @@
 #include <stdatomic.h>
 #include <math.h>
 
-/* The metadata reader lives in C++ (metadata.cpp). */
-void meta_read_tags(const char *path, char **title, char **artist); /* caller frees */
-double meta_duration_seconds(const char *path);                     /* -1 if unknown */
-/* Embedded cover art (RELEASE_GOALS §2): base64 of the raw image bytes plus
- * its declared MIME type; both NULL when the track has no artwork. */
-void meta_read_cover(const char *path, char **mime, char **data_b64); /* caller frees */
+/* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
+ * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
+#include "meta_c.h"
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -230,6 +227,11 @@ typedef struct {
   char *path;     /* owned */
   char *title;    /* owned, may be empty */
   char *artist;   /* owned, may be empty */
+  char *album;        /* owned, may be empty (RELEASE_GOALS §2) */
+  char *album_artist; /* owned, may be empty */
+  char *date;         /* owned, may be empty */
+  int track;      /* track number, 0 when unknown */
+  int disc;       /* disc number, 0 when unknown */
   double duration;/* seconds, -1 if unknown */
 } Track;
 
@@ -256,6 +258,7 @@ typedef struct {
   GtkWidget *mute_button;
   GtkWidget *mute_icon;      /* image inside mute_button */
   GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */
+  GtkWidget *group_button;    /* "group by album" view toggle (RELEASE_GOALS §2) */
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
   GtkWidget *repeat_button;
@@ -263,6 +266,7 @@ typedef struct {
   GtkWidget *shuffle_button;
   GtkWidget *shuffle_icon;
   GtkWidget *playlist_box;    /* GtkListBox */
+  GtkWidget *playlist_header_label; /* "Playlist" / "Playlist — grouped by album" */
 
   RepeatMode repeat_mode;     /* off / all / one */
   gboolean shuffle;           /* separate axis from repeat (MPRIS ShuffleStatus) */
@@ -276,6 +280,13 @@ typedef struct {
   guint *queue;               /* play-order permutation of track indices (owned) */
   guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
   gboolean queue_dirty;       /* set on add/remove/clear or shuffle toggle */
+
+  /* Album grouping view (RELEASE_GOALS §2). Presentation-only: `tracks` stays
+   * the canonical order and playback keeps working over it, so toggling the
+   * view never changes what plays next. `groups` is the view model, rebuilt
+   * whenever the playlist or the toggle changes (see rebuild_playlist_rows). */
+  gboolean group_by_album;
+  GArray *groups;             /* owned; album groups of the current view */
 
   guint tick_id;
 
@@ -634,8 +645,213 @@ static void seek_poll(AppWin *w) {
 /* ------------------------------------------------------------------ */
 /* Playlist UI                                                         */
 /* ------------------------------------------------------------------ */
+/* Rows are hand-built GtkListBoxRows, and every handler used to assume
+ * "row i is track i". Album grouping breaks that on purpose: album headers
+ * are rows too, and tracks move inside their album, so the mapping now lives
+ * on the rows themselves (a RowRef stored on each widget) instead of in a
+ * position. Selection, activation and marking all read that one mapping.
+ *
+ * Grouping is presentation-only. `tracks` stays the canonical order and
+ * playback keeps working over it — pick_next(), the shuffle queue and
+ * prev/next are untouched — so toggling the view can never change what plays
+ * next, and toggling it off restores the original row order exactly. */
 
-static GtkWidget *make_row(const Track *t) {
+static void update_now_playing(AppWin *w); /* defined with the now-playing code */
+
+/* Album column width in characters: fixed so the rows stay aligned, with
+ * end-ellipsizing so a long album name cannot push the title out. */
+#define ALBUM_COLUMN_CHARS 22
+
+/* What a listbox row *is*. Stored as GObject data on the row widget and freed
+ * with it, so a row can never be mistaken for a different track. */
+typedef struct {
+  gboolean header;  /* album header row instead of a track row */
+  guint track;      /* index into w->tracks (unused when header) */
+  guint group;      /* index into w->groups */
+  GtkWidget *album; /* the row's album label; hidden while the view is grouped */
+} RowRef;
+
+/* One album of the grouped view. */
+typedef struct {
+  char *key;   /* normalized grouping key (album artist + album title) */
+  char *album; /* album title; NULL for the synthetic "(no album)" group */
+  char *artist;/* album artist when tagged, else the first track artist */
+  gboolean artist_is_album_artist; /* upgrade rule, see compute_view() */
+  char *date;  /* first non-empty date in the group; NULL when there is none */
+  GArray *entries; /* GroupEntry, sorted into display order */
+} AlbumGroup;
+
+/* A track's place inside its album: its index in w->tracks (the stable
+ * tie-breaker) plus the two numbers the album sort uses. */
+typedef struct {
+  guint index;
+  int disc;
+  int track;
+} GroupEntry;
+
+static const char ROW_REF_KEY[] = "cascara-row";
+
+static RowRef *row_ref(GtkWidget *row) {
+  return row ? g_object_get_data(G_OBJECT(row), ROW_REF_KEY) : NULL;
+}
+
+static void attach_row_ref(GtkWidget *row, gboolean header, guint track,
+                           guint group, GtkWidget *album) {
+  RowRef *r = g_new(RowRef, 1);
+  r->header = header;
+  r->track = track;
+  r->group = group;
+  r->album = album;
+  g_object_set_data_full(G_OBJECT(row), ROW_REF_KEY, r, g_free);
+}
+
+/* The listbox row showing `track`, or NULL. Linear on purpose: the answer has
+ * to agree with the widget tree, and playlists here are small. */
+static GtkWidget *row_for_track(GtkWidget *box, guint track) {
+  for (GtkWidget *c = gtk_widget_get_first_child(box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (r && !r->header && r->track == track) return c;
+  }
+  return NULL;
+}
+
+/* Keep the listbox selection on the current track (used after a rebuild,
+ * where the old row widgets — and with them the selection — are gone). */
+static void select_current_row(AppWin *w) {
+  if (w->current == G_MAXUINT) return;
+  GtkWidget *row = row_for_track(w->playlist_box, w->current);
+  if (row)
+    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+}
+
+/* ------------------------------------------------------------------ */
+/* Album grouping (RELEASE_GOALS §2)                                   */
+/* ------------------------------------------------------------------ */
+
+/* Grouping key of a track: the album artist when the file has one, else the
+ * track artist, combined with the album title, both compared
+ * case-insensitively. The fallback to the track artist is what keeps a
+ * consistently tagged album from splitting in two when only some of its
+ * tracks carry TPE2. Tracks with no album tag at all share one synthetic
+ * group rather than being dropped or scattered. */
+static char *album_group_key(const Track *t) {
+  if (!t->album[0])
+    return g_strdup("(no album)");
+  char *who = g_utf8_strdown(t->album_artist[0] ? t->album_artist : t->artist, -1);
+  char *title = g_utf8_strdown(t->album, -1);
+  char *key = g_strdup_printf("%s\x1f%s", who, title); /* \x1f: cannot occur in a title */
+  g_free(who);
+  g_free(title);
+  return key;
+}
+
+/* The group with `key`, created on first use. Returns a pointer that stays
+ * valid until the next compute_view() (appending can realloc the array). */
+static AlbumGroup *find_group(AppWin *w, const char *key) {
+  for (guint i = 0; i < w->groups->len; i++) {
+    AlbumGroup *g = &g_array_index(w->groups, AlbumGroup, i);
+    if (g_strcmp0(g->key, key) == 0) return g;
+  }
+  AlbumGroup fresh;
+  memset(&fresh, 0, sizeof fresh);
+  fresh.key = g_strdup(key);
+  fresh.entries = g_array_new(FALSE, FALSE, sizeof(GroupEntry));
+  g_array_append_val(w->groups, fresh);
+  return &g_array_index(w->groups, AlbumGroup, w->groups->len - 1);
+}
+
+/* Within an album: disc number, then track number, both numerically (so 2
+ * sorts before 10, not after 1), then insertion order when either number is
+ * missing. Comparing the index as well makes the order total, so the result
+ * does not depend on the sort being stable. */
+static int cmp_group_entry(gconstpointer pa, gconstpointer pb) {
+  const GroupEntry *a = pa, *b = pb;
+  if (a->disc && b->disc && a->disc != b->disc) return a->disc < b->disc ? -1 : 1;
+  if (a->track && b->track && a->track != b->track) return a->track < b->track ? -1 : 1;
+  return a->index < b->index ? -1 : (a->index > b->index ? 1 : 0);
+}
+
+/* Albums alphabetically; the synthetic "(no album)" group always sorts last. */
+static int cmp_album_group(gconstpointer pa, gconstpointer pb) {
+  const AlbumGroup *a = pa, *b = pb;
+  gboolean a_none = !a->album || !a->album[0];
+  gboolean b_none = !b->album || !b->album[0];
+  if (a_none || b_none) return a_none ? (b_none ? 0 : 1) : -1;
+  return g_utf8_collate(a->album, b->album);
+}
+
+static void clear_groups(AppWin *w) {
+  if (!w->groups) return;
+  for (guint i = 0; i < w->groups->len; i++) {
+    AlbumGroup *g = &g_array_index(w->groups, AlbumGroup, i);
+    g_free(g->key);
+    g_free(g->album);
+    g_free(g->artist);
+    g_free(g->date);
+    g_array_free(g->entries, TRUE);
+  }
+  g_array_free(w->groups, TRUE);
+  w->groups = NULL;
+}
+
+/* (Re)build the album groups from w->tracks: one group per album artist +
+ * album title, tracks sorted by disc/track number, groups sorted by album. */
+static void compute_view(AppWin *w) {
+  clear_groups(w);
+  w->groups = g_array_new(FALSE, FALSE, sizeof(AlbumGroup));
+
+  guint i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++) {
+    Track *t = l->data;
+    char *key = album_group_key(t);
+    AlbumGroup *g = find_group(w, key);
+    g_free(key);
+
+    GroupEntry e = { i, t->disc, t->track };
+    g_array_append_val(g->entries, e);
+
+    if (!g->album && t->album[0]) g->album = g_strdup(t->album);
+    if (!g->date && t->date[0]) g->date = g_strdup(t->date);
+    /* The album artist outranks the track artist even when the latter was
+     * seen first, so a group whose tracks only sometimes carry TPE2 still
+     * shows the album artist rather than whichever track came first. */
+    if (t->album_artist[0] && (!g->artist || !g->artist_is_album_artist)) {
+      g_free(g->artist);
+      g->artist = g_strdup(t->album_artist);
+      g->artist_is_album_artist = TRUE;
+    } else if (!g->artist && t->artist[0]) {
+      g->artist = g_strdup(t->artist);
+      g->artist_is_album_artist = FALSE;
+    }
+  }
+
+  for (guint k = 0; k < w->groups->len; k++) {
+    AlbumGroup *g = &g_array_index(w->groups, AlbumGroup, k);
+    g_array_sort(g->entries, cmp_group_entry);
+  }
+  g_array_sort(w->groups, cmp_album_group);
+}
+
+/* "The Testtones · 2019 · 12 tracks" — whichever parts exist, joined with a
+ * middot. */
+static char *album_header_meta(const AlbumGroup *g, guint n_tracks) {
+  GString *s = g_string_new(NULL);
+  if (g->artist && g->artist[0])
+    g_string_append(s, g->artist);
+  if (g->date && g->date[0]) {
+    if (s->len) g_string_append(s, " \xc2\xb7 "); /* · */
+    g_string_append(s, g->date);
+  }
+  if (s->len) g_string_append(s, " \xc2\xb7 ");
+  g_string_append_printf(s, "%u track%s", n_tracks, n_tracks == 1 ? "" : "s");
+  return g_string_free(s, FALSE);
+}
+
+/* One playlist row: title, album column, duration. `track` is the track's
+ * index in w->tracks and `group` its album group (both recorded on the row so
+ * the handlers can map rows back to tracks). */
+static GtkWidget *make_row(const Track *t, guint track, guint group) {
   GtkWidget *row = gtk_list_box_row_new();
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
   gtk_widget_set_hexpand(box, TRUE);
@@ -654,6 +870,18 @@ static GtkWidget *make_row(const Track *t) {
   if (t->artist[0])
     gtk_widget_set_tooltip_text(name, t->artist);
 
+  /* Album column (RELEASE_GOALS §2). A fixed-width, end-ellipsized column so
+   * the rows stay aligned; an untagged track shows a dash rather than a hole.
+   * Hidden while the view is grouped, where the header says it once. */
+  GtkWidget *album = gtk_label_new(t->album[0] ? t->album : "\342\200\224"); /* — */
+  gtk_label_set_width_chars(GTK_LABEL(album), ALBUM_COLUMN_CHARS);
+  gtk_label_set_max_width_chars(GTK_LABEL(album), ALBUM_COLUMN_CHARS);
+  gtk_label_set_ellipsize(GTK_LABEL(album), PANGO_ELLIPSIZE_END);
+  gtk_label_set_xalign(GTK_LABEL(album), 0.0);
+  gtk_widget_add_css_class(album, "track-album");
+  if (t->album[0])
+    gtk_widget_set_tooltip_text(album, t->album);
+
   GtkWidget *dur = gtk_label_new("");
   gtk_widget_add_css_class(dur, "track-duration");
   char buf[32];
@@ -663,29 +891,113 @@ static GtkWidget *make_row(const Track *t) {
   }
 
   gtk_box_append(GTK_BOX(box), name);
+  gtk_box_append(GTK_BOX(box), album);
   gtk_box_append(GTK_BOX(box), dur);
   gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
+  attach_row_ref(row, FALSE, track, group, album);
   return row;
 }
 
+/* An album header row of the grouped view: not selectable, not activatable,
+ * so it is out of the selection, the keyboard navigation and Remove. */
+static GtkWidget *make_header_row(const AlbumGroup *g, guint n_tracks, guint group) {
+  GtkWidget *row = gtk_list_box_row_new();
+  gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+  gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+  gtk_widget_add_css_class(row, "album-header");
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_hexpand(box, TRUE);
+  gtk_widget_set_halign(box, GTK_ALIGN_FILL);
+  gtk_widget_set_margin_top(box, 10);
+  gtk_widget_set_margin_bottom(box, 4);
+  gtk_widget_set_margin_start(box, 12);
+  gtk_widget_set_margin_end(box, 12);
+
+  GtkWidget *title =
+      gtk_label_new(g->album && g->album[0] ? g->album : "(no album)");
+  gtk_widget_set_hexpand(title, TRUE);
+  gtk_widget_set_halign(title, GTK_ALIGN_START);
+  gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+  gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+  gtk_widget_add_css_class(title, "album-header-title");
+
+  char *meta = album_header_meta(g, n_tracks);
+  GtkWidget *meta_label = gtk_label_new(meta);
+  g_free(meta);
+  gtk_widget_add_css_class(meta_label, "album-header-meta");
+
+  gtk_box_append(GTK_BOX(box), title);
+  gtk_box_append(GTK_BOX(box), meta_label);
+  gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
+  attach_row_ref(row, TRUE, 0, group, NULL);
+  return row;
+}
+
+/* Recreate the listbox children from the current view. Called whenever the
+ * playlist or the grouping changes: rebuilding the (small) row set is far
+ * easier to keep correct than patching rows in place, and it is what stops
+ * w->current and the highlighted row from drifting apart. */
+static void rebuild_playlist_rows(AppWin *w) {
+  if (w->group_by_album)
+    compute_view(w);
+  else
+    clear_groups(w);
+
+  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c;) {
+    GtkWidget *next = gtk_widget_get_next_sibling(c);
+    gtk_list_box_remove(GTK_LIST_BOX(w->playlist_box), c);
+    c = next;
+  }
+
+  /* Index -> Track*, so the grouped walk below stays O(n) rather than
+   * O(n^2) through g_list_nth_data(). */
+  GArray *all = g_array_new(FALSE, FALSE, sizeof(Track *));
+  for (GList *l = w->tracks; l; l = l->next)
+    g_array_append_val(all, l->data);
+
+  if (!w->group_by_album) {
+    for (guint i = 0; i < all->len; i++) {
+      GtkWidget *row = make_row(g_array_index(all, Track *, i), i, 0);
+      gtk_widget_set_visible(row_ref(row)->album, TRUE);
+      gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
+    }
+  } else {
+    for (guint gi = 0; gi < w->groups->len; gi++) {
+      AlbumGroup *g = &g_array_index(w->groups, AlbumGroup, gi);
+      GtkWidget *head = make_header_row(g, g->entries->len, gi);
+      gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), head);
+      for (guint k = 0; k < g->entries->len; k++) {
+        GroupEntry *e = &g_array_index(g->entries, GroupEntry, k);
+        if (e->index >= all->len) continue; /* cannot happen; keeps the walk safe */
+        GtkWidget *row = make_row(g_array_index(all, Track *, e->index), e->index, gi);
+        gtk_widget_set_visible(row_ref(row)->album, FALSE);
+        gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
+      }
+    }
+  }
+  g_array_free(all, TRUE);
+
+  select_current_row(w);
+  update_now_playing(w); /* re-mark the current track: the rows are new widgets */
+}
+
 static void refresh_playlist_marks(AppWin *w) {
-  /* highlight the current row's name label */
-  GList *rows = NULL;
-  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-    rows = g_list_prepend(rows, c);
-  rows = g_list_reverse(rows);
-  guint i = 0;
-  for (GList *l = rows; l; l = l->next, i++) {
-    GtkWidget *row = l->data;
-    GtkWidget *box = gtk_widget_get_first_child(row);
+  /* Highlight the current track's name label. The rows are no longer in track
+   * order and headers are interleaved, so the track comes from the row's own
+   * RowRef rather than from its position. */
+  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (!r || r->header) continue;
+    GtkWidget *box = gtk_widget_get_first_child(c);
     GtkWidget *name = box ? gtk_widget_get_first_child(box) : NULL;
     if (!name) continue;
-    if (i == w->current && w->player.state != PL_STOPPED)
+    if (r->track == w->current && w->player.state != PL_STOPPED)
       gtk_widget_add_css_class(name, TRACK_CSS_CURRENT);
     else
       gtk_widget_remove_css_class(name, TRACK_CSS_CURRENT);
   }
-  g_list_free(rows);
 }
 
 /* ------------------------------------------------------------------ */
@@ -896,14 +1208,24 @@ static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboo
     const char *p = l->data;
     Track *t = g_new0(Track, 1);
     t->path = g_strdup(p);
-    meta_read_tags(p, &t->title, &t->artist); /* may return NULLs */
-    if (!t->title) t->title = g_strdup("");
-    if (!t->artist) t->artist = g_strdup("");
+    /* Any field may come back NULL: the tag is simply not in the file. */
+    MetaTags tags;
+    meta_read_tags(p, &tags);
+    t->title = g_strdup(tags.title ? tags.title : "");
+    t->artist = g_strdup(tags.artist ? tags.artist : "");
+    t->album = g_strdup(tags.album ? tags.album : "");
+    t->album_artist = g_strdup(tags.album_artist ? tags.album_artist : "");
+    t->date = g_strdup(tags.date ? tags.date : "");
+    t->track = tags.track;
+    t->disc = tags.disc;
+    meta_tags_free(&tags);
     t->duration = meta_duration_seconds(p);
     w->tracks = g_list_append(w->tracks, t);
-    gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), make_row(t));
   }
   g_list_free_full(paths, g_free);
+  /* The rows are rebuilt as a whole (album groups may have moved) rather than
+   * appended one by one, so a new track lands in the right album. */
+  rebuild_playlist_rows(w);
   if (play_first && first_new < g_list_length(w->tracks)) {
     w->current = first_new;
     Track *t = g_list_nth_data(w->tracks, w->current);
@@ -943,14 +1265,11 @@ static void select_and_play(AppWin *w, guint index) {
     gap_cancel(w); /* anything pre-rolled for the old plan is stale now */
   if (warm) {
     w->current = index;
-    /* keep the UI selection in sync */
-    GList *rows = NULL;
-    for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-      rows = g_list_prepend(rows, c);
-    rows = g_list_reverse(rows);
-    if (index < g_list_length(rows))
-      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(g_list_nth_data(rows, index)));
-    g_list_free(rows);
+    /* keep the UI selection in sync (by track, not by row position: the view
+     * may be grouped, where rows and tracks do not line up) */
+    GtkWidget *row = row_for_track(w->playlist_box, index);
+    if (row)
+      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
     /* Tear the old pipeline down first (it is no longer wanted; the claim
      * already took our warm pipeline out of the slot, and player_destroy
      * bumps the generation, which only cancels OTHER stale work). */
@@ -967,13 +1286,9 @@ static void select_and_play(AppWin *w, guint index) {
 
   w->current = index;
   /* move the listbox selection */
-  GList *rows = NULL;
-  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-    rows = g_list_prepend(rows, c);
-  rows = g_list_reverse(rows);
-  if (index < g_list_length(rows))
-    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(g_list_nth_data(rows, index)));
-  g_list_free(rows);
+  GtkWidget *row = row_for_track(w->playlist_box, index);
+  if (row)
+    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
 
   Track *t = g_list_nth_data(w->tracks, index);
   player_load(w, t->path);
@@ -1095,13 +1410,9 @@ static void auto_advance(AppWin *w) {
       player_play(w);
     }
     /* UI selection + labels follow the new track */
-    GList *rows = NULL;
-    for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-      rows = g_list_prepend(rows, c);
-    rows = g_list_reverse(rows);
-    if (w->current < g_list_length(rows))
-      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(g_list_nth_data(rows, w->current)));
-    g_list_free(rows);
+    GtkWidget *row = row_for_track(w->playlist_box, w->current);
+    if (row)
+      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
   } else {
     /* end of list, repeat off: stop, stay put */
     p->state = PL_STOPPED;
@@ -1163,6 +1474,9 @@ static void settings_load(AppWin *w) {
     g_clear_error(&e);
     /* Off when the key is missing (get_boolean returns FALSE on error). */
     w->loudnorm = g_key_file_get_boolean(kf, "playback", "loudness-normalization", NULL);
+    /* View settings live in their own group: they change what is shown, not
+     * how it plays (RELEASE_GOALS §2 album grouping). */
+    w->group_by_album = g_key_file_get_boolean(kf, "view", "group-by-album", NULL);
   }
   /* missing or corrupt file: keep the defaults */
   g_key_file_free(kf);
@@ -1183,6 +1497,7 @@ static void settings_save(AppWin *w) {
   g_key_file_set_integer(kf, "playback", "repeat-mode", w->repeat_mode);
   g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
   g_key_file_set_boolean(kf, "playback", "loudness-normalization", w->loudnorm);
+  g_key_file_set_boolean(kf, "view", "group-by-album", w->group_by_album);
   if (w->volume_scale)
     g_key_file_set_double(kf, "playback", "volume",
                           gtk_range_get_value(GTK_RANGE(w->volume_scale)));
@@ -1301,6 +1616,31 @@ static void toggle_shuffle(AppWin *w) {
   update_mode_buttons(w);
 }
 
+/* Album grouping (RELEASE_GOALS §2): a view toggle, not a playback mode —
+ * `tracks`, the shuffle queue and prev/next all keep working over the
+ * canonical list, so this only re-lays out the rows. */
+static void update_group_button(AppWin *w) {
+  if (w->group_by_album)
+    gtk_widget_add_css_class(w->group_button, "mode-active");
+  else
+    gtk_widget_remove_css_class(w->group_button, "mode-active");
+  gtk_widget_set_tooltip_text(w->group_button,
+                              w->group_by_album
+                                  ? "Group by album: on (G)"
+                                  : "Group by album: off (G)");
+  gtk_label_set_text(GTK_LABEL(w->playlist_header_label),
+                      w->group_by_album
+                          ? "Playlist \342\200\224 grouped by album" /* — */
+                          : "Playlist");
+}
+
+static void toggle_group_by_album(AppWin *w) {
+  w->group_by_album = !w->group_by_album;
+  settings_save(w);
+  update_group_button(w);
+  rebuild_playlist_rows(w); /* also re-marks the current track */
+}
+
 /* Mute toggle (RELEASE_GOALS §1): the `volume` element's `mute` property
  * is the mute store AND the "remember last non-mute level" store — it
  * zeroes samples while muted but keeps `volume` untouched, so unmute
@@ -1402,6 +1742,7 @@ static void on_repeat_clicked(GtkButton *b, gpointer u) { (void)b; cycle_repeat(
 static void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); }
 static void on_mute_clicked(GtkButton *b, gpointer u) { (void)b; toggle_mute(u); }
 static void on_loudnorm_clicked(GtkButton *b, gpointer u) { (void)b; toggle_loudnorm(u); }
+static void on_group_clicked(GtkButton *b, gpointer u) { (void)b; toggle_group_by_album(u); }
 
 /* Seek when the slider moves away from the real position (click/drag/release).
  * value-changed also fires for every tick-driven update: the 1.5 s deadband
@@ -1424,39 +1765,24 @@ static void on_seek_changed(GtkAdjustment *adj, gpointer user_data) {
   player_seek(w, val);
 }
 
+/* Both handlers read the row's own RowRef: in the grouped view the row's
+ * position is not its track index, and album headers are rows too (they are
+ * not selectable, but stay defensive). */
 static void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
   (void)box;
   AppWin *w = user_data;
-  if (!row) return;
-  GList *rows = NULL;
-  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-    rows = g_list_prepend(rows, c);
-  rows = g_list_reverse(rows);
-  guint i = 0;
-  for (GList *l = rows; l; l = l->next, i++)
-    if (l->data == GTK_WIDGET(row)) {
-      w->current = i;
-      update_now_playing(w); /* re-marks the list */
-      break;
-    }
-  g_list_free(rows);
+  RowRef *r = row_ref(GTK_WIDGET(row));
+  if (!r || r->header) return;
+  w->current = r->track;
+  update_now_playing(w); /* re-marks the list */
 }
 
 static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
   (void)box;
   AppWin *w = user_data;
-  if (!row) return;
-  GList *rows = NULL;
-  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-    rows = g_list_prepend(rows, c);
-  rows = g_list_reverse(rows);
-  guint i = 0;
-  for (GList *l = rows; l; l = l->next, i++)
-    if (l->data == GTK_WIDGET(row)) {
-      select_and_play(w, i);
-      break;
-    }
-  g_list_free(rows);
+  RowRef *r = row_ref(GTK_WIDGET(row));
+  if (!r || r->header) return;
+  select_and_play(w, r->track);
 }
 
 static void on_remove_clicked(GtkButton *b, gpointer user_data) {
@@ -1471,34 +1797,19 @@ static void on_remove_clicked(GtkButton *b, gpointer user_data) {
     idx = w->current;
   } else {
     GtkListBoxRow *sel = gtk_list_box_get_selected_row(GTK_LIST_BOX(w->playlist_box));
-    if (sel) {
-      GList *rows = NULL;
-      for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-        rows = g_list_prepend(rows, c);
-      rows = g_list_reverse(rows);
-      guint i = 0;
-      for (GList *l = rows; l; l = l->next, i++)
-        if (l->data == GTK_WIDGET(sel)) { idx = i; break; }
-      g_list_free(rows);
-    }
+    RowRef *r = sel ? row_ref(GTK_WIDGET(sel)) : NULL;
+    if (r && !r->header)
+      idx = r->track;
   }
 
   if (idx == G_MAXUINT || idx >= g_list_length(w->tracks))
     return; /* nothing to remove */
 
-  /* Remove the row from the list box. */
-  GList *rows = NULL;
-  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; c = gtk_widget_get_next_sibling(c))
-    rows = g_list_prepend(rows, c);
-  rows = g_list_reverse(rows);
-  if (idx < g_list_length(rows))
-    gtk_list_box_remove(GTK_LIST_BOX(w->playlist_box), GTK_WIDGET(g_list_nth_data(rows, idx)));
-  g_list_free(rows);
-
   /* Remove the track from the model. */
   Track *t = g_list_nth_data(w->tracks, idx);
   if (t) {
     g_free(t->path); g_free(t->title); g_free(t->artist);
+    g_free(t->album); g_free(t->album_artist); g_free(t->date);
     w->tracks = g_list_remove(w->tracks, t);
   }
 
@@ -1514,13 +1825,16 @@ static void on_remove_clicked(GtkButton *b, gpointer user_data) {
   }
 
   invalidate_queue(w);
-  update_now_playing(w);
+  /* Rebuild instead of removing one row: the album may have lost its last
+   * track, and the rows below have shifted (this also refreshes the marks). */
+  rebuild_playlist_rows(w);
 }
 
 static void free_track(gpointer p) {
   Track *t = p;
   if (!t) return;
   g_free(t->path); g_free(t->title); g_free(t->artist);
+  g_free(t->album); g_free(t->album_artist); g_free(t->date);
   g_free(t);
 }
 
@@ -1531,13 +1845,9 @@ static void on_clear_clicked(GtkButton *b, gpointer user_data) {
   player_destroy(&w->player);
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
-  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c; ) {
-    GtkWidget *next = gtk_widget_get_next_sibling(c);
-    gtk_list_box_remove(GTK_LIST_BOX(w->playlist_box), c);
-    c = next;
-  }
   w->current = G_MAXUINT;
   invalidate_queue(w);
+  rebuild_playlist_rows(w); /* empties the listbox, drops the album groups */
   gtk_adjustment_set_value(w->pos_adj, 0);
   gtk_label_set_text(GTK_LABEL(w->time_label), "0:00");
   gtk_label_set_text(GTK_LABEL(w->total_label), "--:--");
@@ -1657,6 +1967,8 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
     case GDK_KEY_M: toggle_mute(w); return TRUE;
     case GDK_KEY_l:
     case GDK_KEY_L: toggle_loudnorm(w); return TRUE;
+    case GDK_KEY_g:
+    case GDK_KEY_G: toggle_group_by_album(w); return TRUE;
     default: return FALSE;
   }
 }
@@ -1843,6 +2155,11 @@ static void build_window(AppWin *w) {
   update_mode_buttons(w);
   update_mute_button(w);
   update_loudnorm_button(w);
+  /* update_group_button() is *not* called here: the group button and the
+   * playlist header label it writes to are created further down, and calling
+   * it on the half-built window would assert on NULL widgets (and leave the
+   * toolbar showing "off" while a persisted grouping is on). It is called
+   * once the toolbar exists, below. */
 
   /* Playlist */
   w->playlist_box = gtk_list_box_new();
@@ -1854,9 +2171,9 @@ static void build_window(AppWin *w) {
   gtk_widget_set_vexpand(scroll, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), w->playlist_box);
 
-  GtkWidget *header = gtk_label_new("Playlist");
-  gtk_widget_set_halign(header, GTK_ALIGN_START);
-  gtk_widget_add_css_class(header, "playlist-header");
+  w->playlist_header_label = gtk_label_new("Playlist");
+  gtk_widget_set_halign(w->playlist_header_label, GTK_ALIGN_START);
+  gtk_widget_add_css_class(w->playlist_header_label, "playlist-header");
 
   GtkWidget *add_btn = gtk_button_new_with_label("Add files\342\200\246"); /* … */
   g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_clicked), w);
@@ -1865,10 +2182,24 @@ static void build_window(AppWin *w) {
   GtkWidget *clear_btn = gtk_button_new_with_label("Clear");
   g_signal_connect(clear_btn, "clicked", G_CALLBACK(on_clear_clicked), w);
 
+  /* Album grouping is a view option rather than a list action, so a spacer
+   * pushes it to the right edge of the toolbar. */
+  w->group_button = gtk_button_new_with_label("Group by album");
+  gtk_widget_add_css_class(w->group_button, "transport");
+  g_signal_connect(w->group_button, "clicked", G_CALLBACK(on_group_clicked), w);
+
+  GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_hexpand(spacer, TRUE);
+
   GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_box_append(GTK_BOX(toolbar), add_btn);
   gtk_box_append(GTK_BOX(toolbar), remove_btn);
   gtk_box_append(GTK_BOX(toolbar), clear_btn);
+  gtk_box_append(GTK_BOX(toolbar), spacer);
+  gtk_box_append(GTK_BOX(toolbar), w->group_button);
+
+  /* Now that both widgets exist, sync the toggle to the persisted state. */
+  update_group_button(w);
 
   /* Assemble */
   GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
@@ -1882,7 +2213,7 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(main_box), controls);
   gtk_box_append(GTK_BOX(main_box), toolbar);
   gtk_box_append(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-  gtk_box_append(GTK_BOX(main_box), header);
+  gtk_box_append(GTK_BOX(main_box), w->playlist_header_label);
   gtk_box_append(GTK_BOX(main_box), scroll);
 
   gtk_window_set_child(GTK_WINDOW(w->window), main_box);

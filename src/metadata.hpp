@@ -18,13 +18,25 @@ struct Cover {
 struct Tags {
   std::string title;
   std::string artist;
+  // Album fields (RELEASE_GOALS §2 "Album column / grouping"). Tag names
+  // follow the MusicBrainz Picard mapping table, i.e. what taggers write:
+  // album TALB/ALBUM, album artist TPE2/ALBUMARTIST, disc TPOS/DISCNUMBER,
+  // track TRCK/TRACKNUMBER ("3/12" -> 3), date TDRC (v2.4) / TYER (v2.3) / DATE.
+  // `disc` and `track` are 0 when the file carries none, so callers can treat
+  // 0 as "unknown" and sort numerically instead of lexicographically.
+  std::string album;
+  std::string album_artist;
+  std::string date; // kept verbatim ("2019", "2019-04-05", ...)
+  int disc = 0;
+  int track = 0;
   Cover cover;
 };
 
-// Read basic tags (title/artist, plus cover when it fits) from MP3 (ID3v2),
-// OGG Vorbis and FLAC. Returns an empty struct if the format is unknown or
-// has no tags. Cheap enough to call per added track: only the head of the
-// file is read and oversized artwork is skipped rather than truncated.
+// Read the basic tags (title/artist/album/album-artist/date/track/disc, plus
+// cover when it fits) from MP3 (ID3v2), OGG Vorbis and FLAC. Returns an empty
+// struct if the format is unknown or has no tags. Cheap enough to call per
+// added track: only the head of the file is read and oversized artwork is
+// skipped rather than truncated.
 Tags read_tags(const std::string& path);
 
 // Cover art only (same three containers), read with a larger cap than
