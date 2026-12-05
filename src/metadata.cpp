@@ -39,6 +39,14 @@ long long le_int(const std::vector<uint8_t>& d, size_t off, size_t bytes) {
   return v;
 }
 
+// Same, over a raw byte span of `size` bytes.
+long long le_int_span(const uint8_t* p, size_t size, size_t off, size_t bytes) {
+  if (off + bytes > size) return -1;
+  long long v = 0;
+  for (size_t i = 0; i < bytes; ++i) v |= static_cast<long long>(p[off + i]) << (8 * i);
+  return v;
+}
+
 // Sync-safe integer (ID3v2.4): each byte holds only 7 bits.
 long long syncsafe_int(const std::vector<uint8_t>& d, size_t off, size_t bytes) {
   if (off + bytes > d.size()) return -1;
@@ -105,6 +113,35 @@ bool valid_frame_id(const uint8_t* p) {
   return true;
 }
 
+// ID3v2 APIC frame body: <text-encoding byte> <MIME string, NUL-terminated,
+// always Latin-1> <picture type byte> <description, NUL-terminated per the
+// text encoding (1 NUL for 0/3, 2 for the UTF-16 encodings 1/2; optional in
+// v2.4)> <image bytes to end of frame>. Truncated bodies are rejected rather
+// than yielding a corrupt picture.
+void parse_apic(const uint8_t* body, size_t blen, Tags& t) {
+  if (blen < 2 || !t.cover.empty()) return;
+  uint8_t enc = body[0];
+  size_t i = 1;
+  while (i < blen && body[i]) ++i; // MIME, NUL-terminated
+  if (i >= blen) return;
+  std::string mime(reinterpret_cast<const char*>(body) + 1, i - 1);
+  i += 2; // skip the MIME NUL and the picture-type byte
+  if (enc == 1 || enc == 2) { // UTF-16: description ends at a 0x0000 pair
+    while (i + 1 < blen) {
+      if (body[i] == 0 && body[i + 1] == 0) { i += 2; break; }
+      i += 2;
+    }
+  } else {
+    while (i < blen && body[i]) ++i;
+    if (i < blen) ++i; // skip the NUL when present
+  }
+  if (i >= blen) return;
+  // An empty MIME is legal in ID3v2.4 ("image type is not known"); callers
+  // that sniff the bytes themselves do not care, but keep a sane default.
+  t.cover.mime = mime.empty() ? std::string("image/jpeg") : mime;
+  t.cover.data.assign(body + i, body + blen);
+}
+
 void read_id3v2(const std::vector<uint8_t>& d, Tags& t) {
   if (d.size() < 10 || d[0] != 'I' || d[1] != 'D' || d[2] != '3') return;
   // Header: "ID3" ver(1) flags(1) size(4, sync-safe). Frames start at byte 10.
@@ -119,43 +156,85 @@ void read_id3v2(const std::vector<uint8_t>& d, Tags& t) {
     // v2.4 frame sizes are sync-safe; v2.3 uses plain big-endian.
     long long fsz = (ver >= 4) ? syncsafe_int(d, off + 4, 4) : be_int(d, off + 4, 4);
     if (fsz < 0 || off + 10 + static_cast<size_t>(fsz) > end) break;
-    uint8_t enc = d[off + 10];
-    // The first byte of a text-frame body is the text-encoding selector; the
-    // actual text starts one byte later. (Decoding from byte 0 would prepend a
-    // control character, which GTK renders as a tofu box.)
-    const uint8_t* body = d.data() + off + 11;
-    size_t blen = static_cast<size_t>(fsz) - 1;
-    if (std::strcmp(id, "TIT2") == 0)
-      t.title = decode_id3_text(enc, body, blen);
-    else if (std::strcmp(id, "TPE1") == 0)
-      t.artist = decode_id3_text(enc, body, blen);
+    if (std::strcmp(id, "APIC") == 0) {
+      // parse_apic() consumes the text-encoding byte itself: hand it the
+      // complete frame body.
+      parse_apic(d.data() + off + 10, static_cast<size_t>(fsz), t);
+    } else if (fsz >= 1) {
+      // Text frames: the first body byte is the encoding selector; the text
+      // starts one byte later. (Decoding from byte 0 would prepend a control
+      // character, which GTK renders as a tofu box.)
+      uint8_t enc = d[off + 10];
+      const uint8_t* body = d.data() + off + 11;
+      size_t blen = static_cast<size_t>(fsz) - 1;
+      if (std::strcmp(id, "TIT2") == 0)
+        t.title = decode_id3_text(enc, body, blen);
+      else if (std::strcmp(id, "TPE1") == 0)
+        t.artist = decode_id3_text(enc, body, blen);
+    }
     off += 10 + static_cast<size_t>(fsz);
   }
 }
 
-// Parse a Vorbis comment header packet (first byte is the 0x03 marker).
-// Ogg Vorbis comment header packet layout (all integers little-endian):
-//   [0]     packet type (0x03)
-//   [1..6]  "vorbis" codec string
-//   [7..10] vendor string length (4, LE)
-//   [11..]  vendor string
-//   then    number of user comments (4, LE), each "KEY=VALUE" with a
-//           4-byte LE length prefix, and finally a 4-byte checksum.
+// The FLAC picture structure, shared by the Vorbis METADATA_BLOCK_PICTURE
+// comment (base64-encoded) and the native FLAC PICTURE metadata block
+// (stored verbatim). All integers are big-endian (FLAC convention, also for
+// the base64-decoded Vorbis payload):
+//   type(4) | mime-len(4) mime | desc-len(4) desc |
+//   width(4) height(4) depth(4) colors(4) | picture-len(4) picture
+bool parse_flac_picture(const uint8_t* p, size_t n, Cover& c) {
+  if (n < 32 || !c.empty()) return false;
+  long long mlen = 0, dlen = 0, plen = 0;
+  // memcpy the 32-bit BE length fields: n bounds were checked by callers.
+  auto be32 = [&](size_t off) -> long long {
+    long long v = 0;
+    for (int i = 0; i < 4; ++i) v = (v << 8) | p[off + i];
+    return v;
+  };
+  mlen = be32(4);
+  if (mlen < 0 || 8 + mlen + 4 > static_cast<long long>(n)) return false;
+  std::string mime(reinterpret_cast<const char*>(p) + 8, static_cast<size_t>(mlen));
+  size_t off = 8 + static_cast<size_t>(mlen);
+  dlen = be32(off);
+  if (dlen < 0 || off + 4 + static_cast<size_t>(dlen) + 16 + 4 > n) return false;
+  off += 4 + static_cast<size_t>(dlen); // description
+  off += 16;                            // width, height, depth, colors
+  plen = be32(off);
+  if (plen <= 0 || off + 4 + static_cast<size_t>(plen) > n) return false;
+  c.mime = mime;
+  c.data.assign(p + off + 4, p + off + 4 + static_cast<size_t>(plen));
+  return true;
+}
+
+void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t);
+
+// Parse an Ogg Vorbis comment header packet: 0x03 "vorbis" marker, then the
+// shared comment body (see parse_vorbis_comment_body).
 void parse_vorbis_comment(const std::vector<uint8_t>& p, Tags& t) {
   if (p.size() < 11 || p[0] != 0x03 ||
       std::memcmp(p.data() + 1, "vorbis", 6) != 0)
     return;
-  size_t pos = 7; // after type + "vorbis"
-  long long vlen = le_int(p, pos, 4); // vendor string length
-  if (vlen < 0 || pos + 4 + static_cast<size_t>(vlen) > p.size()) return;
+  parse_vorbis_comment_body(p.data() + 7, p.size() - 7, t);
+}
+
+// Parse the body of a Vorbis comment structure (all integers little-endian):
+//   [0..3]  vendor string length
+//   [4..]   vendor string, then number of user comments (4, LE), each
+//           "KEY=VALUE" with a 4-byte LE length prefix, and finally a single
+//           0x01 terminator (Ogg packets) / nothing more (FLAC blocks).
+// `p` points at the vendor-length field; `size` is the remaining byte count.
+void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t) {
+  size_t pos = 0;
+  long long vlen = le_int_span(p, size, pos, 4); // vendor string length
+  if (vlen < 0 || pos + 4 + static_cast<size_t>(vlen) > size) return;
   pos += 4 + static_cast<size_t>(vlen);
-  long long cnt = le_int(p, pos, 4); // number of user comments
+  long long cnt = le_int_span(p, size, pos, 4); // number of user comments
   if (cnt < 0) return;
   pos += 4;
-  for (long long i = 0; i < cnt && pos + 4 <= p.size(); ++i) {
-    long long len = le_int(p, pos, 4);
-    if (len < 0 || pos + 4 + static_cast<size_t>(len) > p.size()) break;
-    std::string c(reinterpret_cast<const char*>(p.data() + pos + 4), static_cast<size_t>(len));
+  for (long long i = 0; i < cnt && pos + 4 <= size; ++i) {
+    long long len = le_int_span(p, size, pos, 4);
+    if (len < 0 || pos + 4 + static_cast<size_t>(len) > size) break;
+    std::string c(reinterpret_cast<const char*>(p + pos + 4), static_cast<size_t>(len));
     auto eq = c.find('=');
     if (eq != std::string::npos) {
       std::string k = c.substr(0, eq), v = c.substr(eq + 1);
@@ -164,17 +243,57 @@ void parse_vorbis_comment(const std::vector<uint8_t>& p, Tags& t) {
         t.title = v;
       else if (k == "artist" && t.artist.empty())
         t.artist = v;
+      else if (k == "metadata_block_picture" && t.cover.empty()) {
+        // Base64-encoded FLAC picture structure (see parse_flac_picture).
+        // Some writers split the base64 over lines; keep only alphabet chars.
+        std::string b64;
+        b64.reserve(v.size());
+        for (char ch : v)
+          if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' || ch == '=')
+            b64 += ch;
+        gsize n = 0;
+        guchar* raw = g_base64_decode(b64.c_str(), &n);
+        if (raw) {
+          parse_flac_picture(raw, n, t.cover);
+          g_free(raw);
+        }
+      }
     }
     pos += 4 + static_cast<size_t>(len);
   }
 }
 
+// Walk FLAC metadata blocks ("fLaC" + header/size/type blocks), decoding
+// VORBIS_COMMENT (type 4) tags and the first PICTURE (type 6) block. Blocks
+// are walked to the end: writers may order PICTURE before VORBIS_COMMENT.
+void read_flac(const std::vector<uint8_t>& d, Tags& t) {
+  if (d.size() < 8 || std::memcmp(d.data(), "fLaC", 4) != 0) return;
+  size_t off = 4;
+  for (int i = 0; i < 64 && off + 4 <= d.size(); ++i) {
+    bool last = (d[off] & 0x80) != 0;
+    uint8_t btype = d[off] & 0x7F;
+    long long len = be_int(d, off + 1, 3);
+    if (len < 0 || off + 4 + static_cast<size_t>(len) > d.size()) return;
+    if (btype == 4 && t.title.empty())
+      parse_vorbis_comment_body(d.data() + off + 4, static_cast<size_t>(len), t);
+    else if (btype == 6 && t.cover.empty())
+      parse_flac_picture(d.data() + off + 4, static_cast<size_t>(len), t.cover);
+    off += 4 + static_cast<size_t>(len);
+    if (last) return;
+  }
+}
+
 // Walk the Ogg pages, reconstruct packets via the lacing table, and feed any
 // Vorbis comment header (packet starting with 0x03) to parse_vorbis_comment.
-void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t) {
+// `max_pages` bounds the walk: the comment header packet is always among the
+// first pages, but a large METADATA_BLOCK_PICTURE comment spans many pages
+// (each Ogg page carries at most ~64 KiB), so the cover-reading path allows
+// more pages than the cheap per-add tag read.
+void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t, int max_pages) {
   size_t off = 0;
   std::vector<uint8_t> pending; // packet carried across page boundaries
-  for (int page = 0; page < 8 && off + 27 <= d.size(); ++page) {
+  for (int page = 0; page < max_pages && off + 27 <= d.size(); ++page) {
     if (std::memcmp(d.data() + off, "OggS", 4) != 0) return;
     uint8_t ptype = d[off + 5];
     size_t nsegs = d[off + 26];
@@ -187,7 +306,10 @@ void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t) {
       if (seg_off + i >= d.size()) return;
       uint8_t L = d[seg_off + i];
       if (data_off + L > d.size()) return; // truncated
-      if (new_packet) pending.clear();
+      if (new_packet) { // first segment of a fresh packet: start over
+        pending.clear();
+        new_packet = false;
+      }
       pending.insert(pending.end(), d.data() + data_off, d.data() + data_off + L);
       data_off += L;
       if (L < 255) { // end of packet
@@ -205,17 +327,36 @@ void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t) {
   }
 }
 
+// How much of a file each read path may load. The tag read runs for every
+// track added and only needs the header/comment packets; the cover read runs
+// once per track change and must reach full-size embedded artwork (APIC and
+// FLAC PICTURE bodies sit inside the metadata region, at the head of the
+// file, but can be megabytes for high-res scans).
+constexpr size_t TAGS_LIMIT = 1024 * 1024;         // 1 MiB
+constexpr size_t COVER_LIMIT = 8 * 1024 * 1024;    // 8 MiB
+constexpr int VORBIS_PAGES_TAGS = 8;
+constexpr int VORBIS_PAGES_COVER = 160; // ~10 MiB of pages worst case
+
 } // namespace
 
-Tags read_tags(const std::string& path) {
+static Tags fill_tags(const std::vector<uint8_t>& d, int vorbis_pages) {
   Tags t;
-  auto d = read_file(path, 1024 * 1024);
   if (d.size() < 4) return t;
   if (d[0] == 'I' && d[1] == 'D' && d[2] == '3')
     read_id3v2(d, t);
   else if (std::memcmp(d.data(), "OggS", 4) == 0)
-    read_vorbis_comments(d, t);
+    read_vorbis_comments(d, t, vorbis_pages);
+  else if (std::memcmp(d.data(), "fLaC", 4) == 0)
+    read_flac(d, t);
   return t;
+}
+
+Tags read_tags(const std::string& path) {
+  return fill_tags(read_file(path, TAGS_LIMIT), VORBIS_PAGES_TAGS);
+}
+
+Cover read_cover(const std::string& path) {
+  return fill_tags(read_file(path, COVER_LIMIT), VORBIS_PAGES_COVER).cover;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +368,21 @@ extern "C" void meta_read_tags(const char* path, char** title, char** artist) {
   Tags t = read_tags(path ? path : "");
   if (title) *title = g_strdup(t.title.c_str());
   if (artist) *artist = g_strdup(t.artist.c_str());
+}
+
+// Embedded cover art of `path`, or nothing (both out-params NULL) when the
+// file has no artwork. `data_b64` is base64 of the raw image bytes (GBase64
+// alphabet, no line breaks); `mime` is the declared image type, possibly an
+// empty string. Caller frees both with g_free().
+extern "C" void meta_read_cover(const char* path, char** mime, char** data_b64) {
+  if (mime) *mime = NULL;
+  if (data_b64) *data_b64 = NULL;
+  Cover c = read_cover(path ? path : "");
+  if (c.empty()) return;
+  char* b64 = g_base64_encode(c.data.data(), c.data.size());
+  if (data_b64) *data_b64 = b64;
+  else g_free(b64);
+  if (mime) *mime = g_strdup(c.mime.c_str());
 }
 
 extern "C" double meta_duration_seconds(const char* path) {

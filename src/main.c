@@ -21,6 +21,9 @@
 /* The metadata reader lives in C++ (metadata.cpp). */
 void meta_read_tags(const char *path, char **title, char **artist); /* caller frees */
 double meta_duration_seconds(const char *path);                     /* -1 if unknown */
+/* Embedded cover art (RELEASE_GOALS §2): base64 of the raw image bytes plus
+ * its declared MIME type; both NULL when the track has no artwork. */
+void meta_read_cover(const char *path, char **mime, char **data_b64); /* caller frees */
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -239,6 +242,10 @@ typedef struct {
   GList *pending_paths;       /* command-line files, loaded on activate */
 
   GtkWidget *window;
+  GtkWidget *cover_area;      /* album-art tile next to the now-playing labels */
+  GdkPixbuf *cover_pixbuf;    /* owned; NULL -> initial-letter fallback tile */
+  char *cover_for_path;       /* path cover_pixbuf was loaded for (change cache) */
+  gunichar cover_letter;      /* first char of the track for the fallback tile */
   GtkWidget *title_label;
   GtkWidget *artist_label;
   GtkWidget *time_label;
@@ -681,6 +688,177 @@ static void refresh_playlist_marks(AppWin *w) {
   g_list_free(rows);
 }
 
+/* ------------------------------------------------------------------ */
+/* Cover art (RELEASE_GOALS §2)                                        */
+/* ------------------------------------------------------------------ */
+/* Embedded artwork (ID3v2 APIC / Vorbis METADATA_BLOCK_PICTURE / FLAC
+ * PICTURE, decoded in metadata.cpp) is drawn on a GtkDrawingArea beside the
+ * now-playing labels. Tracks without artwork — or with an image gdk-pixbuf
+ * cannot load — fall back to a generated initial-letter tile whose colour is
+ * hashed from the track path, so each track keeps a stable, distinct tile. */
+
+#define COVER_SIZE 96 /* tile edge in px */
+
+/* Rounded-rectangle path used for both the clip and the tile border. */
+static void cover_rounded_path(cairo_t *cr, int w, int h) {
+  const double r = 10;
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, w - r, r, r, -G_PI_2, 0);
+  cairo_arc(cr, w - r, h - r, r, 0, G_PI_2);
+  cairo_arc(cr, r, h - r, r, G_PI_2, G_PI);
+  cairo_arc(cr, r, r, r, G_PI, 3 * G_PI_2);
+  cairo_close_path(cr);
+}
+
+/* FNV-1a: stable per-track colour for the fallback tile. */
+static guint32 cover_hash(const char *s) {
+  guint32 h = 2166136261u;
+  for (; *s; ++s) { h ^= (guchar)*s; h *= 16777619u; }
+  return h;
+}
+
+static void on_cover_draw(GtkDrawingArea *area, cairo_t *cr, int width,
+                          int height, gpointer user_data) {
+  AppWin *w = user_data;
+  (void)area;
+
+  cairo_save(cr);
+  cover_rounded_path(cr, width, height);
+  cairo_clip(cr);
+
+  if (w->cover_pixbuf) {
+    /* object-fit: cover — the pixbuf was scaled at load time to fill the
+     * tile, so centre it and let the rounded clip crop the overflow. */
+    double dx = (width - gdk_pixbuf_get_width(w->cover_pixbuf)) / 2.0;
+    double dy = (height - gdk_pixbuf_get_height(w->cover_pixbuf)) / 2.0;
+    /* Deprecated in GDK 4.20 as part of the GdkPixbuf phase-out; the
+     * snapshot/texture replacements are not reachable from the cairo-based
+     * GtkDrawingArea draw callback, and this app draws its own rounded tile. */
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gdk_cairo_set_source_pixbuf(cr, w->cover_pixbuf, dx, dy);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    cairo_paint(cr);
+  } else {
+    /* Initial-letter tile: muted hue from the track hash, dark enough for
+     * the dark theme, white letter on top. */
+    double hue = (cover_hash(w->cover_for_path ? w->cover_for_path : "?") % 360) / 360.0;
+    double s = 0.45, l = 0.38;
+    double c = (1 - fabs(2 * l - 1)) * s;
+    double hp = hue * 6;
+    double x = c * (1 - fabs(fmod(hp, 2) - 1));
+    double r = 0, g = 0, b = 0;
+    if (hp < 1)      { r = c; g = x; }
+    else if (hp < 2) { r = x; g = c; }
+    else if (hp < 3) { g = c; b = x; }
+    else if (hp < 4) { g = x; b = c; }
+    else if (hp < 5) { r = x; b = c; }
+    else             { r = c; b = x; }
+    double m = l - c / 2;
+    cairo_set_source_rgb(cr, r + m, g + m, b + m);
+    cairo_paint(cr);
+
+    char letter[8] = "?";
+    if (w->cover_letter)
+      g_unichar_to_utf8(w->cover_letter, letter);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, COVER_SIZE * 0.45);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, letter, &ext);
+    cairo_move_to(cr, (width - ext.width) / 2 - ext.x_bearing,
+                  (height - ext.height) / 2 - ext.y_bearing);
+    cairo_show_text(cr, letter);
+  }
+  cairo_restore(cr);
+
+  /* Hairline border, matching the button styling in ui.css. */
+  cover_rounded_path(cr, width, height);
+  cairo_set_source_rgba(cr, 1, 1, 1, 0.15);
+  cairo_set_line_width(cr, 1);
+  cairo_stroke(cr);
+}
+
+/* Load (or clear) the cover shown for the current track. `cover_for_path`
+ * caches what is on screen so the many update_now_playing() callers —
+ * including per-row-selection refreshes — do not re-read the file; the real
+ * IO happens only when the current track actually changes. */
+static void update_cover(AppWin *w) {
+  const char *path = NULL;
+  const char *label = NULL; /* display text for the fallback tile's letter */
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    path = t->path;
+    label = t->title[0] ? t->title : NULL;
+  }
+  if (g_strcmp0(path, w->cover_for_path) == 0) return; /* already showing */
+  g_free(w->cover_for_path);
+  w->cover_for_path = g_strdup(path); /* NULL when nothing is loaded */
+  g_clear_object(&w->cover_pixbuf);
+  w->cover_letter = 0;
+
+  if (path) {
+    char *mime = NULL, *b64 = NULL;
+    meta_read_cover(path, &mime, &b64);
+    if (b64) {
+      gsize n = 0;
+      guchar *raw = g_base64_decode(b64, &n);
+      if (raw && n > 0) {
+        /* Decode through a pixbuf loader: format-agnostic (the loader set
+         * installed on the system decides what is supported — JPEG/PNG on
+         * typical desktops) and reports failures via GError instead of
+         * guessing. Unsupported formats simply fall through to the tile. */
+        GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+        if (loader) {
+          gdk_pixbuf_loader_write(loader, raw, n, NULL);
+          gdk_pixbuf_loader_close(loader, NULL);
+          GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
+          if (pb) g_object_ref(pb); /* loader owns its pixbuf */
+          w->cover_pixbuf = pb;
+          g_object_unref(loader);
+        }
+        g_free(raw);
+        if (w->cover_pixbuf) {
+          /* Scale to fill a 2x tile (object-fit: cover) so a 4000x4000 scan
+           * does not stay resident; smaller images are left untouched. */
+          int pw = gdk_pixbuf_get_width(w->cover_pixbuf);
+          int ph = gdk_pixbuf_get_height(w->cover_pixbuf);
+          double sc = fmax((double)(2 * COVER_SIZE) / pw,
+                           (double)(2 * COVER_SIZE) / ph);
+          if (sc > 1.0) {
+            int tw = (int)(pw * sc), th = (int)(ph * sc);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            GdkPixbuf *scaled = gdk_pixbuf_scale_simple(
+                w->cover_pixbuf, tw, th, GDK_INTERP_BILINEAR);
+            g_object_unref(w->cover_pixbuf);
+            w->cover_pixbuf = scaled;
+          }
+        }
+      }
+    }
+    g_free(mime);
+    g_free(b64);
+
+    if (!w->cover_pixbuf) {
+      /* Fallback tile: first character of the now-playing label (title, or
+       * the file stem when the track is untagged). */
+      if (!label) {
+        char *stem = file_stem(path);
+        w->cover_letter = g_utf8_get_char_validated(stem, -1);
+        g_free(stem);
+      } else {
+        w->cover_letter = g_utf8_get_char_validated(label, -1);
+      }
+      if (w->cover_letter == (gunichar)-1 || w->cover_letter == (gunichar)-2)
+        w->cover_letter = '?';
+      else
+        w->cover_letter = g_unichar_tolower(w->cover_letter);
+    }
+  }
+  gtk_widget_queue_draw(w->cover_area);
+}
+
 static void update_now_playing(AppWin *w) {
   if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
     Track *t = g_list_nth_data(w->tracks, w->current);
@@ -691,6 +869,7 @@ static void update_now_playing(AppWin *w) {
     gtk_label_set_text(GTK_LABEL(w->title_label), "No track loaded");
     gtk_label_set_text(GTK_LABEL(w->artist_label), "");
   }
+  update_cover(w); /* no-op unless the current track changed */
   /* play/pause icon */
   if (w->player.state == PL_PLAYING)
     gtk_image_set_from_icon_name(GTK_IMAGE(w->play_icon), "media-playback-pause-symbolic");
@@ -1536,7 +1715,14 @@ static void build_window(AppWin *w) {
   gtk_window_set_title(GTK_WINDOW(w->window), "Cascara");
   gtk_window_set_default_size(GTK_WINDOW(w->window), 820, 560);
 
-  /* Now playing */
+  /* Now playing: cover tile beside the title/artist labels (RELEASE_GOALS
+   * §2). The tile shows the embedded artwork, or the initial-letter fallback. */
+  w->cover_area = gtk_drawing_area_new();
+  gtk_widget_set_size_request(w->cover_area, COVER_SIZE, COVER_SIZE);
+  gtk_widget_set_valign(w->cover_area, GTK_ALIGN_CENTER);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(w->cover_area),
+                                 on_cover_draw, w, NULL);
+
   w->title_label = gtk_label_new("No track loaded");
   gtk_widget_add_css_class(w->title_label, "song-title");
   gtk_widget_set_halign(w->title_label, GTK_ALIGN_CENTER);
@@ -1544,6 +1730,16 @@ static void build_window(AppWin *w) {
   w->artist_label = gtk_label_new("");
   gtk_widget_add_css_class(w->artist_label, "song-artist");
   gtk_widget_set_halign(w->artist_label, GTK_ALIGN_CENTER);
+
+  GtkWidget *label_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_valign(label_col, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(label_col), w->title_label);
+  gtk_box_append(GTK_BOX(label_col), w->artist_label);
+
+  GtkWidget *now_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+  gtk_widget_set_halign(now_row, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(now_row), w->cover_area);
+  gtk_box_append(GTK_BOX(now_row), label_col);
 
   /* Seek bar */
   w->pos_adj = GTK_ADJUSTMENT(gtk_adjustment_new(0, 0, 1, 0.5, 5, 0));
@@ -1672,8 +1868,7 @@ static void build_window(AppWin *w) {
   gtk_widget_set_margin_start(main_box, 20);
   gtk_widget_set_margin_end(main_box, 20);
 
-  gtk_box_append(GTK_BOX(main_box), w->title_label);
-  gtk_box_append(GTK_BOX(main_box), w->artist_label);
+  gtk_box_append(GTK_BOX(main_box), now_row);
   gtk_box_append(GTK_BOX(main_box), seek_box);
   gtk_box_append(GTK_BOX(main_box), controls);
   gtk_box_append(GTK_BOX(main_box), toolbar);
@@ -1847,6 +2042,8 @@ int main(int argc, char **argv) {
   g_free(w->queue);
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
+  g_clear_object(&w->cover_pixbuf);
+  g_free(w->cover_for_path);
   g_clear_object(&w->app);
   g_free(w);
   return status;
