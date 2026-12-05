@@ -727,17 +727,24 @@ static void on_cover_draw(GtkDrawingArea *area, cairo_t *cr, int width,
   cairo_clip(cr);
 
   if (w->cover_pixbuf) {
-    /* object-fit: cover — the pixbuf was scaled at load time to fill the
-     * tile, so centre it and let the rounded clip crop the overflow. */
-    double dx = (width - gdk_pixbuf_get_width(w->cover_pixbuf)) / 2.0;
-    double dy = (height - gdk_pixbuf_get_height(w->cover_pixbuf)) / 2.0;
+    /* object-fit: cover — scale the pixbuf through the cairo matrix so it
+     * fills the tile at the widget's actual size and scale factor (the old
+     * load-time 2x assumption cropped a hole out of the middle on 1x
+     * displays); the rounded clip crops the overflow. */
+    double pw = gdk_pixbuf_get_width(w->cover_pixbuf);
+    double ph = gdk_pixbuf_get_height(w->cover_pixbuf);
+    double sc = fmax(width / pw, height / ph);
+    cairo_save(cr);
+    cairo_translate(cr, (width - pw * sc) / 2.0, (height - ph * sc) / 2.0);
+    cairo_scale(cr, sc, sc);
     /* Deprecated in GDK 4.20 as part of the GdkPixbuf phase-out; the
      * snapshot/texture replacements are not reachable from the cairo-based
      * GtkDrawingArea draw callback, and this app draws its own rounded tile. */
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    gdk_cairo_set_source_pixbuf(cr, w->cover_pixbuf, dx, dy);
+    gdk_cairo_set_source_pixbuf(cr, w->cover_pixbuf, 0, 0);
     G_GNUC_END_IGNORE_DEPRECATIONS
     cairo_paint(cr);
+    cairo_restore(cr);
   } else {
     /* Initial-letter tile: muted hue from the track hash, dark enough for
      * the dark theme, white letter on top. */
@@ -762,7 +769,7 @@ static void on_cover_draw(GtkDrawingArea *area, cairo_t *cr, int width,
       g_unichar_to_utf8(w->cover_letter, letter);
     cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_BOLD);
-    cairo_set_font_size(cr, COVER_SIZE * 0.45);
+    cairo_set_font_size(cr, height * 0.45); /* device px: HiDPI-safe */
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_text_extents_t ext;
     cairo_text_extents(cr, letter, &ext);
@@ -819,14 +826,16 @@ static void update_cover(AppWin *w) {
         }
         g_free(raw);
         if (w->cover_pixbuf) {
-          /* Scale to fill a 2x tile (object-fit: cover) so a 4000x4000 scan
-           * does not stay resident; smaller images are left untouched. */
+          /* Memory cap only: downscale huge scans (a 4000x4000 pixbuf is
+           * 64 MB) so they do not stay resident. The draw callback does the
+           * object-fit: cover scaling to the tile's real size, so nothing
+           * here may assume a display scale factor. */
           int pw = gdk_pixbuf_get_width(w->cover_pixbuf);
           int ph = gdk_pixbuf_get_height(w->cover_pixbuf);
-          double sc = fmax((double)(2 * COVER_SIZE) / pw,
-                           (double)(2 * COVER_SIZE) / ph);
-          if (sc > 1.0) {
-            int tw = (int)(pw * sc), th = (int)(ph * sc);
+          const int cap = 512;
+          if (pw > cap || ph > cap) {
+            double s = fmin((double)cap / pw, (double)cap / ph);
+            int tw = (int)(pw * s), th = (int)(ph * s);
             if (tw < 1) tw = 1;
             if (th < 1) th = 1;
             GdkPixbuf *scaled = gdk_pixbuf_scale_simple(
