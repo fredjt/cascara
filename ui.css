@@ -92,6 +92,32 @@ list row:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* Search / filter box (RELEASE_GOALS §2): styled like the app's buttons so
+ * the dark theme stays self-contained (the base Adwaita entry would sit
+ * light-on-light against this window). */
+entry {
+  background-color: #2a2d37;
+  color: #e8eaf0;
+  border: 1px solid alpha(#ffffff, 0.15);
+  border-radius: 8px;
+  padding: 5px 10px;
+}
+
+entry:focus-within {
+  border-color: #4f9cf7;
+}
+
+.search-count {
+  color: alpha(currentColor, 0.6);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Zero-match state: same amber accent the "seeking…" state uses. */
+.search-count.search-none {
+  color: #f2b04e;
+}
+
 .playlist-header {
   padding: 8px 16px;
   border-bottom: 1px solid alpha(#ffffff, 0.12);

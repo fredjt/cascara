@@ -267,6 +267,9 @@ typedef struct {
   GtkWidget *shuffle_icon;
   GtkWidget *playlist_box;    /* GtkListBox */
   GtkWidget *playlist_header_label; /* "Playlist" / "Playlist — grouped by album" */
+  GtkWidget *search_entry;    /* live playlist filter (RELEASE_GOALS §2) */
+  GtkWidget *search_count_label; /* "N of M" / "no matches" while filtering */
+  char *filter;               /* lowercased query; NULL/empty = no filtering */
 
   RepeatMode repeat_mode;     /* off / all / one */
   gboolean shuffle;           /* separate axis from repeat (MPRIS ShuffleStatus) */
@@ -726,6 +729,81 @@ static void select_current_row(AppWin *w) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Search / filter (RELEASE_GOALS §2)                                  */
+/* ------------------------------------------------------------------ */
+/* The filter box above the playlist narrows the *visible* rows only:
+ * `tracks`, the playback order and the shuffle queue are untouched (the
+ * same presentation-only rule album grouping follows), and clearing the
+ * query restores exactly the same list. A track matches when the query is
+ * a case-insensitive substring of anything the row shows: its title (or
+ * file name when untagged), artist, album artist or album.
+ *
+ * In the grouped view an album header is shown only while at least one of
+ * its tracks is visible — the §2 interaction note: a filter must never
+ * hide a header that still has tracks under it — and the header counts
+ * matches out of the album's total. */
+
+static gboolean text_contains_ci(const char *haystack, const char *needle_lc) {
+  if (!needle_lc || !*needle_lc) return TRUE;
+  if (!haystack || !*haystack) return FALSE;
+  char *h = g_utf8_strdown(haystack, -1);
+  gboolean hit = g_strstr_len(h, -1, needle_lc) != NULL;
+  g_free(h);
+  return hit;
+}
+
+static gboolean track_matches_filter(const Track *t, const char *needle_lc) {
+  if (!needle_lc || !*needle_lc) return TRUE;
+  /* The file stem: what an untagged track's row shows as its title. */
+  char *stem = file_stem(t->path);
+  gboolean hit = text_contains_ci(stem, needle_lc)
+              || text_contains_ci(t->title, needle_lc)
+              || text_contains_ci(t->artist, needle_lc)
+              || text_contains_ci(t->album_artist, needle_lc)
+              || text_contains_ci(t->album, needle_lc);
+  g_free(stem);
+  return hit;
+}
+
+/* Store the query (trimmed, lowercased) for rebuild_playlist_rows(). */
+static void set_filter(AppWin *w, const char *text) {
+  g_free(w->filter);
+  w->filter = NULL;
+  char *raw = g_strdup(text ? text : "");
+  char *trimmed = g_strstrip(raw);
+  if (*trimmed)
+    w->filter = g_utf8_strdown(trimmed, -1);
+  g_free(raw);
+}
+
+/* The "N of M" label beside the entry; hidden while no filter is active.
+ * Called from rebuild_playlist_rows so the count can never drift from the
+ * rows on screen. */
+static void update_search_count(AppWin *w) {
+  if (!w->search_count_label) return; /* defensive: pre-window callers */
+  const char *q = w->filter;
+  if (!q || !*q) {
+    gtk_widget_set_visible(w->search_count_label, FALSE);
+    return;
+  }
+  guint total = 0, shown = 0;
+  for (GList *l = w->tracks; l; l = l->next) {
+    total++;
+    if (track_matches_filter(l->data, q)) shown++;
+  }
+  char buf[48];
+  if (shown == 0) {
+    g_snprintf(buf, sizeof buf, "no matches");
+    gtk_widget_add_css_class(w->search_count_label, "search-none");
+  } else {
+    g_snprintf(buf, sizeof buf, "%u of %u", shown, total);
+    gtk_widget_remove_css_class(w->search_count_label, "search-none");
+  }
+  gtk_label_set_text(GTK_LABEL(w->search_count_label), buf);
+  gtk_widget_set_visible(w->search_count_label, TRUE);
+}
+
+/* ------------------------------------------------------------------ */
 /* Album grouping (RELEASE_GOALS §2)                                   */
 /* ------------------------------------------------------------------ */
 
@@ -834,8 +912,10 @@ static void compute_view(AppWin *w) {
 }
 
 /* "The Testtones · 2019 · 12 tracks" — whichever parts exist, joined with a
- * middot. */
-static char *album_header_meta(const AlbumGroup *g, guint n_tracks) {
+ * middot. While a filter is active the count becomes "3 of 12 tracks": the
+ * album's own total, so the header still tells the whole story. */
+static char *album_header_meta(const AlbumGroup *g, guint n_shown,
+                               guint n_total, gboolean filtering) {
   GString *s = g_string_new(NULL);
   if (g->artist && g->artist[0])
     g_string_append(s, g->artist);
@@ -844,7 +924,11 @@ static char *album_header_meta(const AlbumGroup *g, guint n_tracks) {
     g_string_append(s, g->date);
   }
   if (s->len) g_string_append(s, " \xc2\xb7 ");
-  g_string_append_printf(s, "%u track%s", n_tracks, n_tracks == 1 ? "" : "s");
+  if (filtering)
+    g_string_append_printf(s, "%u of %u track%s", n_shown, n_total,
+                           n_total == 1 ? "" : "s");
+  else
+    g_string_append_printf(s, "%u track%s", n_total, n_total == 1 ? "" : "s");
   return g_string_free(s, FALSE);
 }
 
@@ -900,7 +984,9 @@ static GtkWidget *make_row(const Track *t, guint track, guint group) {
 
 /* An album header row of the grouped view: not selectable, not activatable,
  * so it is out of the selection, the keyboard navigation and Remove. */
-static GtkWidget *make_header_row(const AlbumGroup *g, guint n_tracks, guint group) {
+static GtkWidget *make_header_row(const AlbumGroup *g, guint n_shown,
+                                  guint n_total, gboolean filtering,
+                                  guint group) {
   GtkWidget *row = gtk_list_box_row_new();
   gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
   gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
@@ -922,7 +1008,7 @@ static GtkWidget *make_header_row(const AlbumGroup *g, guint n_tracks, guint gro
   gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
   gtk_widget_add_css_class(title, "album-header-title");
 
-  char *meta = album_header_meta(g, n_tracks);
+  char *meta = album_header_meta(g, n_shown, n_total, filtering);
   GtkWidget *meta_label = gtk_label_new(meta);
   g_free(meta);
   gtk_widget_add_css_class(meta_label, "album-header-meta");
@@ -956,21 +1042,41 @@ static void rebuild_playlist_rows(AppWin *w) {
   for (GList *l = w->tracks; l; l = l->next)
     g_array_append_val(all, l->data);
 
+  /* The active query, or NULL when the filter is off (RELEASE_GOALS §2). */
+  const char *q = (w->filter && w->filter[0]) ? w->filter : NULL;
+
   if (!w->group_by_album) {
     for (guint i = 0; i < all->len; i++) {
-      GtkWidget *row = make_row(g_array_index(all, Track *, i), i, 0);
+      Track *t = g_array_index(all, Track *, i);
+      if (q && !track_matches_filter(t, q)) continue; /* filtered out */
+      GtkWidget *row = make_row(t, i, 0);
       gtk_widget_set_visible(row_ref(row)->album, TRUE);
       gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
     }
   } else {
     for (guint gi = 0; gi < w->groups->len; gi++) {
       AlbumGroup *g = &g_array_index(w->groups, AlbumGroup, gi);
-      GtkWidget *head = make_header_row(g, g->entries->len, gi);
+      /* A filter never leaves a header without tracks under it: an album
+       * whose tracks are all filtered out disappears together with them. */
+      guint shown = g->entries->len;
+      if (q) {
+        shown = 0;
+        for (guint k = 0; k < g->entries->len; k++) {
+          GroupEntry *e = &g_array_index(g->entries, GroupEntry, k);
+          if (e->index < all->len &&
+              track_matches_filter(g_array_index(all, Track *, e->index), q))
+            shown++;
+        }
+        if (shown == 0) continue; /* no visible tracks: hide the whole album */
+      }
+      GtkWidget *head = make_header_row(g, shown, g->entries->len, q != NULL, gi);
       gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), head);
       for (guint k = 0; k < g->entries->len; k++) {
         GroupEntry *e = &g_array_index(g->entries, GroupEntry, k);
         if (e->index >= all->len) continue; /* cannot happen; keeps the walk safe */
-        GtkWidget *row = make_row(g_array_index(all, Track *, e->index), e->index, gi);
+        Track *t = g_array_index(all, Track *, e->index);
+        if (q && !track_matches_filter(t, q)) continue; /* filtered out */
+        GtkWidget *row = make_row(t, e->index, gi);
         gtk_widget_set_visible(row_ref(row)->album, FALSE);
         gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
       }
@@ -979,6 +1085,7 @@ static void rebuild_playlist_rows(AppWin *w) {
   g_array_free(all, TRUE);
 
   select_current_row(w);
+  update_search_count(w); /* keep the N-of-M label in step with the rows */
   update_now_playing(w); /* re-mark the current track: the rows are new widgets */
 }
 
@@ -1785,6 +1892,56 @@ static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_
   select_and_play(w, r->track);
 }
 
+/* Search / filter (RELEASE_GOALS §2): the entry refilters on every
+ * keystroke. Rebuilding the (small) row set per keystroke is the same rule
+ * rebuild_playlist_rows already follows — cheaper to keep correct than to
+ * diff — and `tracks` is never touched. */
+static void on_search_changed(GtkEntry *entry, gpointer user_data) {
+  AppWin *w = user_data;
+  /* The GtkEditable text API, not the entry-specific one: gtk_entry_get_text
+   * is gone from current GTK 4 headers, gtk_editable_get_text is the
+   * available-in-all spelling and works on every GTK 4 version. */
+  set_filter(w, gtk_editable_get_text(GTK_EDITABLE(entry)));
+  rebuild_playlist_rows(w); /* also refreshes the N-of-M count label */
+}
+
+static void on_search_icon_press(GtkEntry *entry, GtkEntryIconPosition pos,
+                                 GdkEvent *event, gpointer user_data) {
+  (void)event; (void)user_data;
+  if (pos == GTK_ENTRY_ICON_SECONDARY)
+    gtk_editable_set_text(GTK_EDITABLE(entry), ""); /* "changed" -> refilter */
+}
+
+/* Enter plays the first visible match, like activating its row. */
+static void on_search_activate(GtkEntry *entry, gpointer user_data) {
+  AppWin *w = user_data;
+  (void)entry;
+  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (r && !r->header) {
+      select_and_play(w, r->track);
+      return;
+    }
+  }
+}
+
+/* Escape in the entry: clear the query, and with nothing left to clear hand
+ * focus back to the playlist. A capture-phase controller on the entry
+ * itself, so it runs before the entry's own key handling. */
+static gboolean on_search_key_pressed(GtkEventControllerKey *ctl, guint keyval,
+                                      guint keycode, GdkModifierType state,
+                                      gpointer user_data) {
+  (void)ctl; (void)keycode; (void)state;
+  AppWin *w = user_data;
+  if (keyval != GDK_KEY_Escape) return FALSE;
+  if (gtk_entry_get_text_length(GTK_ENTRY(w->search_entry)) > 0)
+    gtk_editable_set_text(GTK_EDITABLE(w->search_entry), "");
+  else
+    gtk_widget_grab_focus(w->playlist_box);
+  return TRUE;
+}
+
 static void on_remove_clicked(GtkButton *b, gpointer user_data) {
   (void)b;
   AppWin *w = user_data;
@@ -1951,8 +2108,14 @@ static gboolean on_drop(GtkDropTarget *target, GValue *value,
 
 static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
                                guint keycode, GdkModifierType state, gpointer user_data) {
-  (void)ctl; (void)keycode; (void)state;
+  (void)ctl; (void)keycode;
   AppWin *w = user_data;
+  /* Keys typed into the search box belong to the entry: no single-key
+   * shortcut may fire while it has focus. The entry consumes printable
+   * keys before this bubble-phase controller sees them anyway; the guard
+   * makes the invariant explicit and phase-independent. */
+  if (w->search_entry && gtk_widget_has_focus(w->search_entry))
+    return FALSE;
   switch (keyval) {
     case GDK_KEY_space: toggle_play_pause(w); return TRUE;
     case GDK_KEY_n:
@@ -1969,6 +2132,28 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
     case GDK_KEY_L: toggle_loudnorm(w); return TRUE;
     case GDK_KEY_g:
     case GDK_KEY_G: toggle_group_by_album(w); return TRUE;
+    /* Search / filter (RELEASE_GOALS §2): "/" or Ctrl+F focuses the box. */
+    case GDK_KEY_slash:
+      if (!(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) {
+        gtk_widget_grab_focus(w->search_entry);
+        return TRUE;
+      }
+      return FALSE;
+    case GDK_KEY_f:
+      if (state & GDK_CONTROL_MASK) {
+        gtk_widget_grab_focus(w->search_entry);
+        return TRUE;
+      }
+      return FALSE;
+    case GDK_KEY_Escape:
+      /* Escape anywhere cancels an active filter. While the entry itself
+       * has focus its capture-phase controller clears the query first and
+       * never lets the key reach here. */
+      if (w->filter && w->filter[0]) {
+        gtk_editable_set_text(GTK_EDITABLE(w->search_entry), "");
+        return TRUE;
+      }
+      return FALSE;
     default: return FALSE;
   }
 }
@@ -2175,6 +2360,41 @@ static void build_window(AppWin *w) {
   gtk_widget_set_halign(w->playlist_header_label, GTK_ALIGN_START);
   gtk_widget_add_css_class(w->playlist_header_label, "playlist-header");
 
+  /* Search / filter (RELEASE_GOALS §2): a live filter on its own row above
+   * the playlist. The entry's secondary icon doubles as the clear button;
+   * a capture-phase key controller on the entry lets Escape clear the
+   * query (and then leave the box) before the entry sees the key. */
+  w->search_entry = gtk_entry_new();
+  gtk_widget_set_hexpand(w->search_entry, TRUE);
+  gtk_entry_set_placeholder_text(GTK_ENTRY(w->search_entry),
+                                 "Search title, artist, album\342\200\246"); /* … */
+  gtk_entry_set_icon_from_icon_name(GTK_ENTRY(w->search_entry),
+                                    GTK_ENTRY_ICON_PRIMARY, "edit-find-symbolic");
+  gtk_entry_set_icon_from_icon_name(GTK_ENTRY(w->search_entry),
+                                    GTK_ENTRY_ICON_SECONDARY, "edit-clear-symbolic");
+  gtk_entry_set_icon_activatable(GTK_ENTRY(w->search_entry),
+                                 GTK_ENTRY_ICON_SECONDARY, TRUE);
+  gtk_entry_set_icon_tooltip_text(GTK_ENTRY(w->search_entry),
+                                  GTK_ENTRY_ICON_SECONDARY, "Clear filter");
+  gtk_widget_set_tooltip_text(w->search_entry,
+                              "Filter the playlist (/ or Ctrl+F, Esc clears)");
+  g_signal_connect(w->search_entry, "changed", G_CALLBACK(on_search_changed), w);
+  g_signal_connect(w->search_entry, "icon-press",
+                   G_CALLBACK(on_search_icon_press), w);
+  g_signal_connect(w->search_entry, "activate", G_CALLBACK(on_search_activate), w);
+  GtkEventController *search_keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(search_keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(search_keys, "key-pressed", G_CALLBACK(on_search_key_pressed), w);
+  gtk_widget_add_controller(w->search_entry, search_keys);
+
+  w->search_count_label = gtk_label_new("");
+  gtk_widget_add_css_class(w->search_count_label, "search-count");
+  gtk_widget_set_valign(w->search_count_label, GTK_ALIGN_CENTER);
+
+  GtkWidget *search_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_box_append(GTK_BOX(search_row), w->search_entry);
+  gtk_box_append(GTK_BOX(search_row), w->search_count_label);
+
   GtkWidget *add_btn = gtk_button_new_with_label("Add files\342\200\246"); /* … */
   g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_clicked), w);
   GtkWidget *remove_btn = gtk_button_new_with_label("Remove");
@@ -2214,6 +2434,7 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(main_box), toolbar);
   gtk_box_append(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
   gtk_box_append(GTK_BOX(main_box), w->playlist_header_label);
+  gtk_box_append(GTK_BOX(main_box), search_row);
   gtk_box_append(GTK_BOX(main_box), scroll);
 
   gtk_window_set_child(GTK_WINDOW(w->window), main_box);
@@ -2384,6 +2605,7 @@ int main(int argc, char **argv) {
   w->tracks = NULL;
   g_clear_object(&w->cover_pixbuf);
   g_free(w->cover_for_path);
+  g_free(w->filter);
   g_clear_object(&w->app);
   g_free(w);
   return status;
