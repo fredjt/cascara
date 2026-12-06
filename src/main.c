@@ -235,6 +235,11 @@ typedef struct {
   double duration;/* seconds, -1 if unknown */
 } Track;
 
+/* Sortable playlist columns (RELEASE_GOALS §2 "Column headers + sortable
+ * playlist"). SORT_NONE is the natural order: insertion order in the flat
+ * view, disc/track order inside album groups when the view is grouped. */
+typedef enum { SORT_NONE = 0, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_LENGTH } SortColumn;
+
 typedef struct {
   GtkApplication *app;
   Player player;
@@ -290,6 +295,17 @@ typedef struct {
    * whenever the playlist or the toggle changes (see rebuild_playlist_rows). */
   gboolean group_by_album;
   GArray *groups;             /* owned; album groups of the current view */
+
+  /* Column sort (RELEASE_GOALS §2 "Column headers + sortable playlist").
+   * Presentation-only like grouping and filtering: `tracks` stays the
+   * canonical order and playback keeps working over it, so sorting can
+   * never change what plays next; clearing the sort restores the add order
+   * exactly. The header bar widgets are indexed by SortColumn and created
+   * in build_window(). */
+  SortColumn sort_col;
+  gboolean sort_desc;         /* only meaningful while sort_col != SORT_NONE */
+  GtkWidget *sort_header_button[SORT_LENGTH + 1];
+  GtkWidget *sort_header_label[SORT_LENGTH + 1];
 
   guint tick_id;
 
@@ -661,9 +677,12 @@ static void seek_poll(AppWin *w) {
 
 static void update_now_playing(AppWin *w); /* defined with the now-playing code */
 
-/* Album column width in characters: fixed so the rows stay aligned, with
- * end-ellipsizing so a long album name cannot push the title out. */
+/* Column widths in characters: fixed so the rows stay aligned column-for-
+ * column (and line up with the header bar above the list), with
+ * end-ellipsizing so long values cannot push the other columns out. */
 #define ALBUM_COLUMN_CHARS 22
+#define ARTIST_COLUMN_CHARS 20
+#define DURATION_COLUMN_CHARS 8 /* fits "12:34:56"; tabular numerals keep it steady */
 
 /* What a listbox row *is*. Stored as GObject data on the row widget and freed
  * with it, so a row can never be mistaken for a different track. */
@@ -671,6 +690,7 @@ typedef struct {
   gboolean header;  /* album header row instead of a track row */
   guint track;      /* index into w->tracks (unused when header) */
   guint group;      /* index into w->groups */
+  GtkWidget *artist; /* the row's artist label; hidden while the view is grouped */
   GtkWidget *album; /* the row's album label; hidden while the view is grouped */
 } RowRef;
 
@@ -685,11 +705,14 @@ typedef struct {
 } AlbumGroup;
 
 /* A track's place inside its album: its index in w->tracks (the stable
- * tie-breaker) plus the two numbers the album sort uses. */
+ * tie-breaker), the two numbers the album sort uses, and — while a column
+ * sort is active — its display rank in the global sorted order, so the
+ * grouped view can order each album's tracks by that column too. */
 typedef struct {
   guint index;
   int disc;
   int track;
+  int pos; /* -1 while no column sort is active */
 } GroupEntry;
 
 static const char ROW_REF_KEY[] = "cascara-row";
@@ -699,11 +722,12 @@ static RowRef *row_ref(GtkWidget *row) {
 }
 
 static void attach_row_ref(GtkWidget *row, gboolean header, guint track,
-                           guint group, GtkWidget *album) {
+                           guint group, GtkWidget *artist, GtkWidget *album) {
   RowRef *r = g_new(RowRef, 1);
   r->header = header;
   r->track = track;
   r->group = group;
+  r->artist = artist;
   r->album = album;
   g_object_set_data_full(G_OBJECT(row), ROW_REF_KEY, r, g_free);
 }
@@ -804,6 +828,165 @@ static void update_search_count(AppWin *w) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Column sort (RELEASE_GOALS §2 "Column headers + sortable playlist")  */
+/* ------------------------------------------------------------------ */
+/* Clicking a header sorts the visible rows by that column; clicking the same
+ * header again reverses it; a third click clears back to the natural order.
+ * Presentation-only like grouping and filtering: `tracks`, the playback
+ * order and the shuffle queue are untouched, and clearing the sort restores
+ * the add order exactly. In the grouped view the column orders the tracks
+ * *within* each album (the §2 interaction note); the albums themselves stay
+ * alphabetical and disc/track order returns when the sort is cleared.
+ *
+ * String columns compare the text the row shows — the title falls back to
+ * the file stem, the artist falls back to the album artist — case-
+ * insensitively, the way the grouping key does; the length column compares
+ * durations numerically (unknown durations, -1, sort first ascending).
+ * Ties always fall back to the insertion index, in both directions, so the
+ * order is total and does not depend on the sort being stable. */
+
+static const char *sort_column_name(SortColumn c) {
+  static const char *names[] = {"", "Title", "Artist", "Album", "Length"};
+  return names[c];
+}
+
+/* settings.ini spelling of the same columns. */
+static const char *sort_column_ini(SortColumn c) {
+  static const char *names[] = {"none", "title", "artist", "album", "length"};
+  return names[c];
+}
+
+static SortColumn parse_sort_column(const char *name) {
+  for (int i = SORT_NONE; i <= SORT_LENGTH; i++)
+    if (g_strcmp0(name, sort_column_ini((SortColumn)i)) == 0)
+      return (SortColumn)i;
+  return SORT_NONE; /* unknown or missing: the natural order */
+}
+
+/* What the artist column shows (and sorts by): the track artist, falling
+ * back to the album artist for files tagged only with TPE2. Empty string
+ * when neither is present — the row then shows a dash, like the album one. */
+static const char *track_artist_text(const Track *t) {
+  if (t->artist && t->artist[0]) return t->artist;
+  if (t->album_artist && t->album_artist[0]) return t->album_artist;
+  return "";
+}
+
+/* One track's sort key: the lowercased display text (string columns, owned)
+ * or the duration (length column), plus the insertion index tie-breaker. */
+typedef struct {
+  guint index;
+  char *key; /* owned; NULL for the length column */
+  double num;
+} SortKey;
+
+static char *sort_key_text(SortColumn col, const Track *t) {
+  const char *s = NULL;
+  if (col == SORT_TITLE)
+    s = t->title[0] ? t->title : NULL; /* untagged: the row shows the stem */
+  else if (col == SORT_ARTIST)
+    s = track_artist_text(t);
+  else if (col == SORT_ALBUM)
+    s = t->album;
+  char *lower;
+  if (s && *s) {
+    lower = g_utf8_strdown(s, -1);
+  } else {
+    char *stem = file_stem(t->path);
+    lower = g_utf8_strdown(stem, -1);
+    g_free(stem);
+  }
+  return lower;
+}
+
+/* Direction rides in a file-scope flag because GArray comparators take no
+ * user data; single-threaded UI, set and cleared around the one sort call. */
+static gboolean sort_cmp_desc;
+
+static int cmp_sort_key(gconstpointer pa, gconstpointer pb) {
+  const SortKey *a = pa, *b = pb;
+  int c;
+  if (a->key && b->key)
+    c = g_utf8_collate(a->key, b->key);
+  else
+    c = a->num < b->num ? -1 : (a->num > b->num ? 1 : 0);
+  if (c == 0)
+    return a->index < b->index ? -1 : (a->index > b->index ? 1 : 0);
+  return sort_cmp_desc ? -c : c;
+}
+
+/* Orders one album's entries by the global display rank (see build_sort_order). */
+static int cmp_group_entry_pos(gconstpointer pa, gconstpointer pb) {
+  const GroupEntry *a = pa, *b = pb;
+  return a->pos < b->pos ? -1 : (a->pos > b->pos ? 1 : 0);
+}
+
+/* The display order for the current sort. `order` is a fresh GArray of track
+ * indices in display order (the identity order when no column sort is
+ * active); `pos_out` — when a sort is active — receives a malloc'd
+ * index -> display-rank map so the grouped view can order each album's
+ * entries the same way. The caller frees both (pos_out may be NULL). */
+static void build_sort_order(AppWin *w, GArray *all, GArray **order_out,
+                             guint **pos_out) {
+  guint n = all->len;
+  *order_out = g_array_new(FALSE, FALSE, sizeof(guint));
+  *pos_out = NULL;
+  for (guint i = 0; i < n; i++)
+    g_array_append_val(*order_out, i);
+  if (w->sort_col == SORT_NONE || n < 2)
+    return; /* identity order: nothing to sort */
+
+  GArray *keys = g_array_new(FALSE, FALSE, sizeof(SortKey));
+  for (guint i = 0; i < n; i++) {
+    Track *t = g_array_index(all, Track *, i);
+    SortKey k;
+    k.index = i;
+    k.key = NULL;
+    k.num = -1.0;
+    if (w->sort_col == SORT_LENGTH)
+      k.num = t->duration;
+    else
+      k.key = sort_key_text(w->sort_col, t);
+    g_array_append_val(keys, k);
+  }
+  sort_cmp_desc = w->sort_desc;
+  g_array_sort(keys, cmp_sort_key);
+  sort_cmp_desc = FALSE;
+
+  g_array_set_size(*order_out, 0);
+  *pos_out = g_new(guint, n);
+  for (guint i = 0; i < keys->len; i++) {
+    SortKey *k = &g_array_index(keys, SortKey, i);
+    g_array_append_val(*order_out, k->index);
+    (*pos_out)[k->index] = i;
+    g_free(k->key);
+  }
+  g_array_free(keys, TRUE);
+}
+
+/* Sync the header bar with the sort state: the active column shows an arrow
+ * (▲ ascending, ▼ descending) and picks up the accent colour; the others
+ * show their plain name. Called after build_window creates the bar and on
+ * every sort change. */
+static void update_sort_headers(AppWin *w) {
+  static const char *up = "\342\226\262";   /* ▲ */
+  static const char *down = "\342\226\274"; /* ▼ */
+  for (SortColumn c = SORT_TITLE; c <= SORT_LENGTH; c++) {
+    if (!w->sort_header_button[c]) continue; /* defensive: pre-window callers */
+    gboolean active = (w->sort_col == c);
+    char *text = active ? g_strdup_printf("%s %s", sort_column_name(c),
+                                          w->sort_desc ? down : up)
+                        : g_strdup(sort_column_name(c));
+    gtk_label_set_text(GTK_LABEL(w->sort_header_label[c]), text);
+    g_free(text);
+    if (active)
+      gtk_widget_add_css_class(w->sort_header_button[c], "sorted");
+    else
+      gtk_widget_remove_css_class(w->sort_header_button[c], "sorted");
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Album grouping (RELEASE_GOALS §2)                                   */
 /* ------------------------------------------------------------------ */
 
@@ -886,7 +1069,7 @@ static void compute_view(AppWin *w) {
     AlbumGroup *g = find_group(w, key);
     g_free(key);
 
-    GroupEntry e = { i, t->disc, t->track };
+    GroupEntry e = { i, t->disc, t->track, -1 };
     g_array_append_val(g->entries, e);
 
     if (!g->album && t->album[0]) g->album = g_strdup(t->album);
@@ -932,9 +1115,10 @@ static char *album_header_meta(const AlbumGroup *g, guint n_shown,
   return g_string_free(s, FALSE);
 }
 
-/* One playlist row: title, album column, duration. `track` is the track's
- * index in w->tracks and `group` its album group (both recorded on the row so
- * the handlers can map rows back to tracks). */
+/* One playlist row: title, artist column, album column, duration — the four
+ * sortable columns of the header bar. `track` is the track's index in
+ * w->tracks and `group` its album group (both recorded on the row so the
+ * handlers can map rows back to tracks). */
 static GtkWidget *make_row(const Track *t, guint track, guint group) {
   GtkWidget *row = gtk_list_box_row_new();
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -957,6 +1141,21 @@ static GtkWidget *make_row(const Track *t, guint track, guint group) {
   /* Album column (RELEASE_GOALS §2). A fixed-width, end-ellipsized column so
    * the rows stay aligned; an untagged track shows a dash rather than a hole.
    * Hidden while the view is grouped, where the header says it once. */
+  /* Artist column (RELEASE_GOALS §2 "Column headers + sortable playlist").
+   * Fixed width like the album column so the rows stay aligned column-for-
+   * column; the track artist falls back to the album artist, and a track
+   * with neither shows a dash. Hidden while the view is grouped, where the
+   * album header names the artist once. */
+  const char *artist_text = track_artist_text(t);
+  GtkWidget *artist = gtk_label_new(artist_text[0] ? artist_text : "\342\200\224"); /* — */
+  gtk_label_set_width_chars(GTK_LABEL(artist), ARTIST_COLUMN_CHARS);
+  gtk_label_set_max_width_chars(GTK_LABEL(artist), ARTIST_COLUMN_CHARS);
+  gtk_label_set_ellipsize(GTK_LABEL(artist), PANGO_ELLIPSIZE_END);
+  gtk_label_set_xalign(GTK_LABEL(artist), 0.0);
+  gtk_widget_add_css_class(artist, "track-artist");
+  if (artist_text[0])
+    gtk_widget_set_tooltip_text(artist, artist_text);
+
   GtkWidget *album = gtk_label_new(t->album[0] ? t->album : "\342\200\224"); /* — */
   gtk_label_set_width_chars(GTK_LABEL(album), ALBUM_COLUMN_CHARS);
   gtk_label_set_max_width_chars(GTK_LABEL(album), ALBUM_COLUMN_CHARS);
@@ -966,8 +1165,13 @@ static GtkWidget *make_row(const Track *t, guint track, guint group) {
   if (t->album[0])
     gtk_widget_set_tooltip_text(album, t->album);
 
+  /* Fixed-width, right-aligned numeric column: the width keeps the album
+   * column from shifting when one row's duration is longer than another's
+   * (or missing entirely), and the right edge reads as a number column. */
   GtkWidget *dur = gtk_label_new("");
   gtk_widget_add_css_class(dur, "track-duration");
+  gtk_label_set_width_chars(GTK_LABEL(dur), DURATION_COLUMN_CHARS);
+  gtk_label_set_xalign(GTK_LABEL(dur), 1.0);
   char buf[32];
   if (t->duration > 0) {
     fmt_time(t->duration, buf, sizeof buf);
@@ -975,10 +1179,11 @@ static GtkWidget *make_row(const Track *t, guint track, guint group) {
   }
 
   gtk_box_append(GTK_BOX(box), name);
+  gtk_box_append(GTK_BOX(box), artist);
   gtk_box_append(GTK_BOX(box), album);
   gtk_box_append(GTK_BOX(box), dur);
   gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
-  attach_row_ref(row, FALSE, track, group, album);
+  attach_row_ref(row, FALSE, track, group, artist, album);
   return row;
 }
 
@@ -1016,7 +1221,7 @@ static GtkWidget *make_header_row(const AlbumGroup *g, guint n_shown,
   gtk_box_append(GTK_BOX(box), title);
   gtk_box_append(GTK_BOX(box), meta_label);
   gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
-  attach_row_ref(row, TRUE, 0, group, NULL);
+  attach_row_ref(row, TRUE, 0, group, NULL, NULL);
   return row;
 }
 
@@ -1045,11 +1250,21 @@ static void rebuild_playlist_rows(AppWin *w) {
   /* The active query, or NULL when the filter is off (RELEASE_GOALS §2). */
   const char *q = (w->filter && w->filter[0]) ? w->filter : NULL;
 
+  /* Display order for the current column sort (RELEASE_GOALS §2): the
+   * identity order while no column is active. `pos` maps track index ->
+   * display rank so the grouped view can order each album's tracks by the
+   * same column; both are freed at the end of this function. */
+  GArray *order = NULL;
+  guint *pos = NULL;
+  build_sort_order(w, all, &order, &pos);
+
   if (!w->group_by_album) {
-    for (guint i = 0; i < all->len; i++) {
+    for (guint r = 0; r < order->len; r++) {
+      guint i = g_array_index(order, guint, r);
       Track *t = g_array_index(all, Track *, i);
       if (q && !track_matches_filter(t, q)) continue; /* filtered out */
       GtkWidget *row = make_row(t, i, 0);
+      gtk_widget_set_visible(row_ref(row)->artist, TRUE);
       gtk_widget_set_visible(row_ref(row)->album, TRUE);
       gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
     }
@@ -1071,17 +1286,29 @@ static void rebuild_playlist_rows(AppWin *w) {
       }
       GtkWidget *head = make_header_row(g, shown, g->entries->len, q != NULL, gi);
       gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), head);
+      if (pos) {
+        /* A column sort is active: order this album's tracks by the global
+         * display rank instead of disc/track (the §2 interaction note). */
+        for (guint k = 0; k < g->entries->len; k++) {
+          GroupEntry *e = &g_array_index(g->entries, GroupEntry, k);
+          e->pos = (e->index < all->len) ? (gint)pos[e->index] : -1;
+        }
+        g_array_sort(g->entries, cmp_group_entry_pos);
+      }
       for (guint k = 0; k < g->entries->len; k++) {
         GroupEntry *e = &g_array_index(g->entries, GroupEntry, k);
         if (e->index >= all->len) continue; /* cannot happen; keeps the walk safe */
         Track *t = g_array_index(all, Track *, e->index);
         if (q && !track_matches_filter(t, q)) continue; /* filtered out */
         GtkWidget *row = make_row(t, e->index, gi);
+        gtk_widget_set_visible(row_ref(row)->artist, FALSE);
         gtk_widget_set_visible(row_ref(row)->album, FALSE);
         gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
       }
     }
   }
+  g_free(pos);
+  g_array_free(order, TRUE);
   g_array_free(all, TRUE);
 
   select_current_row(w);
@@ -1584,6 +1811,14 @@ static void settings_load(AppWin *w) {
     /* View settings live in their own group: they change what is shown, not
      * how it plays (RELEASE_GOALS §2 album grouping). */
     w->group_by_album = g_key_file_get_boolean(kf, "view", "group-by-album", NULL);
+    /* Column sort (RELEASE_GOALS §2): name + direction; a missing or
+     * unknown name means the natural order. */
+    char *sc = g_key_file_get_string(kf, "view", "sort-column", NULL);
+    if (sc) {
+      w->sort_col = parse_sort_column(sc);
+      g_free(sc);
+    }
+    w->sort_desc = g_key_file_get_boolean(kf, "view", "sort-descending", NULL);
   }
   /* missing or corrupt file: keep the defaults */
   g_key_file_free(kf);
@@ -1605,6 +1840,8 @@ static void settings_save(AppWin *w) {
   g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
   g_key_file_set_boolean(kf, "playback", "loudness-normalization", w->loudnorm);
   g_key_file_set_boolean(kf, "view", "group-by-album", w->group_by_album);
+  g_key_file_set_string(kf, "view", "sort-column", sort_column_ini(w->sort_col));
+  g_key_file_set_boolean(kf, "view", "sort-descending", w->sort_desc);
   if (w->volume_scale)
     g_key_file_set_double(kf, "playback", "volume",
                           gtk_range_get_value(GTK_RANGE(w->volume_scale)));
@@ -1850,6 +2087,31 @@ static void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuff
 static void on_mute_clicked(GtkButton *b, gpointer u) { (void)b; toggle_mute(u); }
 static void on_loudnorm_clicked(GtkButton *b, gpointer u) { (void)b; toggle_loudnorm(u); }
 static void on_group_clicked(GtkButton *b, gpointer u) { (void)b; toggle_group_by_album(u); }
+
+/* A column header was clicked: another column sorts ascending, the active
+ * column reverses, and reversing again clears back to the natural order
+ * (RELEASE_GOALS §2 "Column headers + sortable playlist"). The column is
+ * looked up from the button itself — the signal carries the window. */
+static void on_sort_clicked(GtkButton *b, gpointer u) {
+  AppWin *w = u;
+  SortColumn col = SORT_NONE;
+  for (SortColumn c = SORT_TITLE; c <= SORT_LENGTH; c++)
+    if (w->sort_header_button[c] == GTK_WIDGET(b)) { col = c; break; }
+  if (col == SORT_NONE) return; /* not one of ours; nothing to do */
+
+  if (w->sort_col != col) {
+    w->sort_col = col;
+    w->sort_desc = FALSE;
+  } else if (!w->sort_desc) {
+    w->sort_desc = TRUE;
+  } else {
+    w->sort_col = SORT_NONE;
+    w->sort_desc = FALSE;
+  }
+  settings_save(w); /* the sort is a view setting, like grouping */
+  update_sort_headers(w);
+  rebuild_playlist_rows(w);
+}
 
 /* Seek when the slider moves away from the real position (click/drag/release).
  * value-changed also fires for every tick-driven update: the 1.5 s deadband
@@ -2395,6 +2657,53 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(search_row), w->search_entry);
   gtk_box_append(GTK_BOX(search_row), w->search_count_label);
 
+  /* Column header bar (RELEASE_GOALS §2 "Column headers + sortable
+   * playlist"): one flat, clickable button per sortable column, fixed above
+   * the list — the overlay scrollbar floats over the rows instead of taking
+   * layout space, so the header stays aligned with them. Same margins and
+   * same fixed column widths as the rows (no horizontal button padding, see
+   * ui.css) keep header and columns in line; the title column expands like
+   * the row titles do. Click sorts ascending, again descending, a third
+   * click clears; the active column shows an arrow and the accent colour. */
+  GtkWidget *col_headers = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_widget_set_halign(col_headers, GTK_ALIGN_FILL);
+  gtk_widget_set_margin_start(col_headers, 12);
+  gtk_widget_set_margin_end(col_headers, 12);
+  gtk_widget_add_css_class(col_headers, "column-headers");
+  static const SortColumn header_cols[] = {SORT_TITLE, SORT_ARTIST,
+                                           SORT_ALBUM, SORT_LENGTH};
+  for (int h = 0; h < 4; h++) {
+    SortColumn col = header_cols[h];
+    GtkWidget *btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "column-header");
+    gtk_widget_set_halign(btn, GTK_ALIGN_FILL);
+    gtk_widget_set_hexpand(btn, col == SORT_TITLE);
+    char *tip = g_strdup_printf("Sort by %s — click: ascending, "
+                                "descending, off", sort_column_name(col));
+    gtk_widget_set_tooltip_text(btn, tip);
+    g_free(tip);
+    GtkWidget *lbl = gtk_label_new(sort_column_name(col));
+    gtk_label_set_xalign(GTK_LABEL(lbl), col == SORT_LENGTH ? 1.0 : 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    if (col == SORT_TITLE) {
+      gtk_widget_set_hexpand(lbl, TRUE);
+    } else if (col == SORT_ARTIST) {
+      gtk_label_set_width_chars(GTK_LABEL(lbl), ARTIST_COLUMN_CHARS);
+      gtk_label_set_max_width_chars(GTK_LABEL(lbl), ARTIST_COLUMN_CHARS);
+    } else if (col == SORT_ALBUM) {
+      gtk_label_set_width_chars(GTK_LABEL(lbl), ALBUM_COLUMN_CHARS);
+      gtk_label_set_max_width_chars(GTK_LABEL(lbl), ALBUM_COLUMN_CHARS);
+    } else {
+      gtk_label_set_width_chars(GTK_LABEL(lbl), DURATION_COLUMN_CHARS);
+    }
+    gtk_button_set_child(GTK_BUTTON(btn), lbl);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_sort_clicked), w);
+    w->sort_header_button[col] = btn;
+    w->sort_header_label[col] = lbl;
+    gtk_box_append(GTK_BOX(col_headers), btn);
+  }
+  update_sort_headers(w);
+
   GtkWidget *add_btn = gtk_button_new_with_label("Add files\342\200\246"); /* … */
   g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_clicked), w);
   GtkWidget *remove_btn = gtk_button_new_with_label("Remove");
@@ -2435,6 +2744,7 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
   gtk_box_append(GTK_BOX(main_box), w->playlist_header_label);
   gtk_box_append(GTK_BOX(main_box), search_row);
+  gtk_box_append(GTK_BOX(main_box), col_headers);
   gtk_box_append(GTK_BOX(main_box), scroll);
 
   gtk_window_set_child(GTK_WINDOW(w->window), main_box);

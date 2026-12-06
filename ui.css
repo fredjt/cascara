@@ -133,9 +133,44 @@ entry:focus-within {
   font-weight: bold;
 }
 
+.track-artist {
+  color: alpha(currentColor, 0.6);
+  font-size: 13px;
+}
+
 .track-album {
   color: alpha(currentColor, 0.6);
   font-size: 13px;
+}
+
+/* Column header bar (RELEASE_GOALS §2 "Column headers + sortable
+ * playlist"): flat buttons sitting over the row columns. No horizontal
+ * padding — the header labels must land exactly on the fixed-width row
+ * columns — and the active column picks up the accent colour; the ▲/▼
+ * arrow is part of its label text (main.c). */
+.column-headers {
+  padding: 2px 0;
+}
+
+button.column-header {
+  background-image: none;
+  background-color: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 0;
+  min-width: 0;
+  min-height: 0;
+  color: alpha(currentColor, 0.6);
+  font-size: 12px;
+  font-weight: bold;
+}
+
+button.column-header:hover {
+  background-color: alpha(#ffffff, 0.08);
+}
+
+button.column-header.sorted {
+  color: #4f9cf7;
 }
 
 .track-duration {
