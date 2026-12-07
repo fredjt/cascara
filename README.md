@@ -9,7 +9,8 @@ full session restore — built on a lean GTK 4 + GStreamer base.
 
 - **Playlist:** add via dialog or by dragging files onto the window; sortable
   columns (title / artist / album / length), live search & filter over title,
-  artist and album, a group-by-album view, remove, clear, double-click to
+  artist and album, a group-by-album view, drag-to-reorder rows (or
+  Ctrl+Shift+↑/↓ on the selection), remove, clear, double-click to
   play, auto-advance at end of track
 - **Session persistence:** the playlist, current track and playback position
   are saved on close and restored on the next launch — paused, exactly where

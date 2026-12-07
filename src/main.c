@@ -276,6 +276,12 @@ typedef struct {
   GtkWidget *search_count_label; /* "N of M" / "no matches" while filtering */
   char *filter;               /* lowercased query; NULL/empty = no filtering */
 
+  /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the row currently
+   * showing the insertion line, and which side the dragged track would
+   * land on. Cleared on drag leave, drop, drag-end and drag-cancel. */
+  GtkWidget *reorder_line_row; /* not owned; NULL when no line is shown */
+  gboolean reorder_line_after; /* TRUE = line below the row, FALSE = above */
+
   RepeatMode repeat_mode;     /* off / all / one */
   gboolean shuffle;           /* separate axis from repeat (MPRIS ShuffleStatus) */
   gboolean muted;             /* mute toggle (RELEASE_GOALS §1): the volume
@@ -1123,11 +1129,17 @@ static char *album_header_meta(const AlbumGroup *g, guint n_shown,
   return g_string_free(s, FALSE);
 }
 
+/* Drag-to-reorder helpers (defined in the section after refresh_playlist_
+ * marks below; make_row attaches a drag source while the view allows it). */
+static gboolean reorder_draggable(AppWin *w);
+static void reorder_flag_trace(AppWin *w, const char *where);
+static void attach_drag_source(GtkWidget *row, AppWin *w, const char *path);
+
 /* One playlist row: title, artist column, album column, duration — the four
  * sortable columns of the header bar. `track` is the track's index in
  * w->tracks and `group` its album group (both recorded on the row so the
  * handlers can map rows back to tracks). */
-static GtkWidget *make_row(const Track *t, guint track, guint group) {
+static GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
   GtkWidget *row = gtk_list_box_row_new();
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
   gtk_widget_set_hexpand(box, TRUE);
@@ -1192,6 +1204,12 @@ static GtkWidget *make_row(const Track *t, guint track, guint group) {
   gtk_box_append(GTK_BOX(box), dur);
   gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
   attach_row_ref(row, FALSE, track, group, artist, album);
+  /* Draggable only while the flat, unsorted view is showing (RELEASE_GOALS
+   * §3 "Move tracks"): attach_drag_source() is the whole drag side — see
+   * that section for what a drop does to the canonical order. */
+  if (reorder_draggable(w))
+    attach_drag_source(row, w, t->path);
+  reorder_flag_trace(w, "make_row");
   return row;
 }
 
@@ -1271,7 +1289,7 @@ static void rebuild_playlist_rows(AppWin *w) {
       guint i = g_array_index(order, guint, r);
       Track *t = g_array_index(all, Track *, i);
       if (q && !track_matches_filter(t, q)) continue; /* filtered out */
-      GtkWidget *row = make_row(t, i, 0);
+      GtkWidget *row = make_row(w, t, i, 0);
       gtk_widget_set_visible(row_ref(row)->artist, TRUE);
       gtk_widget_set_visible(row_ref(row)->album, TRUE);
       gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
@@ -1308,7 +1326,7 @@ static void rebuild_playlist_rows(AppWin *w) {
         if (e->index >= all->len) continue; /* cannot happen; keeps the walk safe */
         Track *t = g_array_index(all, Track *, e->index);
         if (q && !track_matches_filter(t, q)) continue; /* filtered out */
-        GtkWidget *row = make_row(t, e->index, gi);
+        GtkWidget *row = make_row(w, t, e->index, gi);
         gtk_widget_set_visible(row_ref(row)->artist, FALSE);
         gtk_widget_set_visible(row_ref(row)->album, FALSE);
         gtk_list_box_append(GTK_LIST_BOX(w->playlist_box), row);
@@ -1340,6 +1358,336 @@ static void refresh_playlist_marks(AppWin *w) {
     else
       gtk_widget_remove_css_class(name, TRACK_CSS_CURRENT);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks")                    */
+/* ------------------------------------------------------------------ */
+/* Track rows in the flat view are draggable: dropping one onto another
+ * row reorders the canonical `tracks` list — the order session persistence
+ * saves and playback follows — not just the visible rows. The two
+ * presentation-only views opt out: grouping and an active column sort
+ * derive the visible order from `tracks` itself, so a manual move
+ * underneath them would be invisible or misleading (clicking the active
+ * header until the arrow clears restores manual order). An active filter
+ * is compatible: the move maps to canonical positions, so the dragged row
+ * lands next to its drop target among the visible rows.
+ *
+ * Mechanics: each draggable row carries a GtkDragSource whose payload is
+ * the track's path (stable across row rebuilds) and whose drag icon is a
+ * snapshot of the row; the list box carries a G_TYPE_STRING GtkDropTarget
+ * — a different content type from the window's file-drop target, so file
+ * drags and track drags never meet on one drop. While the drag moves over
+ * rows, the drop target's motion signal draws the insertion point as a 2px
+ * accent line on the target row's top or bottom edge (.drop-before /
+ * .drop-after in ui.css); the drop applies the move to `tracks`, remaps
+ * `current`, invalidates the shuffle queue, rebuilds the rows and saves
+ * the session. */
+
+static void invalidate_queue(AppWin *w); /* defined with the shuffle queue */
+
+/* Opt-in drag-to-reorder tracing, same spirit as CASCARA_GAP_DEBUG:
+ * CASCARA_REORDER_DEBUG=1 prints what the drag sources and the drop target
+ * actually see — useful when driving the app with synthetic input. */
+static int reorder_debug_on = -1;
+
+static gboolean reorder_debug(void) {
+  if (reorder_debug_on < 0)
+    reorder_debug_on = (g_getenv("CASCARA_REORDER_DEBUG") &&
+                        g_strcmp0(g_getenv("CASCARA_REORDER_DEBUG"), "0") != 0) ? 1 : 0;
+  return reorder_debug_on;
+}
+
+/* Dragging edits the canonical order, so it applies only to the flat,
+ * unsorted view — see the section comment. */
+static gboolean reorder_draggable(AppWin *w) {
+  return !w->group_by_album && w->sort_col == SORT_NONE;
+}
+
+/* Trace every write to the two flags reorder_draggable() reads, so a debug
+ * log can show exactly when (and from where) the view stopped being
+ * draggable. CASCARA_REORDER_DEBUG=1 only. */
+static void reorder_flag_trace(AppWin *w, const char *where) {
+  if (reorder_debug())
+    g_printerr("[reorder] flags @ %s: w=%p group=%d sort=%d\n", where, (void *)w,
+               w->group_by_album, (int)w->sort_col);
+}
+
+static void clear_reorder_line(AppWin *w) {
+  if (w->reorder_line_row) {
+    gtk_widget_remove_css_class(w->reorder_line_row, "drop-before");
+    gtk_widget_remove_css_class(w->reorder_line_row, "drop-after");
+    w->reorder_line_row = NULL;
+  }
+  w->reorder_line_after = FALSE;
+}
+
+static void set_reorder_line(AppWin *w, GtkWidget *row, gboolean after) {
+  if (w->reorder_line_row == row && w->reorder_line_after == after)
+    return;
+  clear_reorder_line(w);
+  w->reorder_line_row = row;
+  w->reorder_line_after = after;
+  gtk_widget_add_css_class(row, after ? "drop-after" : "drop-before");
+}
+
+/* The track row a pointer at widget-y `y` would drop onto, or NULL.
+ * `*after` reports which half of the row the pointer is in: the dragged
+ * track lands below the row when TRUE, above when FALSE. Past the last
+ * row the last row is returned with *after = TRUE — dropping below
+ * everything appends. Album headers are never anchors (the grouped view
+ * opts out of dragging anyway; this keeps a stray header inert). */
+static GtkListBoxRow *reorder_target_row(AppWin *w, double y, gboolean *after) {
+  GtkListBox *box = GTK_LIST_BOX(w->playlist_box);
+  GtkListBoxRow *row = gtk_list_box_get_row_at_y(box, (int)llround(y));
+  if (row) {
+    RowRef *r = row_ref(GTK_WIDGET(row));
+    if (!r || r->header)
+      return NULL;
+    graphene_rect_t rect;
+    if (!gtk_widget_compute_bounds(GTK_WIDGET(row), GTK_WIDGET(box), &rect))
+      return NULL; /* not mapped: no reliable geometry */
+    *after = (y - rect.origin.y) > rect.size.height / 2.0;
+    return row;
+  }
+  GtkWidget *last = NULL;
+  for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(box)); c;
+       c = gtk_widget_get_next_sibling(c))
+    last = c;
+  if (!last)
+    return NULL;
+  graphene_rect_t rect;
+  if (!gtk_widget_compute_bounds(last, GTK_WIDGET(box), &rect))
+    return NULL;
+  if (y >= rect.origin.y + rect.size.height) {
+    *after = TRUE;
+    return GTK_LIST_BOX_ROW(last);
+  }
+  return NULL; /* above the first row: nowhere to drop */
+}
+
+/* Row drag sources (attached in make_row while the view allows dragging).
+ * The signals carry the AppWin, which outlives every row. */
+
+static void on_row_drag_begin(GtkDragSource *source, GdkDrag *drag, gpointer u) {
+  (void)drag; (void)u;
+  /* The drag icon is a snapshot of the row itself, so it is always obvious
+   * what is moving. */
+  GtkWidget *row = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(source));
+  if (reorder_debug())
+    g_printerr("[reorder] drag-begin on row %p\n", (void *)row);
+  GdkPaintable *paintable = gtk_widget_paintable_new(row);
+  gtk_drag_source_set_icon(source, paintable, 0, 0);
+  g_object_unref(paintable);
+}
+
+static void on_row_drag_end(GtkDragSource *source, GdkDrag *drag,
+                            gboolean delete_data, gpointer u) {
+  (void)source; (void)drag; (void)delete_data;
+  clear_reorder_line((AppWin *)u); /* no-op after a drop; removes a line
+                                    * left behind by an unobserved end */
+}
+
+static gboolean on_row_drag_cancel(GtkDragSource *source, GdkDrag *drag,
+                                   GdkDragCancelReason reason, gpointer u) {
+  (void)source; (void)drag; (void)reason;
+  clear_reorder_line((AppWin *)u);
+  return FALSE; /* let GTK play its usual drag-cancelled animation */
+}
+
+static void attach_drag_source(GtkWidget *row, AppWin *w, const char *path) {
+  GtkDragSource *ds = gtk_drag_source_new();
+  /* The payload is the track's path: stable across row rebuilds, and the
+   * drop side maps it back to the canonical index. (A duplicate path maps
+   * to the first copy — the move result is the same either way.) */
+  GdkContentProvider *cp = gdk_content_provider_new_typed(G_TYPE_STRING, path);
+  gtk_drag_source_set_content(ds, cp); /* g_set_object() refs; drop our ref */
+  g_object_unref(cp);
+  gtk_drag_source_set_actions(ds, GDK_ACTION_MOVE);
+  g_signal_connect(ds, "drag-begin", G_CALLBACK(on_row_drag_begin), NULL);
+  g_signal_connect_data(ds, "drag-end", G_CALLBACK(on_row_drag_end), w, NULL, 0);
+  g_signal_connect_data(ds, "drag-cancel", G_CALLBACK(on_row_drag_cancel), w, NULL, 0);
+  gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(ds));
+}
+
+/* The list box's string drop target (installed in build_window).
+ *
+ * Signal shape (GTK 4.20+, confirmed by probing GtkDropTarget's class on
+ * 4.25): "enter" and "motion" both carry just (drop_target, x, y) and
+ * return the accepted GdkDragAction — no GdkDrag/suggested_action
+ * parameters. An earlier revision of this handler declared a
+ * GdkDragAction parameter after the target; every argument then landed
+ * one slot off, user_data held register garbage instead of the AppWin and
+ * the reorder was silently rejected on every motion. */
+static GdkDragAction on_reorder_motion(GtkDropTarget *target,
+                                       double x, double y, gpointer user_data) {
+  (void)target; (void)x;
+  AppWin *w = user_data;
+  if (!reorder_draggable(w)) {
+    if (reorder_debug())
+      g_printerr("[reorder] motion: view not draggable (w=%p group=%d sort=%d y=%.0f)\n",
+                 (void *)w, w->group_by_album, (int)w->sort_col, y);
+    return GDK_ACTION_NONE; /* not our view: no line, no drop */
+  }
+  gboolean after = FALSE;
+  GtkListBoxRow *row = reorder_target_row(w, y, &after);
+  if (row)
+    set_reorder_line(w, GTK_WIDGET(row), after);
+  else
+    clear_reorder_line(w);
+  if (reorder_debug())
+    g_printerr("[reorder] motion y=%.0f -> row %p after=%d\n", y,
+               row ? (void *)row : NULL, after);
+  return GDK_ACTION_MOVE;
+}
+
+static void on_reorder_leave(GtkDropTarget *target, gpointer user_data) {
+  (void)target;
+  clear_reorder_line((AppWin *)user_data);
+}
+
+static gboolean on_reorder_drop(GtkDropTarget *target, GValue *value,
+                                double x, double y, gpointer user_data) {
+  (void)target; (void)x;
+  AppWin *w = user_data;
+  clear_reorder_line(w);
+  if (reorder_debug())
+    g_printerr("[reorder] drop y=%.0f value=%s holds_string=%d\n", y,
+               G_VALUE_HOLDS(value, G_TYPE_STRING)
+                 ? g_value_get_string(value) : "(none)",
+               G_VALUE_HOLDS(value, G_TYPE_STRING));
+  if (!reorder_draggable(w) || !G_VALUE_HOLDS(value, G_TYPE_STRING))
+    return FALSE;
+  const char *path = g_value_get_string(value);
+
+  /* The dragged track's canonical index, by path. */
+  guint from = G_MAXUINT, i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++)
+    if (g_strcmp0(((Track *)l->data)->path, path) == 0) { from = i; break; }
+  if (from == G_MAXUINT)
+    return FALSE; /* a foreign string drag: not one of our tracks */
+
+  gboolean after = FALSE;
+  GtkListBoxRow *row = reorder_target_row(w, y, &after);
+  RowRef *r = row ? row_ref(GTK_WIDGET(row)) : NULL;
+  guint n = g_list_length(w->tracks);
+
+  /* Final index of the dragged track once the move is applied. Without a
+   * target row the drop is below everything: append. Otherwise the target
+   * row's canonical index t decides, shifted by one when the dragged track
+   * sat before the target (its removal closes the gap). */
+  guint p;
+  if (!row) {
+    p = n - 1;
+  } else {
+    guint t = r->track;
+    p = after ? ((from < t) ? t : t + 1)
+              : ((from < t) ? t - 1 : t);
+  }
+  if (p >= n || p == from)
+    return TRUE; /* dropped where it already is: nothing to do */
+
+  /* Apply the move to the canonical list. */
+  GList *link = g_list_nth(w->tracks, from);
+  Track *tr = link->data;
+  w->tracks = g_list_delete_link(w->tracks, link);
+  if (p == n - 1)
+    w->tracks = g_list_append(w->tracks, tr);
+  else if (after)
+    /* insert-after does not exist in this GLib: inserting before the node
+     * after the anchor is the same move (a NULL sibling appends). */
+    w->tracks = g_list_insert_before(w->tracks,
+                                     g_list_next(g_list_nth(w->tracks, p - 1)),
+                                     tr);
+  else
+    w->tracks = g_list_insert_before(w->tracks,
+                                     g_list_nth(w->tracks, p), tr);
+
+  /* Remap the current-track index across the move: the dragged track keeps
+   * its identity at p; everyone else shifts by one when the gap it left
+   * closes and again when the insertion pushes past them. */
+  if (w->current == from)
+    w->current = p;
+  else if (w->current != G_MAXUINT) {
+    guint c = w->current;
+    guint cp = (from < c) ? c - 1 : c; /* index after the removal */
+    w->current = cp + (p <= cp ? 1 : 0);
+  }
+
+  if (reorder_debug())
+    g_printerr("[reorder] move: %s from=%u to=%u (n=%u, current=%u)\n",
+               path, from, p, n, w->current);
+  invalidate_queue(w);      /* the shuffle queue is index-based */
+  rebuild_playlist_rows(w); /* new rows; the selection lands on the moved track */
+  save_session(w);          /* the new order persists (RELEASE_GOALS §3) */
+  return TRUE;
+}
+
+/* Keyboard half of "Move tracks": Ctrl+Shift+Up/Down swaps the selected
+ * track (or the loaded one when nothing is selected) with the neighbouring
+ * *visible* track — the two canonical positions exchange contents, so an
+ * active filter still moves a row next to its visible neighbour and every
+ * other track keeps its index. Selection follows the moved track (the
+ * rebuild re-selects `current`), the shuffle queue is invalidated and the
+ * new order is saved, exactly like a drop. Same view gate as dragging:
+ * the flat, unsorted view only. Plain Up/Down stays with the list box's
+ * own row navigation. */
+static void move_selected_track(AppWin *w, gboolean down) {
+  if (!reorder_draggable(w))
+    return;
+
+  /* The track to move: the selected row, else whatever is loaded. */
+  guint from = G_MAXUINT;
+  GtkListBoxRow *sel = gtk_list_box_get_selected_row(GTK_LIST_BOX(w->playlist_box));
+  if (sel) {
+    RowRef *r = row_ref(GTK_WIDGET(sel));
+    if (r && !r->header)
+      from = r->track;
+  }
+  if (from == G_MAXUINT)
+    from = w->current;
+  if (from == G_MAXUINT)
+    return;
+
+  /* Visible canonical indices in display order (flat view = canonical
+   * order, narrowed by the active query). */
+  const char *q = (w->filter && w->filter[0]) ? w->filter : NULL;
+  GArray *vis = g_array_new(FALSE, FALSE, sizeof(guint));
+  guint i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++)
+    if (!q || track_matches_filter((Track *)l->data, q))
+      g_array_append_val(vis, i);
+
+  guint vpos = G_MAXUINT;
+  for (guint k = 0; k < vis->len; k++)
+    if (g_array_index(vis, guint, k) == from) { vpos = k; break; }
+  gint vtarget = (vpos == G_MAXUINT) ? G_MAXINT
+                                     : (gint)vpos + (down ? 1 : -1);
+  if (vpos == G_MAXUINT || vtarget < 0 || vtarget >= (gint)vis->len) {
+    g_array_free(vis, TRUE);
+    return; /* already at the top/bottom of the visible list */
+  }
+  guint to = g_array_index(vis, guint, (guint)vtarget);
+  g_array_free(vis, TRUE);
+
+  /* Swap the two canonical slots. */
+  GList *la = g_list_nth(w->tracks, from);
+  GList *lb = g_list_nth(w->tracks, to);
+  Track *ta = la->data, *tb = lb->data;
+  la->data = tb;
+  lb->data = ta;
+
+  /* A swap preserves every other index; only the two exchanged ones move. */
+  if (w->current == from)
+    w->current = to;
+  else if (w->current == to)
+    w->current = from;
+
+  if (reorder_debug())
+    g_printerr("[reorder] key move: %u <-> %u (current=%u)\n", from, to, w->current);
+  invalidate_queue(w);
+  rebuild_playlist_rows(w);
+  save_session(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1842,6 +2190,7 @@ static void settings_load(AppWin *w) {
       g_free(sc);
     }
     w->sort_desc = g_key_file_get_boolean(kf, "view", "sort-descending", NULL);
+    reorder_flag_trace(w, "settings_load");
   }
   /* missing or corrupt file: keep the defaults */
   g_key_file_free(kf);
@@ -2175,6 +2524,7 @@ static void update_group_button(AppWin *w) {
 
 static void toggle_group_by_album(AppWin *w) {
   w->group_by_album = !w->group_by_album;
+  reorder_flag_trace(w, "toggle_group_by_album");
   settings_save(w);
   update_group_button(w);
   rebuild_playlist_rows(w); /* also re-marks the current track */
@@ -2327,6 +2677,7 @@ static void on_sort_clicked(GtkButton *b, gpointer u) {
     w->sort_col = SORT_NONE;
     w->sort_desc = FALSE;
   }
+  reorder_flag_trace(w, "on_sort_clicked");
   settings_save(w); /* the sort is a view setting, like grouping */
   update_sort_headers(w);
   rebuild_playlist_rows(w);
@@ -2639,6 +2990,16 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
         return TRUE;
       }
       return FALSE;
+    /* Move tracks (RELEASE_GOALS §3): Ctrl+Shift+Up/Down moves the selected
+     * track one visible slot up or down (see move_selected_track()). */
+    case GDK_KEY_Up:
+    case GDK_KEY_Down:
+      if ((state & GDK_CONTROL_MASK) && (state & GDK_SHIFT_MASK) &&
+          !(state & (GDK_ALT_MASK | GDK_SUPER_MASK))) {
+        move_selected_track(w, keyval == GDK_KEY_Down);
+        return TRUE;
+      }
+      return FALSE; /* plain arrows: the list box navigates rows */
     default: return FALSE;
   }
 }
@@ -2836,6 +3197,18 @@ static void build_window(AppWin *w) {
   gtk_list_box_set_selection_mode(GTK_LIST_BOX(w->playlist_box), GTK_SELECTION_SINGLE);
   g_signal_connect(w->playlist_box, "row-selected", G_CALLBACK(on_row_selected), w);
   g_signal_connect(w->playlist_box, "row-activated", G_CALLBACK(on_row_activated), w);
+
+  /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the list box accepts
+   * the string payloads from the row drag sources (see the drag-to-reorder
+   * section). A different content type from the window's file-drop target
+   * below, so file drags and track drags never collide on one drop. */
+  GtkDropTarget *reorder_dt =
+      gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+  g_signal_connect(reorder_dt, "enter", G_CALLBACK(on_reorder_motion), w);
+  g_signal_connect(reorder_dt, "motion", G_CALLBACK(on_reorder_motion), w);
+  g_signal_connect(reorder_dt, "leave", G_CALLBACK(on_reorder_leave), w);
+  g_signal_connect(reorder_dt, "drop", G_CALLBACK(on_reorder_drop), w);
+  gtk_widget_add_controller(w->playlist_box, GTK_EVENT_CONTROLLER(reorder_dt));
 
   GtkWidget *scroll = gtk_scrolled_window_new();
   gtk_widget_set_vexpand(scroll, TRUE);

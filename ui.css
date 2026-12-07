@@ -76,6 +76,18 @@ list row:hover {
   background-color: alpha(#ffffff, 0.06);
 }
 
+/* Drag-to-reorder insertion line (RELEASE_GOALS §3 "Move tracks"): 2px of
+ * accent above (drop-before) or below (drop-after) where the dragged track
+ * would land. An inset shadow rather than a border: the row must not shift
+ * while the line follows the pointer. */
+list row.drop-before {
+  box-shadow: inset 0 2px 0 0 #4f9cf7;
+}
+
+list row.drop-after {
+  box-shadow: inset 0 -2px 0 0 #4f9cf7;
+}
+
 .song-title {
   font-size: 21px;
   font-weight: bold;
