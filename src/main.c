@@ -375,8 +375,26 @@ static char *file_stem(const char *path) {
   return g_strndup(base, len);
 }
 
+/* Alert response: nothing to branch on for an OK-only alert — just drop
+ * the reference taken from gtk_alert_dialog_new() (the task's own ref
+ * keeps the object alive through this callback). */
+static void on_alert_response(GObject *dlg, GAsyncResult *res,
+                              gpointer user_data) {
+  (void)user_data;
+  gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dlg), res, NULL);
+  g_object_unref(dlg);
+}
+
 /* OK-only alert, parented to `parent` (not always the main window: the
- * name-prompt dialogs raise their own errors while modal). */
+ * name-prompt dialogs raise their own errors while modal).
+ *
+ * Presented through gtk_alert_dialog_choose()/finish(), which exists on
+ * every GTK 4.10+. The previous window calls (set_title/transient_for/
+ * present) broke on GTK 4.25+, where GtkAlertDialog stopped being a
+ * GtkWindow and became a plain GObject spawning an internal message
+ * dialog: those calls all tripped GTK_IS_WINDOW assertions and the alert
+ * was never shown — silently. choose() delegates to the platform's
+ * message dialog on both generations. */
 static void show_alert_on(GtkWidget *parent, const char *message,
                           char *detail /* may be NULL */) {
   GtkAlertDialog *dlg = gtk_alert_dialog_new(message);
@@ -385,11 +403,8 @@ static void show_alert_on(GtkWidget *parent, const char *message,
   g_free(detail);
   const char *buttons[] = { "OK", NULL };
   gtk_alert_dialog_set_buttons(dlg, buttons);
-  /* No signal to wire: a GtkAlertDialog has no "response" signal (that is
-   * GtkDialog). Clicking a button closes and destroys the dialog itself. */
-  gtk_window_set_title(GTK_WINDOW(dlg), "Cascara");
-  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(parent));
-  gtk_window_present(GTK_WINDOW(dlg));
+  gtk_alert_dialog_choose(dlg, GTK_WINDOW(parent), NULL,
+                          on_alert_response, NULL);
 }
 
 static void show_alert(AppWin *w, const char *message, char *detail /* may be NULL */) {
@@ -3659,6 +3674,112 @@ static void on_clear_clicked(GtkButton *b, gpointer user_data) {
   save_session(w);
 }
 
+/* ------------------------------------------------------------------ */
+/* Add folder (RELEASE_GOALS §3): recursive scan of a chosen directory. */
+/* ------------------------------------------------------------------ */
+
+/* The one audio-extension list shared by the "Add files…" dialog filter and
+ * the folder scan below, so both entry points agree on what counts as
+ * audio. The scan matches case-insensitively; the dialog filter gets an
+ * explicit lower- and upper-case pattern per extension (GtkFileFilter
+ * patterns are case-sensitive). */
+static const char *AUDIO_EXTS[] = {"mp3",  "ogg",  "oga",  "flac", "wav",
+                                   "m4a",  "m4b",  "mka",  "opus", "aac",
+                                   "aif",  "aiff", "wma",  "webm", NULL};
+
+/* TRUE when `name` ends in one of AUDIO_EXTS (case-insensitive). */
+static gboolean has_audio_extension(const char *name) {
+  const char *dot = strrchr(name, '.');
+  if (!dot || !dot[1]) return FALSE; /* no extension at all */
+  dot++;
+  for (int i = 0; AUDIO_EXTS[i]; i++)
+    if (g_ascii_strcasecmp(dot, AUDIO_EXTS[i]) == 0) return TRUE;
+  return FALSE;
+}
+
+/* ".mp3, .ogg, …" — the filter list as text, for the nothing-found alert. */
+static char *audio_ext_list(void) {
+  GString *s = g_string_new(NULL);
+  for (int i = 0; AUDIO_EXTS[i]; i++) {
+    if (i) g_string_append(s, ", ");
+    g_string_append_printf(s, ".%s", AUDIO_EXTS[i]);
+  }
+  return g_string_free(s, FALSE);
+}
+
+/* Natural, digit-aware path comparison: runs of digits compare as numbers,
+ * so "02 - Song.flac" precedes "10 - Song.flac" the way a file manager
+ * orders them, and directory components sort before their contents. Used to
+ * add a folder's tracks in filename order (RELEASE_GOALS §3 "Add folder"). */
+static int natural_path_cmp(gconstpointer va, gconstpointer vb) {
+  const char *a = va, *b = vb;
+  while (*a && *b) {
+    if (g_ascii_isdigit((unsigned char)*a) &&
+        g_ascii_isdigit((unsigned char)*b)) {
+      const char *a_end = a, *b_end = b;
+      while (g_ascii_isdigit((unsigned char)*a_end)) a_end++;
+      while (g_ascii_isdigit((unsigned char)*b_end)) b_end++;
+      while (*a == '0') a++; /* leading zeros do not change the value */
+      while (*b == '0') b++;
+      gsize la = (gsize)(a_end - a), lb = (gsize)(b_end - b);
+      if (la != lb) return la < lb ? -1 : 1; /* fewer digits = smaller */
+      int c = strncmp(a, b, la);
+      if (c != 0) return c;
+      a = a_end;
+      b = b_end;
+    } else {
+      gunichar ca = g_utf8_get_char(a), cb = g_utf8_get_char(b);
+      if (ca != cb) {
+        gunichar la = g_unichar_tolower(ca), lb = g_unichar_tolower(cb);
+        if (la != lb) return la < lb ? -1 : 1;
+      }
+      a = g_utf8_next_char(a);
+      b = g_utf8_next_char(b);
+    }
+  }
+  if (*a) return 1;
+  if (*b) return -1;
+  return 0;
+}
+
+/* Recursively collect the audio files under `dir` into *paths (freshly
+ * allocated strings). Sensible-filter rules (RELEASE_GOALS §3 "Add
+ * folder"): hidden files and folders (dot-names) are skipped, symlinks are
+ * skipped and never followed — a symlink loop cannot hang the scan — and
+ * only regular files whose extension is in AUDIO_EXTS are collected.
+ * Unreadable subfolders are skipped silently; the return value reports
+ * whether the top-level folder itself could be read. */
+static gboolean collect_audio_files(GFile *dir, GList **paths) {
+  GError *err = NULL;
+  GFileEnumerator *ent = g_file_enumerate_children(
+      dir,
+      G_FILE_ATTRIBUTE_STANDARD_NAME "," G_FILE_ATTRIBUTE_STANDARD_TYPE,
+      G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, &err);
+  if (!ent) {
+    if (err) g_clear_error(&err);
+    return FALSE;
+  }
+  /* iterate() returns TRUE with NULL info when exhausted, FALSE on error;
+   * the info/child it hands out stay owned by the enumerator. */
+  GFileInfo *info = NULL;
+  GFile *child = NULL;
+  while (g_file_enumerator_iterate(ent, &info, &child, NULL, &err)) {
+    if (!info) break; /* exhausted */
+    const char *name = g_file_info_get_name(info);
+    if (!name || name[0] == '.') continue; /* hidden file or folder */
+    GFileType type = g_file_info_get_file_type(info);
+    if (type == G_FILE_TYPE_DIRECTORY) {
+      collect_audio_files(child, paths);
+    } else if (type == G_FILE_TYPE_REGULAR && has_audio_extension(name)) {
+      char *p = g_file_get_path(child);
+      if (p) *paths = g_list_append(*paths, p);
+    }
+  }
+  if (err) g_clear_error(&err);
+  g_object_unref(ent);
+  return TRUE;
+}
+
 /* Modern GtkFileDialog (GTK 4.10+); the deprecated GtkFileChooserDialog
  * is unreliable on current GTK 4 builds. */
 static void on_add_opened(GObject *obj, GAsyncResult *res, gpointer user_data) {
@@ -3688,16 +3809,82 @@ static void on_add_clicked(GtkButton *b, gpointer user_data) {
 
   GtkFileFilter *filter = gtk_file_filter_new();
   gtk_file_filter_set_name(filter, "Audio files");
-  const char *exts[] = {"mp3","ogg","oga","flac","wav","m4a","opus","webm",NULL};
-  for (int i = 0; exts[i]; i++) {
-    gchar *pat = g_strdup_printf("*%s", exts[i]);
+  /* One shared list with the folder scan (AUDIO_EXTS); patterns are
+   * case-sensitive, so each extension gets a lower- and an upper-case
+   * pattern. */
+  for (int i = 0; AUDIO_EXTS[i]; i++) {
+    gchar *pat = g_strdup_printf("*.%s", AUDIO_EXTS[i]);
     gtk_file_filter_add_pattern(filter, pat);
     g_free(pat);
+    gchar *up = g_ascii_strup(AUDIO_EXTS[i], -1);
+    pat = g_strdup_printf("*.%s", up);
+    gtk_file_filter_add_pattern(filter, pat);
+    g_free(pat);
+    g_free(up);
   }
   gtk_file_dialog_set_default_filter(dlg, filter);
 
   gtk_file_dialog_open_multiple(dlg, GTK_WINDOW(w->window), NULL,
                                 on_add_opened, w);
+  g_object_unref(dlg);
+}
+
+/* Folder scan finished: enumerate, sort by filename, hand to add_tracks. */
+static void on_add_folder_opened(GObject *obj, GAsyncResult *res,
+                                 gpointer user_data) {
+  AppWin *w = user_data;
+  GError *err = NULL;
+  GFile *dir = gtk_file_dialog_select_folder_finish(
+      GTK_FILE_DIALOG(obj), res, &err);
+  if (gap_debug())
+    g_printerr("[addfolder] select-folder finish: dir=%p err=%s\n",
+               (void *)dir, err ? err->message : "none");
+  if (!dir) {
+    if (err) {
+      char *detail = g_strdup(err->message);
+      g_clear_error(&err);
+      show_alert_on(w->window, "Could not open folder", detail);
+    }
+    return; /* the user cancelled */
+  }
+  char *path = g_file_get_path(dir); /* for the alerts; may be NULL */
+  GList *paths = NULL;
+  gboolean readable = collect_audio_files(dir, &paths);
+  g_object_unref(dir);
+  if (gap_debug())
+    g_printerr("[addfolder] path=%s readable=%d found=%u\n",
+               path ? path : "(null)", readable,
+               g_list_length(paths));
+  if (!path) return;
+  if (!readable) {
+    char *detail = g_strdup_printf("Could not read the contents of\n%s", path);
+    show_alert_on(w->window, "Could not scan folder", detail);
+    g_free(path);
+    return;
+  }
+  if (!paths) {
+    char *list = audio_ext_list();
+    char *detail = g_strdup_printf("No audio files (%s) were found under\n%s",
+                                   list, path);
+    g_free(list);
+    show_alert_on(w->window, "Nothing to add", detail);
+    g_free(path);
+    return;
+  }
+  /* Filename order (natural, digit-aware) so a rip lands in track order. */
+  paths = g_list_sort(paths, natural_path_cmp);
+  add_tracks(w, paths, TRUE); /* paths stolen by add_tracks */
+  g_free(path);
+}
+
+static void on_add_folder_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  GtkFileDialog *dlg = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dlg, "Add folder");
+  gtk_file_dialog_set_accept_label(dlg, "Add");
+  gtk_file_dialog_select_folder(dlg, GTK_WINDOW(w->window), NULL,
+                                on_add_folder_opened, w);
   g_object_unref(dlg);
 }
 
@@ -4146,6 +4333,14 @@ static void build_window(AppWin *w) {
 
   GtkWidget *add_btn = gtk_button_new_with_label("Add files\342\200\246"); /* … */
   g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_clicked), w);
+  /* Add folder (RELEASE_GOALS §3): recursive scan of a whole directory. */
+  GtkWidget *add_folder_btn =
+      gtk_button_new_with_label("Add folder\342\200\246"); /* … */
+  gtk_widget_set_tooltip_text(add_folder_btn,
+                              "Recursively add a folder's audio files, "
+                              "sorted by filename");
+  g_signal_connect(add_folder_btn, "clicked",
+                   G_CALLBACK(on_add_folder_clicked), w);
   GtkWidget *remove_btn = gtk_button_new_with_label("Remove");
   g_signal_connect(remove_btn, "clicked", G_CALLBACK(on_remove_clicked), w);
   GtkWidget *clear_btn = gtk_button_new_with_label("Clear");
@@ -4162,6 +4357,7 @@ static void build_window(AppWin *w) {
 
   GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_box_append(GTK_BOX(toolbar), add_btn);
+  gtk_box_append(GTK_BOX(toolbar), add_folder_btn);
   gtk_box_append(GTK_BOX(toolbar), remove_btn);
   gtk_box_append(GTK_BOX(toolbar), clear_btn);
   gtk_box_append(GTK_BOX(toolbar), spacer);
