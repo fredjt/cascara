@@ -1,4 +1,4 @@
-// Cascara — a simple GTK4 music player for Linux.
+// Cascara — a feature-rich GTK4 music player for Linux.
 //
 // UI:      GTK 4 (C)
 // Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! [rgvolume !] volume ! autoaudiosink"

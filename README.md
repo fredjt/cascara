@@ -1,17 +1,37 @@
-# Cascara — a simple GTK4 music player for Linux
+# Cascara — a feature-rich GTK4 music player for Linux
 
-A small, dependency-light music player written in **C** (with a small C++
-component for the tag readers).
+A full-featured music player for Linux written in **C** (with a C++ component
+for the tag readers): sortable playlists with live search and album grouping,
+embedded cover art, gapless-leaning transitions, loudness normalization and
+full session restore — built on a lean GTK 4 + GStreamer base.
 
-- **UI:** GTK 4 (C API) with a dark theme (`ui.css`)
-- **Playback:** GStreamer pipeline `filesrc → decodebin → audioconvert → volume → autoaudiosink`,
+## Features
+
+- **Playlist:** add via dialog or by dragging files onto the window; sortable
+  columns (title / artist / album / length), live search & filter over title,
+  artist and album, a group-by-album view, remove, clear, double-click to
+  play, auto-advance at end of track
+- **Session persistence:** the playlist, current track and playback position
+  are saved on close and restored on the next launch — paused, exactly where
+  you left off
+- **Playback control:** play/pause, next/previous, seekbar with confirmed
+  "seeking…" feedback, repeat off/all/one, shuffle with a fair play-order
+  queue, mute, and a volume slider whose level is remembered between sessions
+- **Album art:** embedded artwork is decoded and shown beside the now-playing
+  info (ID3v2 APIC, Vorbis `METADATA_BLOCK_PICTURE`), with a rounded
+  initial-letter tile as fallback
+- **Audio quality:** optional per-track loudness normalization and prewarmed
+  next-track transitions for gapless-leaning playback
+- **Metadata:** built-in readers for ID3v2 (MP3), Vorbis comments (OGG/Opus)
+  and FLAC/WAV duration — no extra tag libraries needed
+- **Playback engine:** GStreamer pipeline
+  `filesrc → decodebin → audioconvert → [rgvolume !] volume → autoaudiosink`,
   so it plays anything your GStreamer plugins decode: MP3, OGG Vorbis, FLAC,
   WAV, M4A/AAC, Opus, …
-- **Metadata:** built-in readers for ID3v2 (MP3), Vorbis comments (OGG/Opus) and
-  FLAC/WAV duration — no extra tag libraries needed
-- **Playlist:** add via dialog or by dragging files onto the window; remove,
-  clear, double-click to play, auto-advance at end of track
-- **Shortcuts:** `Space` play/pause · `N` next · `P` previous
+- **UI:** GTK 4 (C API) with a dark theme (`ui.css`)
+- **Shortcuts:** `Space` play/pause · `N` next · `P` previous · `R` repeat ·
+  `S` shuffle · `M` mute · `L` loudness normalization · `G` group by album ·
+  `/` or `Ctrl+F` search · `Esc` clear the filter · media keys (XF86 Audio*)
 
 ## Layout
 
@@ -45,15 +65,21 @@ cmake --build build -j
 
 The stylesheet `ui.css` is copied next to the binary and loaded at startup.
 
-## Notes / limitations
+## Notes
 
 - Seeking works on most formats; live duration display appears once GStreamer
   has probed the stream (usually within a second).
-- Volume is applied with the GStreamer `volume` element (software gain), which
-  is fine for a simple player.
-- This is intentionally minimal: no equalizer. Playlist persistence is
-  supported: the playlist, current track and playback position are saved on
-  close and restored (paused, at the saved position) on the next launch.
+- Volume is applied with the GStreamer `volume` element (software gain); the
+  chosen level is restored on the next launch.
+
+## Roadmap
+
+- MPRIS / desktop media-portal integration so `playerctl`, media hubs and
+  out-of-window media keys on Wayland can drive Cascara
+- Desktop entry and MIME associations ("Open With"), plus single-instance
+  file opening
+- Friendly surfacing of playback errors
+- Packaging (`.deb` / `.rpm` / Flatpak) and release automation
 
 ### Troubleshooting: crash when opening the file dialog
 
