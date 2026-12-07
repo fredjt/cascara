@@ -247,7 +247,6 @@ typedef struct {
 
   GList *tracks;              /* list of Track* (owned) */
   guint current;              /* index into tracks, or G_MAXUINT */
-  GList *pending_paths;       /* command-line files, loaded on activate */
 
   GtkWidget *window;
   GtkWidget *cover_area;      /* album-art tile next to the now-playing labels */
@@ -4676,33 +4675,107 @@ static MprisHooks mpris_hooks = {
 
 static void on_activate(GtkApplication *app, gpointer user_data) {
   AppWin *w = user_data;
+  if (w->window) {
+    /* A second launch with no files (RELEASE_GOALS §4 single-instance):
+     * the window already exists — raise it instead of building another. */
+    gtk_window_present(GTK_WINDOW(w->window));
+    return;
+  }
   build_window(w);
   gtk_window_present(GTK_WINDOW(w->window));
-  if (w->pending_paths) {
-    /* pending_paths was collected in command-line order. Explicit files win
-     * over the session restore (RELEASE_GOALS §3): `cascara song.mp3`
-     * opens that song, not the previous session — and closing afterwards
-     * saves this playlist as the new session. Detach from any bound named
-     * playlist first (RELEASE_GOALS §3 "Named playlists"): the command-line
-     * list replaces the session, and a binding would let it overwrite the
-     * bound playlist with this partial list. */
-    if (w->playlist_name) {
-      g_free(w->playlist_name);
-      w->playlist_name = NULL;
-      settings_save(w);
-    }
-    add_tracks(w, w->pending_paths, TRUE, TRUE);
-    w->pending_paths = NULL;
-  } else {
-    /* Auto-restore the saved session (RELEASE_GOALS §3). */
-    restore_session(w);
-  }
+  /* Auto-restore the saved session (RELEASE_GOALS §3). A launch that
+   * carried file arguments never gets here: GApplication routes those
+   * through the ::open signal instead of ::activate (see on_open). */
+  restore_session(w);
   /* Named playlists: validate the persisted binding, sync header/picker. */
   init_named_playlists(w);
 
   /* MPRIS 2 export (RELEASE_GOALS §4): own the bus name now that the window
    * exists (Raise/Quit need it). A NULL handle just means MPRIS is off. */
   w->mpris = mpris_new(&mpris_hooks, w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Single-instance file opening (RELEASE_GOALS §4)                     */
+/* ------------------------------------------------------------------ */
+/* With the real org.cascara.Player ID and G_APPLICATION_HANDLES_OPEN,
+ * `cascara song.mp3` — typed in a shell, or chosen as "Open with …" from a
+ * file manager (cascara.desktop passes %F) — reaches an already-running
+ * instance through the ::open signal instead of being dropped. GApplication
+ * hands us one GFile per non-option argument: plain paths and file:// URIs
+ * alike, resolved to absolute paths. It does not check that anything
+ * exists, so anything that is not a regular local file is ignored here —
+ * the same filter the old pre-run collector applied.
+ *
+ * A first launch with files lands here rather than in ::activate (which
+ * only fires for file-less launches), so the window is built here with the
+ * same "explicit files win over the session" semantics the old
+ * pending_paths branch had — including detaching the bound named playlist,
+ * so this partial list can never overwrite it when the session is saved on
+ * close. A launch whose arguments are all unusable falls back to a plain
+ * session restore, exactly as before. */
+
+static char *open_file_path(GFile *file) {
+  /* g_file_get_path() only hands back local filesystem paths: NULL for
+   * anything non-local (http:, mms:, …), which we drop. */
+  char *p = g_file_get_path(file);
+  if (p && g_file_test(p, G_FILE_TEST_IS_REGULAR))
+    return p;
+  g_free(p);
+  return NULL;
+}
+
+static GList *open_collect(GFile **files, gint n_files) {
+  GList *paths = NULL;
+  for (gint i = 0; i < n_files; i++) {
+    char *p = open_file_path(files[i]);
+    if (p)
+      paths = g_list_append(paths, p);
+  }
+  return paths;
+}
+
+static void on_open(GtkApplication *app, GFile **files, gint n_files,
+                    const char *hint, gpointer user_data) {
+  AppWin *w = user_data;
+  (void)app;
+  (void)hint; /* the CLI handoff carries no hint */
+
+  if (!w->window) {
+    /* First launch arrived through ::open — build everything here. */
+    build_window(w);
+    GList *paths = open_collect(files, n_files);
+    if (paths) {
+      /* Explicit files win over the session restore (RELEASE_GOALS §3):
+       * `cascara song.mp3` opens that song, not the previous session — and
+       * closing afterwards saves this playlist as the new session. Detach
+       * from any bound named playlist first: the command-line list replaces
+       * the session, and a binding would let it overwrite the bound playlist
+       * with this partial list. */
+      if (w->playlist_name) {
+        g_free(w->playlist_name);
+        w->playlist_name = NULL;
+        settings_save(w);
+      }
+      add_tracks(w, paths, TRUE, TRUE); /* steals `paths` */
+    } else {
+      /* Nothing usable on the command line: behave like a plain launch. */
+      restore_session(w);
+    }
+    init_named_playlists(w);
+    w->mpris = mpris_new(&mpris_hooks, w);
+    gtk_window_present(GTK_WINDOW(w->window));
+    return;
+  }
+
+  /* Already running: the files join the current playlist and the window is
+   * raised so the user sees the result. This is a plain add — no detach, no
+   * session juggling; the bound playlist (if any) picks the tracks up on the
+   * next save, exactly like the in-app Add buttons. */
+  GList *paths = open_collect(files, n_files);
+  if (paths)
+    add_tracks(w, paths, TRUE, TRUE); /* steals `paths` */
+  gtk_window_present(GTK_WINDOW(w->window));
 }
 
 /* ------------------------------------------------------------------ */
@@ -4748,6 +4821,14 @@ static void on_startup(GApplication *app, gpointer user_data) {
   AppWin *w = user_data;
   GSimpleAction *a;
 
+  /* Keep the app alive while the window is up (RELEASE_GOALS §4). The hold
+   * belongs here, not in main(): ::startup fires on the primary instance
+   * only, so a secondary instance reaches the end of g_application_run with
+   * a zero use count and returns immediately after forwarding its command
+   * line — `cascara song.mp3` gives the shell prompt back instead of
+   * hanging. */
+  g_application_hold(app);
+
   a = g_simple_action_new("play", NULL);
   g_signal_connect(a, "activate", G_CALLBACK(on_play_action), w);
   g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(a));
@@ -4781,15 +4862,6 @@ static void on_startup(GApplication *app, gpointer user_data) {
 }
 
 int main(int argc, char **argv) {
-  /* Collect plain file arguments before GApplication strips its own. */
-  GList *pending = NULL;
-  int i;
-  for (i = 1; i < argc; i++) {
-    if (argv[i][0] == '-') continue;          /* skip options */
-    if (g_file_test(argv[i], G_FILE_TEST_IS_REGULAR))
-      pending = g_list_append(pending, g_strdup(argv[i]));
-  }
-
   gst_init(&argc, &argv);
 
   AppWin *w = g_new0(AppWin, 1);
@@ -4800,7 +4872,6 @@ int main(int argc, char **argv) {
   w->volume = 0.7; /* built-in default; settings_load may override */
   w->queue_dirty = TRUE;
   w->resume_pos = -1.0; /* no session resume until restore_session sets one */
-  w->pending_paths = pending;
 
   settings_load(w); /* repeat/shuffle modes + volume persist across launches */
 
@@ -4815,14 +4886,18 @@ int main(int argc, char **argv) {
     w->loudnorm = FALSE;
   }
 
-  w->app = gtk_application_new("org.cascara.Player", G_APPLICATION_DEFAULT_FLAGS);
+  w->app = gtk_application_new("org.cascara.Player",
+                               G_APPLICATION_DEFAULT_FLAGS | G_APPLICATION_HANDLES_OPEN);
   g_signal_connect(w->app, "startup", G_CALLBACK(on_startup), w);
   g_signal_connect(w->app, "activate", G_CALLBACK(on_activate), w);
+  g_signal_connect(w->app, "open", G_CALLBACK(on_open), w);
 
-  // Keep the app alive: hold a reference until the window closes.
-  g_application_hold(G_APPLICATION(w->app));
-  /* Run with no arguments: file paths were collected above. */
-  int status = g_application_run(G_APPLICATION(w->app), 1, argv);
+  /* Run with the real command line: GApplication parses it and routes file
+   * arguments through the ::open signal — to this instance on a first
+   * launch, or to an already-running primary instance. The primary-instance
+   * hold lives in on_startup (a secondary must not hold, or run() would sit
+   * in the main loop instead of returning after the handoff). */
+  int status = g_application_run(G_APPLICATION(w->app), argc, argv);
 
   /* Final session save for exits that never reached the window's
    * close-request (SIGTERM/SIGINT via GApplication's default handlers).
