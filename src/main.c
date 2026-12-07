@@ -325,6 +325,12 @@ typedef struct {
     guint gen;      /* seek_gen when the seek started */
   } seeking;
   guint seek_gen;
+
+  /* Session resume (RELEASE_GOALS §3 playlist persistence): position to
+   * resume at once the restored playlist's current track is loaded. Set by
+   * restore_session(); the first tick whose position query succeeds (the
+   * preroll finished) issues the seek and clears it. < 0 = no resume. */
+  double resume_pos;
 } AppWin;
 
 static const char *TRACK_CSS_CURRENT = "current";
@@ -373,6 +379,8 @@ static void show_alert(AppWin *w, const char *message, char *detail /* may be NU
 
 static void auto_advance(AppWin *w); /* defined with the repeat/shuffle code */
 static void silent_reflip_schedule(AppWin *w); /* defined above auto_advance */
+static void save_session(AppWin *w);    /* defined with the session persistence code */
+static void restore_session(AppWin *w); /* defined with the session persistence code */
 
 /* Watch the pipeline's bus on the main loop: the bus "message" signal fires
  * on a GStreamer worker thread, and touching GTK from there is unsafe. */
@@ -1568,6 +1576,10 @@ static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboo
     update_now_playing(w);
   }
   invalidate_queue(w); /* the permutation no longer matches the list */
+  /* The playlist changed: persist it (RELEASE_GOALS §3). During a session
+   * restore this write is suppressed — the restored state must not reach
+   * the file until something actually changes (see session_saving_paused). */
+  save_session(w);
 }
 
 /* A prewarmed pipeline for `index` exists. */
@@ -1615,6 +1627,7 @@ static void select_and_play(AppWin *w, guint index) {
     w->player.state = PL_PLAYING;
     silent_reflip_schedule(w); /* silent-start resume quirk, see auto_advance */
     update_now_playing(w);
+    save_session(w); /* track changed: keep the session's current fresh */
     return;
   }
 
@@ -1628,6 +1641,7 @@ static void select_and_play(AppWin *w, guint index) {
   player_load(w, t->path);
   player_play(w);
   update_now_playing(w);
+  save_session(w); /* track changed: keep the session's current fresh */
 }
 
 static void advance(AppWin *w, int delta) {
@@ -1766,6 +1780,11 @@ static void auto_advance(AppWin *w) {
                  "after EOS handling\n", (double)(fb - eos_wall_us) / 1000.0);
   }
   update_now_playing(w);
+  /* Track changed (or the list ended and playback stopped): persist the new
+   * session state (RELEASE_GOALS §3). A position at/after the track end is
+   * dropped by save_session, so an EOS moment can never be restored as an
+   * immediate re-EOS. */
+  save_session(w);
 }
 
 static void toggle_play_pause(AppWin *w) {
@@ -1776,6 +1795,10 @@ static void toggle_play_pause(AppWin *w) {
   else if (g_list_length(w->tracks) > 0)
     select_and_play(w, w->current == G_MAXUINT ? 0 : w->current);
   update_now_playing(w);
+  /* Pausing freezes the position a crash would otherwise lose: checkpoint
+   * it here (the play-from-stopped branch already saved via select_and_play;
+   * the second write is cheap and keeps this handler unconditional). */
+  save_session(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1852,6 +1875,178 @@ static void settings_save(AppWin *w) {
   }
   g_key_file_free(kf);
   g_free(path);
+}
+
+/* ------------------------------------------------------------------ */
+/* Session persistence (RELEASE_GOALS §3 "Playlist persistence")       */
+/* ------------------------------------------------------------------ */
+/* The playlist, the current track and the playback position survive
+ * restarts. They live in their own file, $XDG_CONFIG_HOME/cascara/
+ * session.ini — deliberately NOT in settings.ini, which holds the small
+ * UI/playback prefs and is rewritten on every toggle, while the session
+ * can carry hundreds of paths. Numbered `pathN` keys keep the order
+ * explicit, and a truncated file degrades to its prefix instead of
+ * garbage (the read stops at the first missing key).
+ *
+ * Save triggers: the window's close-request (the goal's trigger), every
+ * playlist structure change (add/remove/clear), every track change,
+ * pause/resume, a SESSION_SAVE_MS-throttled checkpoint from the tick
+ * while playing (bounds what a crash can lose), and one final save in
+ * main() for signal-driven exits. Saving is best effort: an unwritable
+ * config dir just means the session won't survive this launch.
+ *
+ * Restore happens on activate, and only when no files were given on the
+ * command line (explicit files win). Paths that no longer exist are
+ * skipped and the saved current index is remapped over the survivors, so
+ * a file deleted since the last session can never select the wrong
+ * track. The restored track is loaded PAUSED at its saved position —
+ * restoring never auto-plays; the user resumes with Play. */
+
+/* Tick checkpoint cadence while playing (see on_tick). */
+#define SESSION_SAVE_MS 10000
+
+/* Last checkpoint timestamp (monotonic µs) of the tick-driven saves. */
+static gint64 session_last_save_us = 0;
+
+/* Set while restore_session() rebuilds the playlist: the saves those
+ * changes would trigger describe a half-restored state and must not
+ * overwrite the saved session (which still restores fine if the app dies
+ * mid-restore — the pre-restore file is the better snapshot). */
+static gboolean session_saving_paused = FALSE;
+
+static char *session_path(void) {
+  const char *xdg = g_getenv("XDG_CONFIG_HOME");
+  if (xdg && xdg[0])
+    return g_build_filename(xdg, "cascara", "session.ini", NULL);
+  return g_build_filename(g_get_user_config_dir(), "cascara", "session.ini", NULL);
+}
+
+/* The stored form of a track path: always absolute. Paths reach the app
+ * both from the file dialog (absolute) and from the command line (often
+ * relative), and a session restored from a different cwd would otherwise
+ * look its relative paths up against the new directory and skip them all.
+ * realpath also resolves symlinks; when the file is already gone (deleted
+ * mid-session) the cwd-joined form is stored instead, which restore's
+ * existence check then skips gracefully. */
+static char *session_store_path(const char *path) {
+  if (g_path_is_absolute(path))
+    return g_strdup(path);
+  char *real = realpath(path, NULL);
+  if (real)
+    return real;
+  char *cwd = g_get_current_dir();
+  char *joined = g_build_filename(cwd, path, NULL);
+  g_free(cwd);
+  return joined;
+}
+
+static void save_session(AppWin *w) {
+  if (session_saving_paused)
+    return;
+  char *path = session_path();
+  char *dir = g_path_get_dirname(path);
+  gboolean ok = (g_mkdir_with_parents(dir, 0755) >= 0)
+               || g_file_test(path, G_FILE_TEST_EXISTS);
+  g_free(dir);
+  if (!ok) { /* not fatal: the session just won't survive this launch */
+    g_free(path);
+    return;
+  }
+  GKeyFile *kf = g_key_file_new();
+  guint i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++) {
+    Track *t = l->data;
+    char *key = g_strdup_printf("path%u", i);
+    g_key_file_set_string(kf, "playlist", key, session_store_path(t->path));
+    g_free(key);
+  }
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks))
+    g_key_file_set_integer(kf, "session", "current", (gint)w->current);
+  /* Skip the position when the track sits at (or past) its end: an EOS'd
+   * pipeline would otherwise record "position = duration", which restores
+   * as an immediate re-EOS instead of a fresh start. */
+  double pos = player_position(w);
+  double dur = player_duration(w);
+  if (pos > 0.0 && !(dur > 0.0 && pos >= dur - 0.05))
+    g_key_file_set_double(kf, "session", "position", pos);
+  char *data = g_key_file_to_data(kf, NULL, NULL);
+  if (data) {
+    g_file_set_contents(path, data, -1, NULL); /* best effort */
+    g_free(data);
+  }
+  if (gap_debug())
+    g_printerr("[session] save: n=%u current=%u pos=%.2f -> %s\n",
+               i, w->current, pos, path);
+  g_key_file_free(kf);
+  g_free(path);
+}
+
+static void restore_session(AppWin *w) {
+  char *path = session_path();
+  GKeyFile *kf = g_key_file_new();
+  gboolean loaded = g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL);
+  g_free(path);
+  if (!loaded) { /* missing, unreadable or corrupt: nothing to restore */
+    g_key_file_free(kf);
+    return;
+  }
+
+  GError *e = NULL;
+  gint64 cur = g_key_file_get_integer(kf, "session", "current", &e);
+  if (e) { cur = -1; g_clear_error(&e); }
+  e = NULL;
+  double pos = g_key_file_get_double(kf, "session", "position", &e);
+  if (e) { pos = -1.0; g_clear_error(&e); }
+
+  /* Collect path0..pathN, dropping files that no longer exist. new_current
+   * is the index the saved current track lands at among the survivors
+   * (G_MAXUINT when it did not survive or was never saved). */
+  GList *paths = NULL;
+  guint kept = 0, new_current = G_MAXUINT;
+  for (guint i = 0;; i++) {
+    char *key = g_strdup_printf("path%u", i);
+    char *val = g_key_file_get_string(kf, "playlist", key, NULL);
+    g_free(key);
+    if (!val)
+      break; /* first gap: truncated or foreign layout — treat the rest as absent */
+    if (g_file_test(val, G_FILE_TEST_IS_REGULAR)) {
+      if (cur >= 0 && (guint)cur == i)
+        new_current = kept;
+      paths = g_list_append(paths, val);
+      kept++;
+    } else {
+      g_free(val); /* gone since the session was saved: skip it */
+    }
+  }
+  g_key_file_free(kf);
+  if (!paths)
+    return;
+
+  /* add_tracks re-reads tags and durations (fresh metadata beats stale
+   * copies), rebuilds the rows under any active grouping/sort/filter and
+   * invalidates the shuffle queue — the same path a manual add takes.
+   * Saving stays paused for the whole rebuild so the pre-restore session
+   * file survives until something real changes. */
+  session_saving_paused = TRUE;
+  add_tracks(w, paths, FALSE); /* steals `paths`, frees it */
+
+  if (new_current != G_MAXUINT) {
+    w->current = new_current;
+    select_current_row(w);
+    Track *t = g_list_nth_data(w->tracks, new_current);
+    player_load(w, t->path);
+    if (w->player.pipeline) {
+      /* Load paused: the user resumes with Play — restoring must never
+       * blast audio on launch. The position seek waits for the first tick
+       * that can query one (see on_tick's resume_pos gate). */
+      gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
+      w->player.state = PL_PAUSED;
+      if (pos > 0.0)
+        w->resume_pos = pos;
+    }
+    update_now_playing(w);
+  }
+  session_saving_paused = FALSE;
 }
 
 static void invalidate_queue(AppWin *w) { w->queue_dirty = TRUE; }
@@ -2045,6 +2240,30 @@ static void toggle_loudnorm(AppWin *w) {
 
 static gboolean on_tick(gpointer user_data) {
   AppWin *w = user_data;
+
+  /* Session resume (RELEASE_GOALS §3): the restored track was loaded
+   * paused; issue its position seek once the pipeline answers position
+   * queries (preroll done — local-file preroll measures in single-digit
+   * ms and the first tick is 250 ms after the load, so this is effectively
+   * always ready; the gate keeps a slow preroll from racing the seek). */
+  if (w->resume_pos >= 0.0 && w->player.pipeline &&
+      player_position(w) >= 0.0) {
+    player_seek(w, w->resume_pos);
+    w->resume_pos = -1.0;
+  }
+
+  /* Session checkpoint while playing (RELEASE_GOALS §3): every
+   * SESSION_SAVE_MS, persist the live position so a crash loses at most
+   * that much. Structural saves already happen on add/remove/clear, track
+   * changes and pauses; this only refreshes the position. */
+  if (w->player.state == PL_PLAYING) {
+    gint64 now_us = g_get_monotonic_time();
+    if (now_us - session_last_save_us >= (gint64)SESSION_SAVE_MS * 1000) {
+      session_last_save_us = now_us;
+      save_session(w);
+    }
+  }
+
   double dur = player_duration(w);
   if (dur > 0) {
     gtk_adjustment_set_upper(w->pos_adj, dur);
@@ -2247,6 +2466,7 @@ static void on_remove_clicked(GtkButton *b, gpointer user_data) {
   /* Rebuild instead of removing one row: the album may have lost its last
    * track, and the rows below have shifted (this also refreshes the marks). */
   rebuild_playlist_rows(w);
+  save_session(w); /* the playlist changed (RELEASE_GOALS §3) */
 }
 
 static void free_track(gpointer p) {
@@ -2271,6 +2491,9 @@ static void on_clear_clicked(GtkButton *b, gpointer user_data) {
   gtk_label_set_text(GTK_LABEL(w->time_label), "0:00");
   gtk_label_set_text(GTK_LABEL(w->total_label), "--:--");
   update_now_playing(w);
+  /* An empty playlist is a session state too: saving it here means the next
+   * launch restores nothing instead of the pre-clear list (RELEASE_GOALS §3). */
+  save_session(w);
 }
 
 /* Modern GtkFileDialog (GTK 4.10+); the deprecated GtkFileChooserDialog
@@ -2775,6 +2998,11 @@ static void build_window(AppWin *w) {
 static gboolean on_window_close_request(GtkWidget *win, gpointer user_data) {
   (void)win;
   AppWin *w = user_data;
+  /* The session's primary save trigger (RELEASE_GOALS §3): paths, order,
+   * current track and live position all survive the close. */
+  if (gap_debug()) g_printerr("[session] close-request: saving session\n");
+  save_session(w);
+  if (gap_debug()) g_printerr("[session] close-request: saved, quitting\n");
   g_application_quit(G_APPLICATION(w->app));
   return FALSE; /* allow the window to close */
 }
@@ -2784,9 +3012,15 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   build_window(w);
   gtk_window_present(GTK_WINDOW(w->window));
   if (w->pending_paths) {
-    /* pending_paths was collected in command-line order. */
+    /* pending_paths was collected in command-line order. Explicit files win
+     * over the session restore (RELEASE_GOALS §3): `cascara song.mp3`
+     * opens that song, not the previous session — and closing afterwards
+     * saves this playlist as the new session. */
     add_tracks(w, w->pending_paths, TRUE);
     w->pending_paths = NULL;
+  } else {
+    /* Auto-restore the saved session (RELEASE_GOALS §3). */
+    restore_session(w);
   }
 }
 
@@ -2884,6 +3118,7 @@ int main(int argc, char **argv) {
   w->shuffle = FALSE;
   w->volume = 0.7; /* built-in default; settings_load may override */
   w->queue_dirty = TRUE;
+  w->resume_pos = -1.0; /* no session resume until restore_session sets one */
   w->pending_paths = pending;
 
   settings_load(w); /* repeat/shuffle modes + volume persist across launches */
@@ -2907,6 +3142,16 @@ int main(int argc, char **argv) {
   g_application_hold(G_APPLICATION(w->app));
   /* Run with no arguments: file paths were collected above. */
   int status = g_application_run(G_APPLICATION(w->app), 1, argv);
+
+  /* Final session save for exits that never reached the window's
+   * close-request (SIGTERM/SIGINT via GApplication's default handlers).
+   * Player and tracks are still alive here, so the position can still be
+   * queried; the normal close path already saved, making this a cheap
+   * idempotent second write. Skipped when this process never activated a
+   * window — e.g. it ran as the remote half of a D-Bus single-instance
+   * handoff, where an empty save would clobber the primary's session. */
+  if (w->window)
+    save_session(w);
 
   player_destroy(&w->player);
   if (w->tick_id) g_source_remove(w->tick_id);

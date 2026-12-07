@@ -51,8 +51,9 @@ The stylesheet `ui.css` is copied next to the binary and loaded at startup.
   has probed the stream (usually within a second).
 - Volume is applied with the GStreamer `volume` element (software gain), which
   is fine for a simple player.
-- This is intentionally minimal: no playlist persistence, no equalizer,
-  no cover art.
+- This is intentionally minimal: no equalizer. Playlist persistence is
+  supported: the playlist, current track and playback position are saved on
+  close and restored (paused, at the saved position) on the next launch.
 
 ### Troubleshooting: crash when opening the file dialog
 
