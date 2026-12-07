@@ -276,6 +276,15 @@ typedef struct {
   GtkWidget *search_count_label; /* "N of M" / "no matches" while filtering */
   char *filter;               /* lowercased query; NULL/empty = no filtering */
 
+  /* Named playlists (RELEASE_GOALS §3 "Named playlists"): the playlist this
+   * session is bound to, or NULL when the live list is scratch (session
+   * only). While bound, every save_session() also refreshes that playlist's
+   * group in playlists.ini, so adds, removes, reorders and the play position
+   * all persist into the named playlist itself. */
+  char *playlist_name;
+  GtkWidget *playlist_menu_button; /* "Playlists" picker on the header row */
+  GtkWidget *playlist_popover;     /* dialog window, rebuilt by refresh_playlist_menu() */
+
   /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the row currently
    * showing the insertion line, and which side the dragged track would
    * land on. Cleared on drag leave, drop, drag-end and drag-cancel. */
@@ -366,17 +375,25 @@ static char *file_stem(const char *path) {
   return g_strndup(base, len);
 }
 
-static void show_alert(AppWin *w, const char *message, char *detail /* may be NULL */) {
+/* OK-only alert, parented to `parent` (not always the main window: the
+ * name-prompt dialogs raise their own errors while modal). */
+static void show_alert_on(GtkWidget *parent, const char *message,
+                          char *detail /* may be NULL */) {
   GtkAlertDialog *dlg = gtk_alert_dialog_new(message);
   if (detail)
     gtk_alert_dialog_set_detail(dlg, detail);
   g_free(detail);
   const char *buttons[] = { "OK", NULL };
   gtk_alert_dialog_set_buttons(dlg, buttons);
-  g_signal_connect_swapped(dlg, "response", G_CALLBACK(gtk_window_destroy), GTK_WINDOW(dlg));
+  /* No signal to wire: a GtkAlertDialog has no "response" signal (that is
+   * GtkDialog). Clicking a button closes and destroys the dialog itself. */
   gtk_window_set_title(GTK_WINDOW(dlg), "Cascara");
-  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(parent));
   gtk_window_present(GTK_WINDOW(dlg));
+}
+
+static void show_alert(AppWin *w, const char *message, char *detail /* may be NULL */) {
+  show_alert_on(w->window, message, detail);
 }
 
 /* ------------------------------------------------------------------ */
@@ -387,6 +404,12 @@ static void auto_advance(AppWin *w); /* defined with the repeat/shuffle code */
 static void silent_reflip_schedule(AppWin *w); /* defined above auto_advance */
 static void save_session(AppWin *w);    /* defined with the session persistence code */
 static void restore_session(AppWin *w); /* defined with the session persistence code */
+static void free_track(gpointer p);             /* defined with the playlist actions */
+static void clear_live_playlist(AppWin *w);     /* defined with the playlist actions */
+static void update_playlist_header(AppWin *w);  /* defined with the named-playlist code */
+static void refresh_playlist_menu(AppWin *w);   /* defined with the named-playlist code */
+static GKeyFile *playlists_load(void);          /* defined with the named-playlist code */
+static void playlists_store(GKeyFile *kf);      /* defined with the named-playlist code */
 
 /* Watch the pipeline's bus on the main loop: the bus "message" signal fires
  * on a GStreamer worker thread, and touching GTK from there is unsafe. */
@@ -2190,6 +2213,14 @@ static void settings_load(AppWin *w) {
       g_free(sc);
     }
     w->sort_desc = g_key_file_get_boolean(kf, "view", "sort-descending", NULL);
+    /* Named playlists (RELEASE_GOALS §3): the playlist this session is
+     * bound to; missing or empty means scratch (session only). Checked
+     * against playlists.ini at startup (init_named_playlists). */
+    char *act = g_key_file_get_string(kf, "playlists", "active", NULL);
+    if (act && act[0])
+      w->playlist_name = act;
+    else
+      g_free(act);
     reorder_flag_trace(w, "settings_load");
   }
   /* missing or corrupt file: keep the defaults */
@@ -2214,6 +2245,9 @@ static void settings_save(AppWin *w) {
   g_key_file_set_boolean(kf, "view", "group-by-album", w->group_by_album);
   g_key_file_set_string(kf, "view", "sort-column", sort_column_ini(w->sort_col));
   g_key_file_set_boolean(kf, "view", "sort-descending", w->sort_desc);
+  /* Named playlists (RELEASE_GOALS §3): the bound playlist, "" = scratch. */
+  g_key_file_set_string(kf, "playlists", "active",
+                        w->playlist_name ? w->playlist_name : "");
   if (w->volume_scale)
     g_key_file_set_double(kf, "playback", "volume",
                           gtk_range_get_value(GTK_RANGE(w->volume_scale)));
@@ -2289,6 +2323,33 @@ static char *session_store_path(const char *path) {
   return joined;
 }
 
+/* The ordered pathN keys of the live playlist into `group`; returns the
+ * track count. Shared by session.ini and every named-playlist group. */
+static guint write_path_keys(GKeyFile *kf, const char *group, AppWin *w) {
+  guint i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++) {
+    Track *t = l->data;
+    char *key = g_strdup_printf("path%u", i);
+    g_key_file_set_string(kf, group, key, session_store_path(t->path));
+    g_free(key);
+  }
+  return i;
+}
+
+/* The current/position state keys into `group` (the same key names the
+ * session and every playlist group use). */
+static void write_state_keys(GKeyFile *kf, const char *group, AppWin *w) {
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks))
+    g_key_file_set_integer(kf, group, "current", (gint)w->current);
+  /* Skip the position when the track sits at (or past) its end: an EOS'd
+   * pipeline would otherwise record "position = duration", which restores
+   * as an immediate re-EOS instead of a fresh start. */
+  double pos = player_position(w);
+  double dur = player_duration(w);
+  if (pos > 0.0 && !(dur > 0.0 && pos >= dur - 0.05))
+    g_key_file_set_double(kf, group, "position", pos);
+}
+
 static void save_session(AppWin *w) {
   if (session_saving_paused)
     return;
@@ -2302,22 +2363,9 @@ static void save_session(AppWin *w) {
     return;
   }
   GKeyFile *kf = g_key_file_new();
-  guint i = 0;
-  for (GList *l = w->tracks; l; l = l->next, i++) {
-    Track *t = l->data;
-    char *key = g_strdup_printf("path%u", i);
-    g_key_file_set_string(kf, "playlist", key, session_store_path(t->path));
-    g_free(key);
-  }
-  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks))
-    g_key_file_set_integer(kf, "session", "current", (gint)w->current);
-  /* Skip the position when the track sits at (or past) its end: an EOS'd
-   * pipeline would otherwise record "position = duration", which restores
-   * as an immediate re-EOS instead of a fresh start. */
-  double pos = player_position(w);
-  double dur = player_duration(w);
-  if (pos > 0.0 && !(dur > 0.0 && pos >= dur - 0.05))
-    g_key_file_set_double(kf, "session", "position", pos);
+  guint i = write_path_keys(kf, "playlist", w);
+  write_state_keys(kf, "session", w);
+  double pos = player_position(w); /* for the trace line only */
   char *data = g_key_file_to_data(kf, NULL, NULL);
   if (data) {
     g_file_set_contents(path, data, -1, NULL); /* best effort */
@@ -2328,6 +2376,100 @@ static void save_session(AppWin *w) {
                i, w->current, pos, path);
   g_key_file_free(kf);
   g_free(path);
+
+  /* Named playlists dual-write (RELEASE_GOALS §3 "Named playlists"): while
+   * the session is bound to a playlist, the very same state also refreshes
+   * that playlist's group in playlists.ini — adds, removes, reorders, track
+   * changes and the throttled play-position checkpoint all land there, so a
+   * bound playlist is always exactly the live list. session.ini stays the
+   * restore-on-launch source either way; saving stays paused during a
+   * restore/playlist switch (above), so a half-built state never reaches
+   * disk. */
+  if (w->playlist_name && w->playlist_name[0]) {
+    GKeyFile *pkf = playlists_load();
+    if (!pkf)
+      pkf = g_key_file_new();
+    g_key_file_remove_group(pkf, w->playlist_name, NULL);
+    write_path_keys(pkf, w->playlist_name, w);
+    write_state_keys(pkf, w->playlist_name, w);
+    g_key_file_set_integer(pkf, w->playlist_name, "saved",
+                           (gint)(g_get_real_time() / G_TIME_SPAN_SECOND));
+    playlists_store(pkf);
+    if (gap_debug())
+      g_printerr("[playlist] dual-write: '%s'\n", w->playlist_name);
+    g_key_file_free(pkf);
+  }
+}
+
+/* Make a saved playlist the live one: skip files that no longer exist,
+ * remap the saved current index over the survivors, and load that track
+ * PAUSED at the saved position — restoring/switching never auto-plays; the
+ * user resumes with Play. The live list is torn down first, so a group
+ * whose tracks are all gone leaves an empty playlist rather than the
+ * previous one. Saving stays paused for the whole rebuild so the pre-switch
+ * state survives on disk until something real changes.
+ *
+ * `paths_group` holds the pathN keys, `state_group` the current/position:
+ * they are the same group for a named playlist (playlists.ini keeps one
+ * group per playlist), but session.ini splits them — [playlist] for the
+ * paths, [session] for the state. */
+static void activate_saved_group(AppWin *w, GKeyFile *kf,
+                                 const char *paths_group,
+                                 const char *state_group) {
+  GError *e = NULL;
+  gint64 cur = g_key_file_get_integer(kf, state_group, "current", &e);
+  if (e) { cur = -1; g_clear_error(&e); }
+  e = NULL;
+  double pos = g_key_file_get_double(kf, state_group, "position", &e);
+  if (e) { pos = -1.0; g_clear_error(&e); }
+
+  /* Collect path0..pathN, dropping files that no longer exist. new_current
+   * is the index the saved current track lands at among the survivors
+   * (G_MAXUINT when it did not survive or was never saved). */
+  GList *paths = NULL;
+  guint kept = 0, new_current = G_MAXUINT;
+  for (guint i = 0;; i++) {
+    char *key = g_strdup_printf("path%u", i);
+    char *val = g_key_file_get_string(kf, paths_group, key, NULL);
+    g_free(key);
+    if (!val)
+      break; /* first gap: truncated or foreign layout — treat the rest as absent */
+    if (g_file_test(val, G_FILE_TEST_IS_REGULAR)) {
+      if (cur >= 0 && (guint)cur == i)
+        new_current = kept;
+      paths = g_list_append(paths, val);
+      kept++;
+    } else {
+      g_free(val); /* gone since it was saved: skip it */
+    }
+  }
+
+  clear_live_playlist(w);
+
+  session_saving_paused = TRUE;
+  if (paths) {
+    /* add_tracks re-reads tags and durations (fresh metadata beats stale
+     * copies), rebuilds the rows under any active grouping/sort/filter and
+     * invalidates the shuffle queue — the same path a manual add takes. */
+    add_tracks(w, paths, FALSE); /* steals `paths`, frees it */
+
+    if (new_current != G_MAXUINT) {
+      w->current = new_current;
+      select_current_row(w);
+      Track *t = g_list_nth_data(w->tracks, new_current);
+      player_load(w, t->path);
+      if (w->player.pipeline) {
+        /* Load paused: the user resumes with Play. The position seek waits
+         * for the first tick that can query one (on_tick's resume_pos gate). */
+        gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
+        w->player.state = PL_PAUSED;
+        if (pos > 0.0)
+          w->resume_pos = pos;
+      }
+      update_now_playing(w);
+    }
+  }
+  session_saving_paused = FALSE;
 }
 
 static void restore_session(AppWin *w) {
@@ -2339,63 +2481,727 @@ static void restore_session(AppWin *w) {
     g_key_file_free(kf);
     return;
   }
-
-  GError *e = NULL;
-  gint64 cur = g_key_file_get_integer(kf, "session", "current", &e);
-  if (e) { cur = -1; g_clear_error(&e); }
-  e = NULL;
-  double pos = g_key_file_get_double(kf, "session", "position", &e);
-  if (e) { pos = -1.0; g_clear_error(&e); }
-
-  /* Collect path0..pathN, dropping files that no longer exist. new_current
-   * is the index the saved current track lands at among the survivors
-   * (G_MAXUINT when it did not survive or was never saved). */
-  GList *paths = NULL;
-  guint kept = 0, new_current = G_MAXUINT;
-  for (guint i = 0;; i++) {
-    char *key = g_strdup_printf("path%u", i);
-    char *val = g_key_file_get_string(kf, "playlist", key, NULL);
-    g_free(key);
-    if (!val)
-      break; /* first gap: truncated or foreign layout — treat the rest as absent */
-    if (g_file_test(val, G_FILE_TEST_IS_REGULAR)) {
-      if (cur >= 0 && (guint)cur == i)
-        new_current = kept;
-      paths = g_list_append(paths, val);
-      kept++;
-    } else {
-      g_free(val); /* gone since the session was saved: skip it */
-    }
-  }
+  activate_saved_group(w, kf, "playlist", "session");
   g_key_file_free(kf);
-  if (!paths)
-    return;
+}
 
-  /* add_tracks re-reads tags and durations (fresh metadata beats stale
-   * copies), rebuilds the rows under any active grouping/sort/filter and
-   * invalidates the shuffle queue — the same path a manual add takes.
-   * Saving stays paused for the whole rebuild so the pre-restore session
-   * file survives until something real changes. */
-  session_saving_paused = TRUE;
-  add_tracks(w, paths, FALSE); /* steals `paths`, frees it */
+/* ------------------------------------------------------------------ */
+/* Named playlists (RELEASE_GOALS §3 "Named playlists")                */
+/* ------------------------------------------------------------------ */
+/* Beyond the auto-saved session, the user can keep several named
+ * playlists. They live in $XDG_CONFIG_HOME/cascara/playlists.ini: one
+ * GKeyFile group per playlist — the group name IS the playlist name, so
+ * names with '=', '[', ']' or control characters are rejected at creation
+ * (GKeyFile writes group names raw) — each holding the same pathN /
+ * current / position keys session.ini uses, plus a `saved` timestamp.
+ * settings.ini remembers the bound playlist (`[playlists] active`), and
+ * while bound every save_session() dual-writes the live state into that
+ * group (see save_session), so adds, removes, reorders and the play
+ * position all persist into the playlist itself.
+ *
+ * The picker is a "Playlists" menu button on the playlist header row:
+ * one flat button per saved playlist (the bound one accented, tooltip
+ * showing when it was saved) loads it, and below the list sit "Save
+ * current list…" (prompt for a name, then bind), "Save changes" (re-write
+ * the bound group now), "Rename…" / "Delete…" (bound only) and "New
+ * playlist…" (prompt, then start bound to an empty list). Loading
+ * replaces the live list: when the session is NOT bound and the list is
+ * non-empty, a confirm dialog guards the scratch tracks; when it IS bound
+ * there is nothing to lose — the list on disk already is the live one.
+ * A launch with explicit command-line files detaches instead: those files
+ * replace the session, and a binding would let them overwrite the bound
+ * playlist with a partial list. */
 
-  if (new_current != G_MAXUINT) {
-    w->current = new_current;
-    select_current_row(w);
-    Track *t = g_list_nth_data(w->tracks, new_current);
-    player_load(w, t->path);
-    if (w->player.pipeline) {
-      /* Load paused: the user resumes with Play — restoring must never
-       * blast audio on launch. The position seek waits for the first tick
-       * that can query one (see on_tick's resume_pos gate). */
-      gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
-      w->player.state = PL_PAUSED;
-      if (pos > 0.0)
-        w->resume_pos = pos;
-    }
-    update_now_playing(w);
+static char *playlists_path(void) {
+  const char *xdg = g_getenv("XDG_CONFIG_HOME");
+  if (xdg && xdg[0])
+    return g_build_filename(xdg, "cascara", "playlists.ini", NULL);
+  return g_build_filename(g_get_user_config_dir(), "cascara", "playlists.ini",
+                          NULL);
+}
+
+/* The playlist store, or NULL when missing/unreadable (a fresh empty one
+ * is the caller's to build). */
+static GKeyFile *playlists_load(void) {
+  char *path = playlists_path();
+  GKeyFile *kf = g_key_file_new();
+  if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    g_key_file_free(kf);
+    kf = NULL;
   }
-  session_saving_paused = FALSE;
+  g_free(path);
+  return kf;
+}
+
+/* Write the store back (best effort, like every other config write). */
+static void playlists_store(GKeyFile *kf) {
+  char *path = playlists_path();
+  char *dir = g_path_get_dirname(path);
+  gboolean ok = (g_mkdir_with_parents(dir, 0755) >= 0)
+               || g_file_test(path, G_FILE_TEST_EXISTS);
+  g_free(dir);
+  if (ok) {
+    char *data = g_key_file_to_data(kf, NULL, NULL);
+    if (data) {
+      g_file_set_contents(path, data, -1, NULL);
+      g_free(data);
+    }
+  }
+  g_free(path);
+}
+
+static gint cmp_playlist_name(gconstpointer a, gconstpointer b) {
+  return g_utf8_collate((const char *)a, (const char *)b);
+}
+
+/* The saved playlist names (the file's groups), collation-sorted. */
+static GSList *playlist_names(GKeyFile *kf) {
+  GSList *names = NULL;
+  if (!kf)
+    return NULL;
+  gsize n = 0;
+  gchar **groups = g_key_file_get_groups(kf, &n);
+  for (gsize i = 0; i < n; i++)
+    names = g_slist_prepend(names, g_strdup(groups[i]));
+  g_strfreev(groups);
+  return g_slist_sort(names, cmp_playlist_name);
+}
+
+/* Trim and validate a playlist name. Returns a fresh normalized name, or
+ * NULL with *error set to a user-facing reason. */
+static char *playlist_name_normalize(const char *raw, char **error) {
+  *error = NULL;
+  if (!raw) {
+    *error = g_strdup("The name is empty.");
+    return NULL;
+  }
+  char *name = g_strstrip(g_strdup(raw));
+  if (!name[0]) {
+    *error = g_strdup("The name is empty.");
+    g_free(name);
+    return NULL;
+  }
+  for (const char *p = name; *p; p++) {
+    guint8 c = (guint8)*p;
+    /* Structural for GKeyFile (groups are written raw), corrupting for a
+     * line-based file, or invisible. UTF-8 continuation bytes are >= 0x80
+     * and pass, so accented/CJK names are fine. */
+    if (c < 0x20 || c == 0x7f || c == '=' || c == '[' || c == ']') {
+      *error = g_strdup("The name cannot contain '=', '[', ']' or "
+                        "control characters.");
+      g_free(name);
+      return NULL;
+    }
+  }
+  return name;
+}
+
+/* The header label names the view: "Playlist", plus the bound playlist's
+ * name (RELEASE_GOALS §3) and/or the grouping state (RELEASE_GOALS §2). */
+static void update_playlist_header(AppWin *w) {
+  if (!w->playlist_header_label)
+    return; /* not built yet */
+  GString *s = g_string_new("Playlist");
+  if (w->playlist_name && w->playlist_name[0])
+    g_string_append_printf(s, " \342\200\224 %s", w->playlist_name); /* — */
+  if (w->group_by_album)
+    g_string_append(s, " \342\200\224 grouped by album");
+  gtk_label_set_text(GTK_LABEL(w->playlist_header_label), s->str);
+  g_string_free(s, TRUE);
+}
+
+/* Bind (or rebind) the session to a playlist: remember it in settings.ini
+ * and sync the header and the picker. Passing NULL unbinds (scratch). */
+static void bind_playlist(AppWin *w, const char *name /* may be NULL */) {
+  g_free(w->playlist_name);
+  w->playlist_name = (name && name[0]) ? g_strdup(name) : NULL;
+  settings_save(w);
+  update_playlist_header(w);
+  refresh_playlist_menu(w);
+}
+
+/* Load a saved playlist into the live list (see the section comment for
+ * what a load does and does not confirm). */
+static void load_named_playlist(AppWin *w, const char *name) {
+  GKeyFile *kf = playlists_load();
+  if (!kf || !g_key_file_has_group(kf, name)) {
+    if (kf)
+      g_key_file_free(kf);
+    /* Gone from disk (deleted outside the app): drop a stale binding too
+     * rather than resurrect the group on the next save. */
+    if (w->playlist_name && !g_strcmp0(w->playlist_name, name)) {
+      g_free(w->playlist_name);
+      w->playlist_name = NULL;
+      settings_save(w);
+      update_playlist_header(w);
+    }
+    refresh_playlist_menu(w);
+    show_alert(w, "Playlist not found",
+               g_strdup_printf("\342\200\234%s\342\200\235 is no longer saved "
+                              "in playlists.ini.", name)); /* “ ” */
+    return;
+  }
+  activate_saved_group(w, kf, name, name);
+  g_key_file_free(kf);
+  bind_playlist(w, name);
+  save_session(w); /* the session now mirrors the loaded playlist */
+}
+
+/* Save the live list under a new name and bind to it. */
+static void playlist_save_as(AppWin *w, const char *name) {
+  GKeyFile *kf = playlists_load();
+  if (!kf)
+    kf = g_key_file_new();
+  g_key_file_remove_group(kf, name, NULL);
+  write_path_keys(kf, name, w);
+  write_state_keys(kf, name, w);
+  g_key_file_set_integer(kf, name, "saved",
+                         (gint)(g_get_real_time() / G_TIME_SPAN_SECOND));
+  playlists_store(kf);
+  g_key_file_free(kf);
+  bind_playlist(w, name);
+  save_session(w); /* session and playlist now hold the same state */
+}
+
+/* Move a playlist's group to a new name (all keys carry over). */
+static void playlist_rename(AppWin *w, const char *old_name, const char *new_name) {
+  if (!old_name || !old_name[0])
+    return;
+  GKeyFile *kf = playlists_load();
+  if (!kf)
+    kf = g_key_file_new();
+  if (g_key_file_has_group(kf, old_name)) {
+    gsize n = 0;
+    gchar **keys = g_key_file_get_keys(kf, old_name, &n, NULL);
+    for (gsize i = 0; i < n; i++) {
+      char *val = g_key_file_get_string(kf, old_name, keys[i], NULL);
+      if (val) {
+        g_key_file_set_string(kf, new_name, keys[i], val);
+        g_free(val);
+      }
+    }
+    g_strfreev(keys);
+    g_key_file_remove_group(kf, old_name, NULL);
+  }
+  g_key_file_set_integer(kf, new_name, "saved",
+                         (gint)(g_get_real_time() / G_TIME_SPAN_SECOND));
+  playlists_store(kf);
+  g_key_file_free(kf);
+  bind_playlist(w, new_name);
+}
+
+/* Remove a playlist; the live list stays as it is, unbound. */
+static void playlist_delete(AppWin *w, const char *name) {
+  GKeyFile *kf = playlists_load();
+  if (kf) {
+    g_key_file_remove_group(kf, name, NULL);
+    playlists_store(kf);
+    g_key_file_free(kf);
+  }
+  bind_playlist(w, NULL); /* also unbinds + syncs header/picker */
+}
+
+/* Start a new, empty playlist: create its group, clear the live list and
+ * bind to the fresh name. */
+static void playlist_new(AppWin *w, const char *name) {
+  GKeyFile *kf = playlists_load();
+  if (!kf)
+    kf = g_key_file_new();
+  g_key_file_remove_group(kf, name, NULL);
+  /* A single `saved` key keeps the (empty) group in the file, so the
+   * picker lists it right away. */
+  g_key_file_set_integer(kf, name, "saved",
+                         (gint)(g_get_real_time() / G_TIME_SPAN_SECOND));
+  playlists_store(kf);
+  g_key_file_free(kf);
+  clear_live_playlist(w);
+  bind_playlist(w, name);
+  save_session(w); /* the empty list is the session now */
+}
+
+/* Startup: verify the persisted binding still names a saved playlist
+ * (deleted outside the app -> drop it), then sync header and picker. */
+static void init_named_playlists(AppWin *w) {
+  if (w->playlist_name && w->playlist_name[0]) {
+    GKeyFile *kf = playlists_load();
+    gboolean exists = kf && g_key_file_has_group(kf, w->playlist_name);
+    if (kf)
+      g_key_file_free(kf);
+    if (!exists) {
+      g_free(w->playlist_name);
+      w->playlist_name = NULL;
+      settings_save(w);
+    }
+  }
+  update_playlist_header(w);
+  refresh_playlist_menu(w);
+}
+
+/* ---- the name prompt (save as / rename / new) --------------------- */
+
+typedef enum { PROMPT_SAVE_AS, PROMPT_RENAME, PROMPT_NEW } NamePromptMode;
+
+typedef struct {
+  AppWin *w;
+  NamePromptMode mode;
+  char *initial; /* pre-filled text (rename), or "" */
+} NamePrompt;
+
+static void name_prompt_free(gpointer p) {
+  NamePrompt *np = p;
+  g_free(np->initial);
+  g_free(np);
+}
+
+static void on_name_prompt_ok(GtkButton *b, gpointer user_data) {
+  (void)b;
+  GtkWidget *dlg = user_data;
+  NamePrompt *np = g_object_get_data(G_OBJECT(dlg), "cascara-prompt");
+  GtkWidget *entry = g_object_get_data(G_OBJECT(dlg), "cascara-entry");
+  AppWin *w = np->w;
+
+  char *error = NULL;
+  char *name = playlist_name_normalize(
+      gtk_editable_get_text(GTK_EDITABLE(entry)), &error);
+  if (!name) {
+    show_alert_on(dlg, "Invalid playlist name", error);
+    return; /* the prompt stays open to fix the name */
+  }
+  GKeyFile *kf = playlists_load();
+  gboolean exists = kf && g_key_file_has_group(kf, name);
+  if (kf)
+    g_key_file_free(kf);
+  /* Re-using the bound playlist's own name is not a clash: for rename it
+   * is a no-op, for save-as/new it is exactly "overwrite it". */
+  gboolean self = w->playlist_name && !g_strcmp0(name, w->playlist_name);
+  if (exists && !self) {
+    show_alert_on(dlg, "Playlist already exists",
+                  g_strdup_printf("A playlist named \342\200\234%s\342\200\235 "
+                                 "already exists.", name));
+    g_free(name);
+    return;
+  }
+  switch (np->mode) {
+    case PROMPT_SAVE_AS:
+      playlist_save_as(w, name);
+      break;
+    case PROMPT_RENAME:
+      playlist_rename(w, w->playlist_name ? w->playlist_name : name, name);
+      break;
+    case PROMPT_NEW:
+      playlist_new(w, name);
+      break;
+  }
+  g_free(name);
+  gtk_window_destroy(GTK_WINDOW(dlg));
+}
+
+/* The small modal name entry shared by the three prompt flows. */
+static void prompt_playlist_name(AppWin *w, NamePromptMode mode,
+                                 const char *initial) {
+  GtkWidget *dlg = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(dlg),
+                       mode == PROMPT_RENAME  ? "Rename playlist"
+                       : mode == PROMPT_SAVE_AS ? "Save playlist"
+                                                : "New playlist");
+  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
+  gtk_window_set_default_size(GTK_WINDOW(dlg), 380, -1);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+
+  GtkWidget *hint = gtk_label_new(mode == PROMPT_RENAME
+                                      ? "New name for the bound playlist:"
+                                  : mode == PROMPT_SAVE_AS
+                                      ? "Name for the current list:"
+                                      : "Name for the new playlist:");
+  gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+  gtk_widget_set_halign(hint, GTK_ALIGN_START);
+
+  GtkWidget *entry = gtk_entry_new();
+  if (initial && initial[0])
+    gtk_editable_set_text(GTK_EDITABLE(entry), initial);
+
+  GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  gtk_widget_set_margin_top(btns, 4);
+  GtkWidget *cancel_btn = gtk_button_new_with_label("Cancel");
+  g_signal_connect_swapped(cancel_btn, "clicked",
+                           G_CALLBACK(gtk_window_destroy), dlg);
+  GtkWidget *ok_btn = gtk_button_new_with_label(
+      mode == PROMPT_RENAME ? "Rename" : mode == PROMPT_SAVE_AS ? "Save" : "Create");
+  gtk_widget_add_css_class(ok_btn, "suggested-action");
+  g_signal_connect(ok_btn, "clicked", G_CALLBACK(on_name_prompt_ok), dlg);
+  /* Enter in the entry is the same as clicking the action button. */
+  g_signal_connect(entry, "activate", G_CALLBACK(on_name_prompt_ok), dlg);
+
+  gtk_box_append(GTK_BOX(btns), cancel_btn);
+  gtk_box_append(GTK_BOX(btns), ok_btn);
+  gtk_box_append(GTK_BOX(box), hint);
+  gtk_box_append(GTK_BOX(box), entry);
+  gtk_box_append(GTK_BOX(box), btns);
+  gtk_window_set_child(GTK_WINDOW(dlg), box);
+
+  NamePrompt *np = g_new0(NamePrompt, 1);
+  np->w = w;
+  np->mode = mode;
+  np->initial = g_strdup(initial ? initial : "");
+  g_object_set_data_full(G_OBJECT(dlg), "cascara-prompt", np,
+                         name_prompt_free);
+  g_object_set_data(G_OBJECT(dlg), "cascara-entry", entry);
+
+  gtk_window_present(GTK_WINDOW(dlg));
+}
+
+/* ---- picker menu handlers ------------------------------------------ */
+
+/* Loading runs from an idle so the refresh it triggers can rebuild (and
+ * thereby destroy) the popover's buttons while the click handler is still
+ * on the stack — the same deferral the save action uses. */
+typedef struct {
+  AppWin *w;
+  char *name;
+} PickJob;
+
+static gboolean pick_job_run(gpointer data) {
+  PickJob *job = data;
+  load_named_playlist(job->w, job->name);
+  g_free(job->name);
+  g_free(job);
+  return G_SOURCE_REMOVE;
+}
+
+/* gtk_alert_dialog_choose callback. The PickJob rides along as user_data:
+ * by the time this runs the dialog may already be destroyed, so nothing is
+ * read back off it except the chosen button index. */
+static void on_playlist_load_chosen(GObject *dlg_obj, GAsyncResult *res,
+                                    gpointer user_data) {
+  PickJob *job = user_data;
+  GError *err = NULL;
+  int response =
+      gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dlg_obj), res, &err);
+  if (err) {
+    g_warning("playlist dialog failed: %s", err->message);
+    g_error_free(err);
+    response = -1;
+  }
+  if (response == 1) { /* "Load" (second button) */
+    g_idle_add(pick_job_run, job); /* pick_job_run frees the job */
+  } else {
+    g_free(job->name);
+    g_free(job);
+  }
+}
+
+static void on_playlist_pick_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  const char *name = g_object_get_data(G_OBJECT(b), "cascara-name");
+  if (!name)
+    return;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  if (w->playlist_name && !g_strcmp0(name, w->playlist_name))
+    return; /* already bound to it: nothing to load */
+  if (!w->playlist_name && w->tracks) {
+    /* Scratch list would be replaced: confirm first. */
+    GtkAlertDialog *dlg =
+        gtk_alert_dialog_new("Load playlist \342\200\234%s\342\200\235?", name);
+    gtk_alert_dialog_set_detail(
+        dlg, "The current list is not saved to a playlist and will be "
+             "replaced. Its files stay on disk.");
+    const char *buttons[] = { "Cancel", "Load", NULL };
+    gtk_alert_dialog_set_buttons(dlg, buttons);
+    PickJob *job = g_new0(PickJob, 1);
+    job->w = w;
+    job->name = g_strdup(name);
+    gtk_alert_dialog_choose(dlg, GTK_WINDOW(w->window), NULL,
+                            (GAsyncReadyCallback)on_playlist_load_chosen, job);
+    return;
+  }
+  PickJob *job = g_new0(PickJob, 1);
+  job->w = w;
+  job->name = g_strdup(name);
+  g_idle_add(pick_job_run, job);
+}
+
+static void on_playlist_save_as_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  prompt_playlist_name(w, PROMPT_SAVE_AS, NULL);
+}
+
+static gboolean idle_save_job_run(gpointer u) {
+  AppWin *w = u;
+  save_session(w);          /* dual-writes the bound group */
+  refresh_playlist_menu(w); /* fresh "saved" time in the tooltips */
+  return G_SOURCE_REMOVE;
+}
+
+static void on_playlist_save_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  g_idle_add(idle_save_job_run, w);
+}
+
+static void on_playlist_rename_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  prompt_playlist_name(w, PROMPT_RENAME, w->playlist_name);
+}
+
+typedef struct {
+  AppWin *w;
+  char *name;
+} DeleteJob;
+
+/* gtk_alert_dialog_choose callback; response 1 = "Delete". The name rides
+ * in the job, not on the dialog: the dialog may be gone by callback time. */
+static void on_playlist_delete_chosen(GObject *dlg_obj, GAsyncResult *res,
+                                      gpointer user_data) {
+  DeleteJob *job = user_data;
+  GError *err = NULL;
+  int response =
+      gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dlg_obj), res, &err);
+  if (err) {
+    g_warning("playlist dialog failed: %s", err->message);
+    g_error_free(err);
+    response = -1;
+  }
+  if (response == 1)
+    playlist_delete(job->w, job->name);
+  g_free(job->name);
+  g_free(job);
+}
+
+static void on_playlist_delete_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  if (!w->playlist_name)
+    return;
+  DeleteJob *job = g_new0(DeleteJob, 1);
+  job->w = w;
+  job->name = g_strdup(w->playlist_name);
+  GtkAlertDialog *dlg = gtk_alert_dialog_new("Delete playlist?");
+  gtk_alert_dialog_set_detail(
+      dlg, g_strdup_printf("\342\200\234%s\342\200\235 will be removed from "
+                          "playlists.ini. The audio files on disk are not "
+                          "touched.", job->name));
+  const char *buttons[] = { "Cancel", "Delete", NULL };
+  gtk_alert_dialog_set_buttons(dlg, buttons);
+  gtk_alert_dialog_choose(dlg, GTK_WINDOW(w->window), NULL,
+                          (GAsyncReadyCallback)on_playlist_delete_chosen, job);
+}
+
+/* gtk_alert_dialog_choose callback; response 1 = "New playlist". */
+static void on_new_playlist_chosen(GObject *dlg_obj, GAsyncResult *res,
+                                   gpointer user_data) {
+  AppWin *w = user_data;
+  GError *err = NULL;
+  int response =
+      gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dlg_obj), res, &err);
+  if (err) {
+    g_warning("playlist dialog failed: %s", err->message);
+    g_error_free(err);
+    response = -1;
+  }
+  if (response == 1) /* "New playlist" (second button) */
+    prompt_playlist_name(w, PROMPT_NEW, NULL);
+}
+
+static void on_playlist_new_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  if (w->tracks) {
+    GtkAlertDialog *dlg =
+        gtk_alert_dialog_new("Start a new playlist?");
+    char *detail = NULL;
+    if (w->playlist_name)
+      detail = g_strdup_printf(
+          "The current list will be cleared (its files stay on disk). "
+          "\342\200\234%s\342\200\235 keeps its saved copy on disk "
+          "until you change it.",
+          w->playlist_name);
+    else
+      detail = g_strdup(
+          "The current list will be cleared (its files stay on disk). "
+          "It is not bound to a playlist, so nothing saved is lost.");
+    gtk_alert_dialog_set_detail(dlg, detail);
+    g_free(detail);
+    const char *buttons[] = { "Cancel", "New playlist", NULL };
+    gtk_alert_dialog_set_buttons(dlg, buttons);
+    gtk_alert_dialog_choose(dlg, GTK_WINDOW(w->window), NULL,
+                            (GAsyncReadyCallback)on_new_playlist_chosen, w);
+    return;
+  }
+  prompt_playlist_name(w, PROMPT_NEW, NULL);
+}
+
+/* Rebuild the picker's popover: one flat button per saved playlist (the
+ * bound one accented), then the save/rename/delete/new actions. Called on
+ * every state change and at startup; cheap enough for the list sizes
+ * involved. */
+static void refresh_playlist_menu(AppWin *w) {
+  if (!w->playlist_popover)
+    return; /* not built yet */
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_margin_top(box, 8);
+  gtk_widget_set_margin_bottom(box, 8);
+  gtk_widget_set_margin_start(box, 8);
+  gtk_widget_set_margin_end(box, 8);
+  /* Explicit height floor: the popover's space allocation can cap its height
+   * (measured: ~220px for an anchor mid-window), which squeezed the scrolled
+   * list to a sliver and clipped rows. A minimum height keeps the list and
+   * the action buttons at natural sizes; an over-tall popover simply overflows
+   * the window edge, which it is free to draw over. */
+
+  GKeyFile *kf = playlists_load();
+  GSList *names = playlist_names(kf);
+
+  if (!names) {
+    GtkWidget *hint = gtk_label_new("No saved playlists yet");
+    gtk_widget_add_css_class(hint, "search-count");
+    gtk_widget_set_halign(hint, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(hint, 4);
+    gtk_widget_set_margin_bottom(hint, 4);
+    gtk_box_append(GTK_BOX(box), hint);
+  } else {
+    /* Direct rows, no scrolled window: a shrinkable scrolled child kept
+     * losing its allocation fight (one row's worth of space no matter the
+     * container), clipping rows. The list is capped below instead. */
+    const gint PICK_MAX = 12;
+    gint n_rows = 0;
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    for (GSList *l = names; l; l = l->next) {
+      if (n_rows == PICK_MAX) {
+        gint rest = g_slist_length(l) - 1;
+        char *more = g_strdup_printf("\342\200\246and %d more", rest);
+        GtkWidget *hint = gtk_label_new(more);
+        gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+        gtk_widget_add_css_class(hint, "search-count");
+        gtk_box_append(GTK_BOX(vbox), hint);
+        g_free(more);
+        break;
+      }
+      const char *name = l->data;
+      GtkWidget *btn = gtk_button_new_with_label(name);
+      gtk_widget_add_css_class(btn, "flat");
+      gtk_widget_add_css_class(btn, "playlist-pick");
+      GtkWidget *lbl = gtk_button_get_child(GTK_BUTTON(btn));
+      if (GTK_IS_LABEL(lbl)) {
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+      }
+      if (w->playlist_name && !g_strcmp0(name, w->playlist_name))
+        gtk_widget_add_css_class(btn, "mode-active");
+      char *tip = NULL;
+      gint64 saved = g_key_file_get_integer(kf, name, "saved", NULL);
+      if (saved > 0) {
+        GDateTime *dt = g_date_time_new_from_unix_local((glong)saved);
+        if (dt) {
+          char *when = g_date_time_format(dt, "%Y-%m-%d %H:%M");
+          if (when) {
+            tip = g_strdup_printf("Load \342\200\234%s\342\200\235 "
+                                 "\342\200\224 saved %s", name, when); /* — */
+            g_free(when);
+          }
+          g_date_time_unref(dt);
+        }
+      }
+      if (!tip)
+        tip = g_strdup_printf("Load \342\200\234%s\342\200\235", name);
+      gtk_widget_set_tooltip_text(btn, tip);
+      g_free(tip);
+      g_object_set_data_full(G_OBJECT(btn), "cascara-name", g_strdup(name),
+                             g_free);
+      g_signal_connect(btn, "clicked", G_CALLBACK(on_playlist_pick_clicked), w);
+      gtk_box_append(GTK_BOX(vbox), btn);
+      n_rows++;
+    }
+    gtk_box_append(GTK_BOX(box), vbox);
+  }
+  g_slist_free_full(names, g_free);
+  if (kf) /* playlists_load() returns NULL when the store does not exist yet */
+    g_key_file_free(kf);
+
+  gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+  GtkWidget *save_as_btn =
+      gtk_button_new_with_label("Save current list\342\200\246"); /* … */
+  gtk_widget_set_halign(save_as_btn, GTK_ALIGN_FILL);
+  gtk_widget_set_tooltip_text(save_as_btn,
+                              "Save the current list under a name and bind "
+                              "the session to it");
+  g_signal_connect(save_as_btn, "clicked",
+                   G_CALLBACK(on_playlist_save_as_clicked), w);
+  gtk_box_append(GTK_BOX(box), save_as_btn);
+
+  GtkWidget *save_btn = gtk_button_new_with_label("Save changes");
+  gtk_widget_set_halign(save_btn, GTK_ALIGN_FILL);
+  gtk_widget_set_sensitive(save_btn, w->playlist_name != NULL);
+  char *save_tip = w->playlist_name
+                       ? g_strdup_printf("Write the current list into "
+                                         "\342\200\234%s\342\200\235 now",
+                                         w->playlist_name)
+                       : g_strdup("Load or create a playlist first");
+  gtk_widget_set_tooltip_text(save_btn, save_tip);
+  g_free(save_tip);
+  g_signal_connect(save_btn, "clicked",
+                   G_CALLBACK(on_playlist_save_clicked), w);
+  gtk_box_append(GTK_BOX(box), save_btn);
+
+  GtkWidget *mgmt = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *rename_btn = gtk_button_new_with_label("Rename\342\200\246");
+  GtkWidget *delete_btn = gtk_button_new_with_label("Delete\342\200\246");
+  gtk_widget_set_hexpand(rename_btn, TRUE);
+  gtk_widget_set_hexpand(delete_btn, TRUE);
+  gtk_widget_set_sensitive(rename_btn, w->playlist_name != NULL);
+  gtk_widget_set_sensitive(delete_btn, w->playlist_name != NULL);
+  gtk_widget_set_tooltip_text(rename_btn, "Rename the bound playlist");
+  gtk_widget_set_tooltip_text(delete_btn,
+                              "Remove the bound playlist from playlists.ini "
+                              "(the files stay on disk)");
+  g_signal_connect(rename_btn, "clicked",
+                   G_CALLBACK(on_playlist_rename_clicked), w);
+  g_signal_connect(delete_btn, "clicked",
+                   G_CALLBACK(on_playlist_delete_clicked), w);
+  gtk_box_append(GTK_BOX(mgmt), rename_btn);
+  gtk_box_append(GTK_BOX(mgmt), delete_btn);
+  gtk_box_append(GTK_BOX(box), mgmt);
+
+  gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+  GtkWidget *new_btn = gtk_button_new_with_label("New playlist\342\200\246");
+  gtk_widget_set_halign(new_btn, GTK_ALIGN_FILL);
+  gtk_widget_set_tooltip_text(new_btn,
+                              "Start bound to an empty, named playlist");
+  g_signal_connect(new_btn, "clicked",
+                   G_CALLBACK(on_playlist_new_clicked), w);
+  gtk_box_append(GTK_BOX(box), new_btn);
+
+  gtk_window_set_child(GTK_WINDOW(w->playlist_popover), box);
+}
+
+/* Closing the picker just hides it; the window is reused across opens. */
+static gboolean on_playlist_dialog_close_request(GtkWidget *win, gpointer u) {
+  (void)u;
+  gtk_widget_set_visible(win, FALSE);
+  return TRUE;
+}
+
+/* "Playlists" button: refresh then show the picker dialog. */
+static void on_playlist_picker_clicked(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  AppWin *w = user_data;
+  refresh_playlist_menu(w);
+  gtk_window_present(GTK_WINDOW(w->playlist_popover));
 }
 
 static void invalidate_queue(AppWin *w) { w->queue_dirty = TRUE; }
@@ -2516,10 +3322,7 @@ static void update_group_button(AppWin *w) {
                               w->group_by_album
                                   ? "Group by album: on (G)"
                                   : "Group by album: off (G)");
-  gtk_label_set_text(GTK_LABEL(w->playlist_header_label),
-                      w->group_by_album
-                          ? "Playlist \342\200\224 grouped by album" /* — */
-                          : "Playlist");
+  update_playlist_header(w);
 }
 
 static void toggle_group_by_album(AppWin *w) {
@@ -2828,9 +3631,10 @@ static void free_track(gpointer p) {
   g_free(t);
 }
 
-static void on_clear_clicked(GtkButton *b, gpointer user_data) {
-  (void)b;
-  AppWin *w = user_data;
+/* Tear the live list down: stop playback, drop the tracks and rows, reset
+ * the position UI. Shared by Clear and the named-playlist flows (loading a
+ * playlist or starting a new one replaces the live list the same way). */
+static void clear_live_playlist(AppWin *w) {
   seek_cancel(w);
   player_destroy(&w->player);
   g_list_free_full(w->tracks, free_track);
@@ -2842,8 +3646,16 @@ static void on_clear_clicked(GtkButton *b, gpointer user_data) {
   gtk_label_set_text(GTK_LABEL(w->time_label), "0:00");
   gtk_label_set_text(GTK_LABEL(w->total_label), "--:--");
   update_now_playing(w);
+}
+
+static void on_clear_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  clear_live_playlist(w);
   /* An empty playlist is a session state too: saving it here means the next
-   * launch restores nothing instead of the pre-clear list (RELEASE_GOALS §3). */
+   * launch restores nothing instead of the pre-clear list (RELEASE_GOALS §3).
+   * While bound to a named playlist the dual-write empties that group too —
+   * the playlist stays bound; adding tracks again refills it. */
   save_session(w);
 }
 
@@ -3216,7 +4028,39 @@ static void build_window(AppWin *w) {
 
   w->playlist_header_label = gtk_label_new("Playlist");
   gtk_widget_set_halign(w->playlist_header_label, GTK_ALIGN_START);
+  gtk_widget_set_hexpand(w->playlist_header_label, TRUE);
+  gtk_label_set_ellipsize(GTK_LABEL(w->playlist_header_label),
+                          PANGO_ELLIPSIZE_END);
   gtk_widget_add_css_class(w->playlist_header_label, "playlist-header");
+
+  /* Named playlists (RELEASE_GOALS §3 "Named playlists"): the "Playlists"
+   * picker on the header row. The popover's content is rebuilt by
+   * refresh_playlist_menu() — one button per saved playlist plus the
+   * save/rename/delete/new actions. */
+  w->playlist_menu_button = gtk_button_new_with_label("Playlists");
+  gtk_widget_set_tooltip_text(w->playlist_menu_button,
+                              "Saved playlists: load, save, rename, delete");
+  gtk_widget_set_valign(w->playlist_menu_button, GTK_ALIGN_CENTER);
+  /* The picker is a small transient dialog window, not a popover: a popover
+   * anchored mid-window is height-capped to the space below the anchor (measured
+   * ~220px here), and the scrolled list — the only shrinkable child — collapses
+   * to a sliver with its rows clipped. A dialog window sizes to its content
+   * with no space cap. */
+  w->playlist_popover = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(w->playlist_popover), "Playlists");
+  gtk_window_set_resizable(GTK_WINDOW(w->playlist_popover), FALSE);
+  gtk_window_set_transient_for(GTK_WINDOW(w->playlist_popover),
+                               GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(w->playlist_popover), TRUE);
+  g_signal_connect(w->playlist_popover, "close-request",
+                   G_CALLBACK(on_playlist_dialog_close_request), NULL);
+  g_signal_connect(w->playlist_menu_button, "clicked",
+                   G_CALLBACK(on_playlist_picker_clicked), w);
+
+  GtkWidget *header_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(header_row, GTK_ALIGN_FILL);
+  gtk_box_append(GTK_BOX(header_row), w->playlist_header_label);
+  gtk_box_append(GTK_BOX(header_row), w->playlist_menu_button);
 
   /* Search / filter (RELEASE_GOALS §2): a live filter on its own row above
    * the playlist. The entry's secondary icon doubles as the clear button;
@@ -3338,7 +4182,7 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(main_box), controls);
   gtk_box_append(GTK_BOX(main_box), toolbar);
   gtk_box_append(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-  gtk_box_append(GTK_BOX(main_box), w->playlist_header_label);
+  gtk_box_append(GTK_BOX(main_box), header_row);
   gtk_box_append(GTK_BOX(main_box), search_row);
   gtk_box_append(GTK_BOX(main_box), col_headers);
   gtk_box_append(GTK_BOX(main_box), scroll);
@@ -3388,13 +4232,23 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     /* pending_paths was collected in command-line order. Explicit files win
      * over the session restore (RELEASE_GOALS §3): `cascara song.mp3`
      * opens that song, not the previous session — and closing afterwards
-     * saves this playlist as the new session. */
+     * saves this playlist as the new session. Detach from any bound named
+     * playlist first (RELEASE_GOALS §3 "Named playlists"): the command-line
+     * list replaces the session, and a binding would let it overwrite the
+     * bound playlist with this partial list. */
+    if (w->playlist_name) {
+      g_free(w->playlist_name);
+      w->playlist_name = NULL;
+      settings_save(w);
+    }
     add_tracks(w, w->pending_paths, TRUE);
     w->pending_paths = NULL;
   } else {
     /* Auto-restore the saved session (RELEASE_GOALS §3). */
     restore_session(w);
   }
+  /* Named playlists: validate the persisted binding, sync header/picker. */
+  init_named_playlists(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3534,6 +4388,7 @@ int main(int argc, char **argv) {
   g_clear_object(&w->cover_pixbuf);
   g_free(w->cover_for_path);
   g_free(w->filter);
+  g_free(w->playlist_name);
   g_clear_object(&w->app);
   g_free(w);
   return status;

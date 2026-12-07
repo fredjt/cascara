@@ -227,3 +227,40 @@ button.mode-active {
   background-color: alpha(#4f9cf7, 0.35);
   border-color: #4f9cf7;
 }
+
+/* Playlist picker popover (RELEASE_GOALS §3 "Named playlists"): the
+ * self-contained dark theme has to reach popovers too — GTK's default
+ * popover surface is light and would glare against the window. */
+/* The surface node is `contents` (the `popover` node itself stays
+ * transparent); the arrow is hidden in code (gtk_popover_set_has_arrow). */
+popover.background > contents {
+  background-color: #2a2d37;
+  border: 1px solid alpha(#ffffff, 0.15);
+  border-radius: 10px;
+}
+
+/* The saved-playlist rows read as menu entries: flat, with the hover band;
+ * the bound playlist keeps the accent fill. Class-scoped (the picker is a
+ * dialog window now, not a popover). */
+button.playlist-pick {
+  background-color: transparent;
+  border-color: transparent;
+  padding: 6px 10px;
+}
+
+button.playlist-pick:hover {
+  background-color: alpha(#ffffff, 0.08);
+}
+
+button.playlist-pick.mode-active {
+  background-color: alpha(#4f9cf7, 0.35);
+  border-color: #4f9cf7;
+}
+
+/* Primary action in the small dialogs (Save / Rename / Create in the
+ * playlist name prompt): accent fill so the affirmative stands out. */
+button.suggested-action {
+  background-color: #4f9cf7;
+  border-color: #4f9cf7;
+  color: #14161c;
+}

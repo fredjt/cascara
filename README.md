@@ -1,7 +1,8 @@
 # Cascara — a feature-rich GTK4 music player for Linux
 
 A full-featured music player for Linux written in **C** (with a C++ component
-for the tag readers): sortable playlists with live search and album grouping,
+for the tag readers): sortable playlists with live search, album grouping and
+named playlists (save / load / rename / delete with a picker),
 embedded cover art, gapless-leaning transitions, loudness normalization and
 full session restore — built on a lean GTK 4 + GStreamer base.
 
