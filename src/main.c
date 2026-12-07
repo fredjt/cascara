@@ -1930,9 +1930,62 @@ static void update_now_playing(AppWin *w) {
 static void invalidate_queue(AppWin *w); /* defined with the repeat/shuffle code below */
 static int pick_next(AppWin *w);
 
-static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboolean play_first) {
+/* Duplicate handling (RELEASE_GOALS §3): the same file reached under two
+ * spellings (relative path, symlink, a `..` hop) is still one track, so
+ * every comparison goes through realpath() and falls back to the raw string
+ * when the file is gone or unresolvable. Rows store the canonical key, which
+ * also makes saved sessions and named playlists cwd-independent. */
+static char *path_key(const char *p) {
+  char *r = realpath(p, NULL);
+  return r ? r : g_strdup(p);
+}
+
+static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */,
+                       gboolean play_first,
+                       gboolean announce_dupes /* silent while restoring */
+                       ) {
+  /* Paths already in the playlist; rows hold canonical keys, so a plain
+   * string set is enough for the lookup side. */
+  GHashTable *have = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  for (GList *l = w->tracks; l; l = l->next)
+    g_hash_table_add(have, g_strdup(((Track *)l->data)->path));
+
   guint first_new = g_list_length(w->tracks);
+  guint total = 0, dupes = 0;
+  GList *fresh = NULL; /* canonical char* in incoming order */
   for (GList *l = paths; l; l = l->next) {
+    char *raw = l->data;
+    char *key = path_key(raw);
+    g_free(raw);
+    total++;
+    if (g_hash_table_contains(have, key)) {
+      dupes++; /* already in the playlist, or twice in this very batch */
+      g_free(key);
+      continue;
+    }
+    g_hash_table_add(have, key);
+    fresh = g_list_append(fresh, key);
+  }
+  g_list_free(paths);
+  guint added = g_list_length(fresh);
+
+  if (announce_dupes && dupes)
+    show_alert(w,
+               added == 0 ? "Already in the playlist"
+                          : "Duplicate tracks skipped",
+               added == 0
+                   ? g_strdup_printf("All %u track%s you added %s already "
+                                     "in the playlist, so nothing was added.",
+                                     dupes, dupes == 1 ? "" : "s",
+                                     dupes == 1 ? "is" : "are")
+                   : g_strdup_printf("Added %u track%s; skipped %u %s "
+                                     "already in the playlist.",
+                                     added, added == 1 ? "" : "s",
+                                     dupes, dupes == 1 ? "track" : "tracks"));
+  if (gap_debug() && dupes)
+    g_printerr("[add] kept=%u dupes=%u (offered=%u)\n", added, dupes, total);
+
+  for (GList *l = fresh; l; l = l->next) {
     const char *p = l->data;
     Track *t = g_new0(Track, 1);
     t->path = g_strdup(p);
@@ -1950,7 +2003,8 @@ static void add_tracks(AppWin *w, GList *paths /* list of char*, stolen */, gboo
     t->duration = meta_duration_seconds(p);
     w->tracks = g_list_append(w->tracks, t);
   }
-  g_list_free_full(paths, g_free);
+  g_list_free(fresh);
+  g_hash_table_destroy(have);
   /* The rows are rebuilt as a whole (album groups may have moved) rather than
    * appended one by one, so a new track lands in the right album. */
   rebuild_playlist_rows(w);
@@ -2466,7 +2520,10 @@ static void activate_saved_group(AppWin *w, GKeyFile *kf,
     /* add_tracks re-reads tags and durations (fresh metadata beats stale
      * copies), rebuilds the rows under any active grouping/sort/filter and
      * invalidates the shuffle queue — the same path a manual add takes. */
-    add_tracks(w, paths, FALSE); /* steals `paths`, frees it */
+    /* Restoring never announces duplicates: a session written by an older
+     * build may contain the same path twice, and cleaning it up silently is
+     * the "merge" half of the duplicate-handling bullet. */
+    add_tracks(w, paths, FALSE, FALSE); /* steals `paths`, frees it */
 
     if (new_current != G_MAXUINT) {
       w->current = new_current;
@@ -3796,7 +3853,7 @@ static void on_add_opened(GObject *obj, GAsyncResult *res, gpointer user_data) {
     }
   }
   g_object_unref(lm);
-  if (paths) add_tracks(w, g_list_reverse(paths), TRUE);
+  if (paths) add_tracks(w, g_list_reverse(paths), TRUE, TRUE);
 }
 
 static void on_add_clicked(GtkButton *b, gpointer user_data) {
@@ -3873,7 +3930,7 @@ static void on_add_folder_opened(GObject *obj, GAsyncResult *res,
   }
   /* Filename order (natural, digit-aware) so a rip lands in track order. */
   paths = g_list_sort(paths, natural_path_cmp);
-  add_tracks(w, paths, TRUE); /* paths stolen by add_tracks */
+  add_tracks(w, paths, TRUE, TRUE); /* paths stolen by add_tracks */
   g_free(path);
 }
 
@@ -3937,7 +3994,7 @@ static gboolean on_drop(GtkDropTarget *target, GValue *value,
   }
 
   if (paths)
-    add_tracks(w, g_list_reverse(paths), TRUE);
+    add_tracks(w, g_list_reverse(paths), TRUE, TRUE);
   return TRUE;
 }
 
@@ -4437,7 +4494,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
       w->playlist_name = NULL;
       settings_save(w);
     }
-    add_tracks(w, w->pending_paths, TRUE);
+    add_tracks(w, w->pending_paths, TRUE, TRUE);
     w->pending_paths = NULL;
   } else {
     /* Auto-restore the saved session (RELEASE_GOALS §3). */

@@ -9,7 +9,9 @@ full session restore — built on a lean GTK 4 + GStreamer base.
 ## Features
 
 - **Playlist:** add via dialog, whole folders (recursive scan, added in
-  natural filename order) or by dragging files onto the window; sortable
+  natural filename order) or by dragging files onto the window — tracks
+  already in the playlist are skipped and the skip is reported, so adding the
+  same rip twice never doubles a row; sortable
   columns (title / artist / album / length), live search & filter over title,
   artist and album, a group-by-album view, drag-to-reorder rows (or
   Ctrl+Shift+↑/↓ on the selection), remove, clear, double-click to
