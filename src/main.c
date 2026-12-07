@@ -21,6 +21,7 @@
 /* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
  * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
 #include "meta_c.h"
+#include "mpris.h"
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -346,6 +347,11 @@ typedef struct {
    * restore_session(); the first tick whose position query succeeds (the
    * preroll finished) issues the seek and clears it. < 0 = no resume. */
   double resume_pos;
+
+  /* MPRIS 2 export handle (RELEASE_GOALS §4). NULL when there is no session
+   * bus or the bus name is taken; every export call tolerates NULL, so the
+   * UI code never checks it. */
+  Mpris *mpris;
 } AppWin;
 
 static const char *TRACK_CSS_CURRENT = "current";
@@ -1423,6 +1429,7 @@ static void refresh_playlist_marks(AppWin *w) {
  * the session. */
 
 static void invalidate_queue(AppWin *w); /* defined with the shuffle queue */
+static void mpris_sync(AppWin *w); /* defined with the MPRIS glue near on_activate */
 
 /* Opt-in drag-to-reorder tracing, same spirit as CASCARA_GAP_DEBUG:
  * CASCARA_REORDER_DEBUG=1 prints what the drag sources and the drop target
@@ -1919,6 +1926,7 @@ static void update_now_playing(AppWin *w) {
     gtk_label_set_text(GTK_LABEL(w->artist_label), "");
   }
   update_cover(w); /* no-op unless the current track changed */
+  mpris_sync(w); /* status/metadata push to MPRIS clients (RELEASE_GOALS §4) */
   /* play/pause icon */
   if (w->player.state == PL_PLAYING)
     gtk_image_set_from_icon_name(GTK_IMAGE(w->play_icon), "media-playback-pause-symbolic");
@@ -2246,9 +2254,10 @@ static void toggle_play_pause(AppWin *w) {
 /* ------------------------------------------------------------------ */
 
 /* Settings live in a plain GKeyFile at $XDG_CONFIG_HOME/cascara/settings.ini.
- * Not GSettings: that needs a stable app ID and a compiled schema install,
- * and the app still uses the placeholder org.example.cascara. Migrate the
- * two keys later if a real ID lands (RELEASE_GOALS §4). */
+ * Not GSettings: that needs a compiled schema install, and a plain file stays
+ * human-editable. The path is independent of the GApplication ID (now the
+ * real org.cascara.Player, RELEASE_GOALS §4), so replacing the placeholder
+ * ID never required a settings migration. */
 static char *settings_path(void) {
   const char *xdg = g_getenv("XDG_CONFIG_HOME");
   if (xdg && xdg[0])
@@ -3373,6 +3382,7 @@ static void cycle_repeat(AppWin *w) {
   w->repeat_mode = (RepeatMode)((w->repeat_mode + 1) % 3);
   settings_save(w);
   update_mode_buttons(w);
+  mpris_sync(w); /* LoopStatus push */
 }
 
 static void toggle_shuffle(AppWin *w) {
@@ -3380,6 +3390,7 @@ static void toggle_shuffle(AppWin *w) {
   invalidate_queue(w); /* on: rebuild from the current track; off: discard */
   settings_save(w);
   update_mode_buttons(w);
+  mpris_sync(w); /* Shuffle push */
 }
 
 /* Album grouping (RELEASE_GOALS §2): a view toggle, not a playback mode —
@@ -4073,6 +4084,7 @@ static void on_volume_changed(GtkRange *range, gpointer user_data) {
       g_object_set(w->player.volume, "mute", FALSE, NULL);
   }
   update_mute_button(w);
+  mpris_sync(w); /* Volume push */
 }
 
 /* ------------------------------------------------------------------ */
@@ -4477,6 +4489,191 @@ static gboolean on_window_close_request(GtkWidget *win, gpointer user_data) {
   return FALSE; /* allow the window to close */
 }
 
+/* ------------------------------------------------------------------ */
+/* MPRIS 2 glue (RELEASE_GOALS §4)                                     */
+/* ------------------------------------------------------------------ */
+
+static void mpris_sync(AppWin *w) {
+  if (w->mpris)
+    mpris_notify(w->mpris);
+}
+
+static const char *mpris_playback_status(void *u) {
+  AppWin *w = u;
+  switch (w->player.state) {
+    case PL_PLAYING: return "Playing";
+    case PL_PAUSED: return "Paused";
+    default: return "Stopped";
+  }
+}
+
+static void mpris_metadata_fill(void *u, GVariantBuilder *b) {
+  AppWin *w = u;
+  if (w->current == G_MAXUINT || w->current >= g_list_length(w->tracks))
+    return; /* empty metadata dict: spec-legal, shells show "unknown" */
+  Track *t = g_list_nth_data(w->tracks, w->current);
+  if (!t)
+    return;
+  char *tid = g_strdup_printf("/org/mpris/MediaPlayer2/Track/%u", w->current);
+  g_variant_builder_add(b, "{sv}", "mpris:trackid", g_variant_new_string(tid));
+  g_free(tid);
+  g_variant_builder_add(b, "{sv}", "mpris:length",
+                        g_variant_new_int64((gint64)(t->duration * 1000000.0)));
+  g_variant_builder_add(b, "{sv}", "xesam:title",
+                        g_variant_new_string(t->title[0] ? t->title
+                                                         : file_stem(t->path)));
+  if (t->artist[0]) {
+    const char *one[] = { t->artist, NULL };
+    g_variant_builder_add(b, "{sv}", "xesam:artist",
+                          g_variant_new_strv(one, 1));
+  }
+  if (t->album[0])
+    g_variant_builder_add(b, "{sv}", "xesam:album",
+                          g_variant_new_string(t->album));
+  if (t->album_artist[0]) {
+    const char *one[] = { t->album_artist, NULL };
+    g_variant_builder_add(b, "{sv}", "xesam:albumArtist",
+                          g_variant_new_strv(one, 1));
+  }
+  if (t->track > 0)
+    g_variant_builder_add(b, "{sv}", "xesam:trackNumber",
+                          g_variant_new_int32(t->track));
+  if (t->disc > 0)
+    g_variant_builder_add(b, "{sv}", "xesam:discNumber",
+                          g_variant_new_int32(t->disc));
+  char *uri = g_filename_to_uri(t->path, NULL, NULL);
+  if (uri) {
+    g_variant_builder_add(b, "{sv}", "xesam:url", g_variant_new_string(uri));
+    g_free(uri);
+  }
+}
+
+static gboolean mpris_shuffle_get(void *u) { return ((AppWin *)u)->shuffle; }
+
+static const char *mpris_loop_get(void *u) {
+  switch (((AppWin *)u)->repeat_mode) {
+    case REPEAT_ALL: return "Playlist";
+    case REPEAT_ONE: return "Track";
+    default: return "None";
+  }
+}
+
+/* The slider is the live source of truth (w->volume is only the persisted
+ * fallback), so Volume reads and writes the widget like every other path. */
+static double mpris_volume_get(void *u) {
+  AppWin *w = u;
+  return w->volume_scale ? gtk_range_get_value(GTK_RANGE(w->volume_scale))
+                         : w->volume;
+}
+
+static gint64 mpris_position_us(void *u) {
+  double p = player_position((AppWin *)u);
+  return p < 0.0 ? 0 : (gint64)(p * 1000000.0);
+}
+
+static void mpris_play(void *u) {
+  AppWin *w = u;
+  if (w->player.state == PL_PLAYING)
+    return;
+  if (w->player.state == PL_PAUSED)
+    player_play(w);
+  else if (g_list_length(w->tracks) > 0)
+    select_and_play(w, w->current == G_MAXUINT ? 0 : w->current);
+  update_now_playing(w);
+}
+
+static void mpris_pause(void *u) {
+  AppWin *w = u;
+  if (w->player.state == PL_PLAYING)
+    player_pause(w);
+  update_now_playing(w);
+}
+
+static void mpris_play_pause(void *u) { toggle_play_pause(u); }
+
+static void mpris_stop(void *u) {
+  AppWin *w = u;
+  if (w->player.state == PL_STOPPED)
+    return;
+  if (w->player.state == PL_PLAYING)
+    player_pause(w);
+  player_seek(w, 0.0);
+  update_now_playing(w);
+}
+
+static void mpris_next(void *u) { advance(u, 1); }
+static void mpris_previous(void *u) { advance(u, -1); }
+
+static void mpris_seek(void *u, gint64 offset_us) {
+  AppWin *w = u;
+  double p = player_position(w);
+  if (p < 0.0)
+    return; /* nothing loaded: a seek would be lost anyway */
+  double target = p + offset_us / 1000000.0;
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    if (t && t->duration > 0.0 && target > t->duration)
+      target = t->duration;
+  }
+  if (target < 0.0)
+    target = 0.0;
+  player_seek(w, target);
+}
+
+static void mpris_set_shuffle(void *u, gboolean on) {
+  AppWin *w = u;
+  if (w->shuffle == on)
+    return;
+  toggle_shuffle(w); /* invalidate queue, persist, refresh buttons */
+}
+
+static void mpris_set_loop_status(void *u, const char *status) {
+  AppWin *w = u;
+  RepeatMode rm = REPEAT_OFF;
+  if (!strcmp(status, "Track"))
+    rm = REPEAT_ONE;
+  else if (!strcmp(status, "Playlist"))
+    rm = REPEAT_ALL;
+  else
+    return;
+  if (w->repeat_mode == rm)
+    return;
+  w->repeat_mode = rm;
+  settings_save(w);
+  update_mode_buttons(w);
+}
+
+static void mpris_set_volume(void *u, double v) {
+  AppWin *w = u;
+  if (w->volume_scale)
+    gtk_range_set_value(GTK_RANGE(w->volume_scale), v); /* fires on_volume_changed */
+  else
+    w->volume = v;
+}
+
+static void mpris_raise(void *u) {
+  AppWin *w = u;
+  if (w->window)
+    gtk_window_present(GTK_WINDOW(w->window));
+}
+
+static void mpris_quit(void *u) {
+  AppWin *w = u;
+  if (w->window)
+    gtk_window_close(GTK_WINDOW(w->window)); /* saves the session, then quits */
+  else
+    g_application_quit(G_APPLICATION(w->app));
+}
+
+static MprisHooks mpris_hooks = {
+  mpris_playback_status, mpris_metadata_fill, mpris_shuffle_get,
+  mpris_loop_get,        mpris_volume_get,    mpris_position_us,
+  mpris_play,            mpris_pause,         mpris_play_pause,
+  mpris_stop,            mpris_next,          mpris_previous,
+  mpris_seek,            mpris_set_shuffle,   mpris_set_loop_status,
+  mpris_set_volume,      mpris_raise,         mpris_quit,
+};
+
 static void on_activate(GtkApplication *app, gpointer user_data) {
   AppWin *w = user_data;
   build_window(w);
@@ -4502,6 +4699,10 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   }
   /* Named playlists: validate the persisted binding, sync header/picker. */
   init_named_playlists(w);
+
+  /* MPRIS 2 export (RELEASE_GOALS §4): own the bus name now that the window
+   * exists (Raise/Quit need it). A NULL handle just means MPRIS is off. */
+  w->mpris = mpris_new(&mpris_hooks, w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4614,7 +4815,7 @@ int main(int argc, char **argv) {
     w->loudnorm = FALSE;
   }
 
-  w->app = gtk_application_new("org.example.cascara", G_APPLICATION_DEFAULT_FLAGS);
+  w->app = gtk_application_new("org.cascara.Player", G_APPLICATION_DEFAULT_FLAGS);
   g_signal_connect(w->app, "startup", G_CALLBACK(on_startup), w);
   g_signal_connect(w->app, "activate", G_CALLBACK(on_activate), w);
 
@@ -4633,6 +4834,8 @@ int main(int argc, char **argv) {
   if (w->window)
     save_session(w);
 
+  mpris_unref(w->mpris); /* drop the bus name before the window dies */
+  w->mpris = NULL;
   player_destroy(&w->player);
   if (w->tick_id) g_source_remove(w->tick_id);
   g_free(w->queue);

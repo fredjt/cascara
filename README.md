@@ -19,6 +19,9 @@ full session restore — built on a lean GTK 4 + GStreamer base.
 - **Session persistence:** the playlist, current track and playback position
   are saved on close and restored on the next launch — paused, exactly where
   you left off
+- **Desktop integration:** MPRIS 2 media control (playerctl, media keys
+  beyond the window, desktop hubs), a validated `.desktop` entry claiming the
+  audio MIME types, and the real `org.cascara.Player` application ID
 - **Playback control:** play/pause, next/previous, seekbar with confirmed
   "seeking…" feedback, repeat off/all/one, shuffle with a fair play-order
   queue, mute, and a volume slider whose level is remembered between sessions

@@ -14,6 +14,7 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 
 add_executable(cascara
   src/main.c
+  src/mpris.c
   src/metadata.cpp
 )
 
@@ -25,3 +26,11 @@ target_include_directories(cascara PRIVATE src)
 
 # Ship the stylesheet next to the binary.
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ui.css ${CMAKE_CURRENT_BINARY_DIR}/ui.css COPYONLY)
+
+# Desktop integration (RELEASE_GOALS §4): the .desktop entry claims the audio
+# MIME types so "Open With" offers Cascara, and its StartupWMClass matches the
+# GApplication ID so the window groups correctly in the taskbar.
+include(GNUInstallDirs)
+install(TARGETS cascara RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/org.cascara.Player.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
