@@ -14,6 +14,8 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 # Direct Xlib calls for window geometry (RELEASE_GOALS §2); GTK4's own X11
 # backend does not re-export libX11 on the link line.
 pkg_check_modules(X11 IMPORTED_TARGET x11)
+# metadata.cpp pulls in glib (GString helpers); the test harnesses link it too.
+pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
 
 # App icon set (RELEASE_GOALS §2): compiled into the binary as a GResource so
 # the icon resolves from the executable itself, dev build or installed.
@@ -57,3 +59,18 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/org.cascara.Player.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
+
+# Unit tests (RELEASE_GOALS §5 "Test suite"): the metadata readers are plain
+# C++ over the fixtures in testaudio/ (ID3v2.3/.4, Vorbis comments, FLAC and
+# WAV duration). Each harness prints PASS/FAIL per assertion and exits with
+# its failure count, which is what CTest gates on. Harnesses address fixtures
+# relative to the repo root, hence the working directory.
+enable_testing()
+foreach(suite album cover wave)
+  add_executable(test_${suite} testaudio/test_${suite}.cpp src/metadata.cpp)
+  target_include_directories(test_${suite} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(test_${suite} PRIVATE PkgConfig::GLIB2)
+  add_test(NAME metadata_${suite}
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+           COMMAND test_${suite})
+endforeach()
