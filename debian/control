@@ -1,7 +1,7 @@
 Source: cascara
 Section: sound
 Priority: optional
-Maintainer: fredjt <fredjt@users.noreply.github.com>
+Maintainer: Trent Tanchin <fredjt@users.noreply.github.com>
 Build-Depends: build-essential,
                debhelper-compat (= 13),
                cmake,

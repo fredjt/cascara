@@ -94,6 +94,11 @@ always tested, not just built. Runtime dependencies come from
 are declared explicitly, with `gstreamer1.0-libav` a Recommend so minimal
 systems can still install.
 
+Pushing a `v*` tag runs `.github/workflows/release.yml`: it checks the tag
+against the CMake and debian versions, rebuilds, re-runs the test suite,
+rebuilds the `.deb`, and publishes it to a GitHub Release whose notes are
+extracted from `CHANGELOG.md`.
+
 ## Code style
 
 The app is split into small C translation units around one shared header,
@@ -130,6 +135,10 @@ Conventions worth keeping:
   has probed the stream (usually within a second).
 - Volume is applied with the GStreamer `volume` element (software gain); the
   chosen level is restored on the next launch.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ## Roadmap
 

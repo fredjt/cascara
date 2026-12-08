@@ -1,0 +1,69 @@
+# Tag-driven releases (RELEASE_GOALS 10): pushing a v* tag builds, tests and
+# packages the tree, then publishes the .deb (with its .changes/.buildinfo)
+# to a GitHub Release whose notes come from CHANGELOG.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential devscripts debhelper fakeroot dpkg-dev \
+            cmake ninja-build pkg-config \
+            libgtkmm-4.0-dev \
+            libgstreamer1.0-dev libglib2.0-dev libx11-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+      # The tag is the single source of truth for the version: it must agree
+      # with both the CMake project version and the debian changelog, or the
+      # release would ship a .deb whose version lies.
+      - name: Check tag matches project and package versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          proj=$(sed -n 's/^project(cascara VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          deb=$(dpkg-parsechangelog -S Version | sed 's/-[^-]*$//')
+          echo "tag=$tag cmake=$proj debian=$deb"
+          test "$tag" = "$proj" || { echo "::error::tag v$tag != CMake VERSION $proj"; exit 1; }
+          test "$tag" = "$deb" || { echo "::error::tag v$tag != debian version $deb"; exit 1; }
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Build package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist
+          mv ../cascara_*.deb ../cascara_*.changes ../cascara_*.buildinfo dist/
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v ver="$ver" '
+            $0 ~ "^## \\[" ver "\\]" { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md || { echo "::error::no CHANGELOG section for $ver"; exit 1; }
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --notes-file release-notes.md

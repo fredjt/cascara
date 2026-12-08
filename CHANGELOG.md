@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-08
+
+Initial release of Cascara, a feature-rich GTK4 music player for Linux.
+
+### Added
+
+- Playlist management: add via dialog, recursive folder scan (natural
+  filename order) or drag-and-drop onto the window; tracks already in the
+  playlist are skipped and the skip is reported. Sortable columns
+  (title/artist/album/length), live search and filter, group-by-album view,
+  drag-to-reorder rows (or Ctrl+Shift+arrow on the selection), remove and
+  clear, double-click to play, auto-advance at end of track.
+- Named playlists: save, load and delete the current selection.
+- Session persistence: playlist, current track and playback position are
+  saved on close and restored on the next launch, paused exactly where you
+  left off.
+- Playback control: play/pause, next/previous, seekbar with confirmed
+  "seeking…" feedback, repeat off/all/one, shuffle with a fair play-order
+  queue, mute, and a volume slider whose level is remembered between
+  sessions.
+- Audio quality: optional per-track loudness normalization and prewarmed
+  next-track transitions for gapless-leaning playback.
+- Album art: embedded artwork is decoded and shown beside the now-playing
+  info (ID3v2 APIC, Vorbis `METADATA_BLOCK_PICTURE`), with a rounded
+  initial-letter tile as fallback.
+- Built-in metadata readers for ID3v2 (MP3), Vorbis comments (OGG/Opus) and
+  FLAC/WAV duration — no extra tag libraries, covered by the CTest suite
+  (ID3v2.3/.4, Vorbis, FLAC and WAV fixtures).
+- Desktop integration: MPRIS 2 media control (playerctl, media keys, desktop
+  hubs), a validated `.desktop` entry claiming the audio MIME types, the
+  `org.cascara.Player` application ID, and single-instance handoff of files
+  opened from outside.
+- Keyboard shortcuts: Space, N, P, R, S, M, L, G, `/` or Ctrl+F, Esc, plus
+  the XF86 audio keys.
+- Dark GTK4 theme (`ui.css`), non-modal error toasts, and window geometry
+  persistence on X11.
+- Packaging and CI: `debian/` debhelper packaging producing a `.deb`, CI
+  jobs for build, tests and ASan/UBSan sanitizers, a `package` job that
+  builds, installs and smoke-tests the `.deb` on every push, and this
+  tag-driven release workflow that publishes the `.deb` to the GitHub
+  Release.
+
+### Fixed
+
+- `Track` struct leaked on playlist remove (freed the strings but not the
+  struct); the 250 ms UI tick survived window close, touching freed widgets
+  (`Gtk-CRITICAL`, and a fatal `BadDrawable` on WM-less displays).
+- `gtk_alert_dialog_new` called with a non-literal format string, which
+  Debian/Ubuntu hardening flags reject (`-Werror=format-security`).
