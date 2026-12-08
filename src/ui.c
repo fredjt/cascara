@@ -107,7 +107,11 @@ void on_alert_response(GObject *dlg, GAsyncResult *res,
 
 void show_alert_on(GtkWidget *parent, const char *message,
                           char *detail /* may be NULL */) {
-  GtkAlertDialog *dlg = gtk_alert_dialog_new(message);
+  /* "%s" rather than the bare string: gtk_alert_dialog_new() is
+   * printf-style, and Debian's hardening flags turn a non-literal format
+   * into a -Werror=format-security build failure (seen building the .deb
+   * on Kali, RELEASE_GOALS 9). */
+  GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", message);
   if (detail)
     gtk_alert_dialog_set_detail(dlg, detail);
   g_free(detail);
@@ -703,6 +707,15 @@ GdkSurface *x11_surface_of(GtkWidget *win) {
   return x11_available() ? gtk_native_get_surface((GtkNative *)win) : NULL;
 }
 
+/* GDK deprecated its raw X11 accessors in 4.18 and offers no replacement;
+ * the X11 backend itself is slated for removal in GTK 5. These two
+ * functions are the only place the app touches X11 (window geometry on a
+ * reparenting WM), they are guarded by x11_available() so they never run
+ * on Wayland, and until GTK 5 there is no other way to do it — hence the
+ * scoped pragma instead of rewritten code. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 gboolean x11_window_position(GtkWidget *win, int *x, int *y) {
   GdkSurface *s = x11_surface_of(win);
   if (!s) return FALSE;
@@ -730,6 +743,8 @@ void x11_window_move_to(GtkWidget *win, int x, int y) {
   XMoveWindow(dpy, xid, cx, cy);
   XFlush(dpy);
 }
+
+#pragma GCC diagnostic pop
 
 
 
