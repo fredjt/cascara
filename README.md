@@ -73,6 +73,36 @@ cmake --build build -j
 
 The stylesheet `ui.css` is copied next to the binary and loaded at startup.
 
+## Code style
+
+The app is split into small C translation units around one shared header,
+`src/cascara.h`, which holds the shared types (`AppWin`, `Track`, `RowRef`,
+the sort/group enums), the shared file-scope variables and every
+prototype a module needs from another:
+
+| file | responsibility |
+| --- | --- |
+| `src/main.c` | application wiring: activation, single-instance open, media keys, close/save |
+| `src/player.c` | the GStreamer pipeline, gapless prewarm, seek accuracy |
+| `src/playlist.c` | the track list, grouping, sorting, drag order, sessions, named playlists |
+| `src/ui.c` | widget construction, playlist rows, cover art, geometry, dialogs, CSS |
+| `src/mpris.c` | the MPRIS 2 D-Bus export |
+| `src/metadata.cpp` | the C++ tag readers behind the C ABI in `src/meta_c.h` |
+
+Conventions worth keeping:
+
+- A function is `static` unless another translation unit calls it; cross-module
+  functions lose the `static` and gain a prototype in `cascara.h`.
+- File-scope state is owned by exactly one module; other modules see it
+  through an `extern` declaration in `cascara.h`, never a second definition.
+- Every allocation pair stays together: `g_free`/`g_object_unref`/`g_clear_*`
+  on one side, the matching `g_*_new`/`g_strdup` on the other, with a comment
+  at the site that says who owns what (the memory-audit goal, §5).
+- Comments explain *why*, not *what*: measured behaviour, bug history and
+  goal references (`RELEASE_GOALS §n`) are welcome; restating the code is not.
+- Keep the build warning-free at `-Wall -Wextra`; the CI sanitizers job
+  (§5) is the gate for memory regressions.
+
 ## Notes
 
 - Seeking works on most formats; live duration display appears once GStreamer

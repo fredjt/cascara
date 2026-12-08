@@ -1,0 +1,1841 @@
+// Cascara — a feature-rich GTK4 music player for Linux.
+//
+// UI:      GTK 4 (C)
+// Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! [rgvolume !] volume ! autoaudiosink"
+//          (rgvolume = optional per-track loudness normalization, RELEASE_GOALS §1)
+// Tags:    built-in ID3v2 / Vorbis-comment readers + FLAC/WAV duration (metadata.cpp, C++)
+
+#include <gtk/gtk.h>
+#include <glib.h>
+#include <gio/gio.h>
+#include <gst/gst.h>
+
+/* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
+ * inert on Wayland-only builds, where client-set positions are impossible. */
+#if defined(GDK_WINDOWING_X11)
+#include <gdk/x11/gdkx.h>
+#endif
+
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <limits.h>
+#include <stdatomic.h>
+#include <math.h>
+
+/* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
+ * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
+#include "meta_c.h"
+#include "mpris.h"
+
+#ifndef G_FUNC
+#define G_FUNC(f) ((void (*)(void))(f))
+#endif
+
+#include "cascara.h"
+
+const char *TRACK_CSS_CURRENT = "current";
+
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Playlist UI                                                         */
+/* ------------------------------------------------------------------ */
+/* One album of the grouped view. */
+ const char ROW_REF_KEY[] = "cascara-row";
+/* ------------------------------------------------------------------ */
+/* Search / filter (RELEASE_GOALS §2)                                  */
+/* ------------------------------------------------------------------ */
+/* Store the query (trimmed, lowercased) for rebuild_playlist_rows(). */
+/* ------------------------------------------------------------------ */
+/* Cover art (RELEASE_GOALS §2)                                        */
+/* ------------------------------------------------------------------ */
+/* Rounded-rectangle path used for both the clip and the tile border. */
+/* FNV-1a: stable per-track colour for the fallback tile. */
+/* A prewarmed pipeline for `index` exists. */
+/* ------------------------------------------------------------------ */
+/* Window geometry (RELEASE_GOALS §2 "Window remembers size/position")  */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Enter plays the first visible match, like activating its row. */
+/* ------------------------------------------------------------------ */
+/* Add folder (RELEASE_GOALS §3): recursive scan of a chosen directory. */
+/* ------------------------------------------------------------------ */
+ const char *AUDIO_EXTS[] = {"mp3",  "ogg",  "oga",  "flac", "wav",
+                                   "m4a",  "m4b",  "mka",  "opus", "aac",
+                                   "aif",  "aiff", "wma",  "webm", NULL};
+/* TRUE when `name` ends in one of AUDIO_EXTS (case-insensitive). */
+/* ".mp3, .ogg, …" — the filter list as text, for the nothing-found alert. */
+/* Folder scan finished: enumerate, sort by filename, hand to add_tracks. */
+/* Drag & drop: this GTK build delivers a GdkFileList. */
+/* ------------------------------------------------------------------ */
+/* CSS                                                                 */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Build the window                                                    */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* App                                                                 */
+
+void fmt_time(double seconds, char *out, size_t n) {
+  if (seconds < 0) { snprintf(out, n, "--:--"); return; }
+  int s = (int)seconds;
+  if (s >= 3600)
+    snprintf(out, n, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60);
+  else
+    snprintf(out, n, "%d:%02d", s / 60, s % 60);
+}
+
+char *file_stem(const char *path) {
+  /* "dir/My Song.mp3" -> "My Song" */
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  const char *dot = strrchr(base, '.');
+  size_t len = dot && dot > base ? (size_t)(dot - base) : strlen(base);
+  if (len == 0) return g_strdup("?");
+  return g_strndup(base, len);
+}
+
+void on_alert_response(GObject *dlg, GAsyncResult *res,
+                              gpointer user_data) {
+  (void)user_data;
+  gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dlg), res, NULL);
+  g_object_unref(dlg);
+}
+
+void show_alert_on(GtkWidget *parent, const char *message,
+                          char *detail /* may be NULL */) {
+  GtkAlertDialog *dlg = gtk_alert_dialog_new(message);
+  if (detail)
+    gtk_alert_dialog_set_detail(dlg, detail);
+  g_free(detail);
+  const char *buttons[] = { "OK", NULL };
+  gtk_alert_dialog_set_buttons(dlg, buttons);
+  gtk_alert_dialog_choose(dlg, GTK_WINDOW(parent), NULL,
+                          on_alert_response, NULL);
+}
+
+void show_alert(AppWin *w, const char *message, char *detail ) {
+  show_alert_on(w->window, message, detail);
+}
+
+gboolean toast_hide(gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->toast_revealer)
+    gtk_revealer_set_reveal_child(GTK_REVEALER(w->toast_revealer), FALSE);
+  w->toast_hide_timer = 0;
+  return G_SOURCE_REMOVE;
+}
+
+void show_toast(AppWin *w, const char *message) {
+  if (!w->toast_label)
+    return;
+  gtk_label_set_text(GTK_LABEL(w->toast_label), message);
+  if (w->toast_hide_timer) {
+    g_source_remove(w->toast_hide_timer);
+    w->toast_hide_timer = 0;
+  }
+  gtk_revealer_set_reveal_child(GTK_REVEALER(w->toast_revealer), TRUE);
+  w->toast_hide_timer = g_timeout_add_seconds(6, toast_hide, w);
+}
+
+RowRef *row_ref(GtkWidget *row) {
+  return row ? g_object_get_data(G_OBJECT(row), ROW_REF_KEY) : NULL;
+}
+
+void attach_row_ref(GtkWidget *row, gboolean header, guint track,
+                           guint group, GtkWidget *artist, GtkWidget *album) {
+  RowRef *r = g_new(RowRef, 1);
+  r->header = header;
+  r->track = track;
+  r->group = group;
+  r->artist = artist;
+  r->album = album;
+  g_object_set_data_full(G_OBJECT(row), ROW_REF_KEY, r, g_free);
+}
+
+GtkWidget *row_for_track(GtkWidget *box, guint track) {
+  for (GtkWidget *c = gtk_widget_get_first_child(box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (r && !r->header && r->track == track) return c;
+  }
+  return NULL;
+}
+
+void select_current_row(AppWin *w) {
+  if (w->current == G_MAXUINT) return;
+  GtkWidget *row = row_for_track(w->playlist_box, w->current);
+  if (row)
+    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+}
+
+gboolean text_contains_ci(const char *haystack, const char *needle_lc) {
+  if (!needle_lc || !*needle_lc) return TRUE;
+  if (!haystack || !*haystack) return FALSE;
+  char *h = g_utf8_strdown(haystack, -1);
+  gboolean hit = g_strstr_len(h, -1, needle_lc) != NULL;
+  g_free(h);
+  return hit;
+}
+
+gboolean track_matches_filter(const Track *t, const char *needle_lc) {
+  if (!needle_lc || !*needle_lc) return TRUE;
+  /* The file stem: what an untagged track's row shows as its title. */
+  char *stem = file_stem(t->path);
+  gboolean hit = text_contains_ci(stem, needle_lc)
+              || text_contains_ci(t->title, needle_lc)
+              || text_contains_ci(t->artist, needle_lc)
+              || text_contains_ci(t->album_artist, needle_lc)
+              || text_contains_ci(t->album, needle_lc);
+  g_free(stem);
+  return hit;
+}
+
+void set_filter(AppWin *w, const char *text) {
+  g_free(w->filter);
+  w->filter = NULL;
+  char *raw = g_strdup(text ? text : "");
+  char *trimmed = g_strstrip(raw);
+  if (*trimmed)
+    w->filter = g_utf8_strdown(trimmed, -1);
+  g_free(raw);
+}
+
+void update_search_count(AppWin *w) {
+  if (!w->search_count_label) return; /* defensive: pre-window callers */
+  const char *q = w->filter;
+  if (!q || !*q) {
+    gtk_widget_set_visible(w->search_count_label, FALSE);
+    return;
+  }
+  guint total = 0, shown = 0;
+  for (GList *l = w->tracks; l; l = l->next) {
+    total++;
+    if (track_matches_filter(l->data, q)) shown++;
+  }
+  char buf[48];
+  if (shown == 0) {
+    g_snprintf(buf, sizeof buf, "no matches");
+    gtk_widget_add_css_class(w->search_count_label, "search-none");
+  } else {
+    g_snprintf(buf, sizeof buf, "%u of %u", shown, total);
+    gtk_widget_remove_css_class(w->search_count_label, "search-none");
+  }
+  gtk_label_set_text(GTK_LABEL(w->search_count_label), buf);
+  gtk_widget_set_visible(w->search_count_label, TRUE);
+}
+
+void cover_rounded_path(cairo_t *cr, int w, int h) {
+  const double r = 10;
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, w - r, r, r, -G_PI_2, 0);
+  cairo_arc(cr, w - r, h - r, r, 0, G_PI_2);
+  cairo_arc(cr, r, h - r, r, G_PI_2, G_PI);
+  cairo_arc(cr, r, r, r, G_PI, 3 * G_PI_2);
+  cairo_close_path(cr);
+}
+
+guint32 cover_hash(const char *s) {
+  guint32 h = 2166136261u;
+  for (; *s; ++s) { h ^= (guchar)*s; h *= 16777619u; }
+  return h;
+}
+
+void on_cover_draw(GtkDrawingArea *area, cairo_t *cr, int width,
+                          int height, gpointer user_data) {
+  AppWin *w = user_data;
+  (void)area;
+
+  cairo_save(cr);
+  cover_rounded_path(cr, width, height);
+  cairo_clip(cr);
+
+  if (w->cover_pixbuf) {
+    /* object-fit: cover — scale the pixbuf through the cairo matrix so it
+     * fills the tile at the widget's actual size and scale factor (the old
+     * load-time 2x assumption cropped a hole out of the middle on 1x
+     * displays); the rounded clip crops the overflow. */
+    double pw = gdk_pixbuf_get_width(w->cover_pixbuf);
+    double ph = gdk_pixbuf_get_height(w->cover_pixbuf);
+    double sc = fmax(width / pw, height / ph);
+    cairo_save(cr);
+    cairo_translate(cr, (width - pw * sc) / 2.0, (height - ph * sc) / 2.0);
+    cairo_scale(cr, sc, sc);
+    /* Deprecated in GDK 4.20 as part of the GdkPixbuf phase-out; the
+     * snapshot/texture replacements are not reachable from the cairo-based
+     * GtkDrawingArea draw callback, and this app draws its own rounded tile. */
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gdk_cairo_set_source_pixbuf(cr, w->cover_pixbuf, 0, 0);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    cairo_paint(cr);
+    cairo_restore(cr);
+  } else {
+    /* Initial-letter tile: muted hue from the track hash, dark enough for
+     * the dark theme, white letter on top. */
+    double hue = (cover_hash(w->cover_for_path ? w->cover_for_path : "?") % 360) / 360.0;
+    double s = 0.45, l = 0.38;
+    double c = (1 - fabs(2 * l - 1)) * s;
+    double hp = hue * 6;
+    double x = c * (1 - fabs(fmod(hp, 2) - 1));
+    double r = 0, g = 0, b = 0;
+    if (hp < 1)      { r = c; g = x; }
+    else if (hp < 2) { r = x; g = c; }
+    else if (hp < 3) { g = c; b = x; }
+    else if (hp < 4) { g = x; b = c; }
+    else if (hp < 5) { r = x; b = c; }
+    else             { r = c; b = x; }
+    double m = l - c / 2;
+    cairo_set_source_rgb(cr, r + m, g + m, b + m);
+    cairo_paint(cr);
+
+    char letter[8] = "?";
+    if (w->cover_letter)
+      g_unichar_to_utf8(w->cover_letter, letter);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, height * 0.45); /* device px: HiDPI-safe */
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, letter, &ext);
+    cairo_move_to(cr, (width - ext.width) / 2 - ext.x_bearing,
+                  (height - ext.height) / 2 - ext.y_bearing);
+    cairo_show_text(cr, letter);
+  }
+  cairo_restore(cr);
+
+  /* Hairline border, matching the button styling in ui.css. */
+  cover_rounded_path(cr, width, height);
+  cairo_set_source_rgba(cr, 1, 1, 1, 0.15);
+  cairo_set_line_width(cr, 1);
+  cairo_stroke(cr);
+}
+
+void update_cover(AppWin *w) {
+  const char *path = NULL;
+  const char *label = NULL; /* display text for the fallback tile's letter */
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    path = t->path;
+    label = t->title[0] ? t->title : NULL;
+  }
+  if (g_strcmp0(path, w->cover_for_path) == 0) return; /* already showing */
+  g_free(w->cover_for_path);
+  w->cover_for_path = g_strdup(path); /* NULL when nothing is loaded */
+  g_clear_object(&w->cover_pixbuf);
+  w->cover_letter = 0;
+
+  if (path) {
+    char *mime = NULL, *b64 = NULL;
+    meta_read_cover(path, &mime, &b64);
+    if (b64) {
+      gsize n = 0;
+      guchar *raw = g_base64_decode(b64, &n);
+      if (raw && n > 0) {
+        /* Decode through a pixbuf loader: format-agnostic (the loader set
+         * installed on the system decides what is supported — JPEG/PNG on
+         * typical desktops) and reports failures via GError instead of
+         * guessing. Unsupported formats simply fall through to the tile. */
+        GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+        if (loader) {
+          gdk_pixbuf_loader_write(loader, raw, n, NULL);
+          gdk_pixbuf_loader_close(loader, NULL);
+          GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
+          if (pb) g_object_ref(pb); /* loader owns its pixbuf */
+          w->cover_pixbuf = pb;
+          g_object_unref(loader);
+        }
+        g_free(raw);
+        if (w->cover_pixbuf) {
+          /* Memory cap only: downscale huge scans (a 4000x4000 pixbuf is
+           * 64 MB) so they do not stay resident. The draw callback does the
+           * object-fit: cover scaling to the tile's real size, so nothing
+           * here may assume a display scale factor. */
+          int pw = gdk_pixbuf_get_width(w->cover_pixbuf);
+          int ph = gdk_pixbuf_get_height(w->cover_pixbuf);
+          const int cap = 512;
+          if (pw > cap || ph > cap) {
+            double s = fmin((double)cap / pw, (double)cap / ph);
+            int tw = (int)(pw * s), th = (int)(ph * s);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            GdkPixbuf *scaled = gdk_pixbuf_scale_simple(
+                w->cover_pixbuf, tw, th, GDK_INTERP_BILINEAR);
+            g_object_unref(w->cover_pixbuf);
+            w->cover_pixbuf = scaled;
+          }
+        }
+      }
+    }
+    g_free(mime);
+    g_free(b64);
+
+    if (!w->cover_pixbuf) {
+      /* Fallback tile: first character of the now-playing label (title, or
+       * the file stem when the track is untagged). */
+      if (!label) {
+        char *stem = file_stem(path);
+        w->cover_letter = g_utf8_get_char_validated(stem, -1);
+        g_free(stem);
+      } else {
+        w->cover_letter = g_utf8_get_char_validated(label, -1);
+      }
+      if (w->cover_letter == (gunichar)-1 || w->cover_letter == (gunichar)-2)
+        w->cover_letter = '?';
+      else
+        w->cover_letter = g_unichar_tolower(w->cover_letter);
+    }
+  }
+  gtk_widget_queue_draw(w->cover_area);
+}
+
+void update_now_playing(AppWin *w) {
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    gtk_label_set_text(GTK_LABEL(w->title_label),
+                       t->title[0] ? t->title : file_stem(t->path));
+    gtk_label_set_text(GTK_LABEL(w->artist_label), t->artist);
+  } else {
+    gtk_label_set_text(GTK_LABEL(w->title_label), "No track loaded");
+    gtk_label_set_text(GTK_LABEL(w->artist_label), "");
+  }
+  update_cover(w); /* no-op unless the current track changed */
+  mpris_sync(w); /* status/metadata push to MPRIS clients (RELEASE_GOALS §4) */
+  /* play/pause icon */
+  if (w->player.state == PL_PLAYING)
+    gtk_image_set_from_icon_name(GTK_IMAGE(w->play_icon), "media-playback-pause-symbolic");
+  else
+    gtk_image_set_from_icon_name(GTK_IMAGE(w->play_icon), "media-playback-start-symbolic");
+  refresh_playlist_marks(w);
+}
+
+char *path_key(const char *p) {
+  char *r = realpath(p, NULL);
+  return r ? r : g_strdup(p);
+}
+
+void add_tracks(AppWin *w, GList *paths ,
+                       gboolean play_first,
+                       gboolean announce_dupes /* silent while restoring */
+                       ) {
+  /* Paths already in the playlist; rows hold canonical keys, so a plain
+   * string set is enough for the lookup side. */
+  GHashTable *have = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  for (GList *l = w->tracks; l; l = l->next)
+    g_hash_table_add(have, g_strdup(((Track *)l->data)->path));
+
+  guint first_new = g_list_length(w->tracks);
+  guint total = 0, dupes = 0;
+  GList *fresh = NULL; /* canonical char* in incoming order */
+  for (GList *l = paths; l; l = l->next) {
+    char *raw = l->data;
+    char *key = path_key(raw);
+    g_free(raw);
+    total++;
+    if (g_hash_table_contains(have, key)) {
+      dupes++; /* already in the playlist, or twice in this very batch */
+      g_free(key);
+      continue;
+    }
+    g_hash_table_add(have, key);
+    fresh = g_list_append(fresh, key);
+  }
+  g_list_free(paths);
+  guint added = g_list_length(fresh);
+
+  if (announce_dupes && dupes)
+    show_alert(w,
+               added == 0 ? "Already in the playlist"
+                          : "Duplicate tracks skipped",
+               added == 0
+                   ? g_strdup_printf("All %u track%s you added %s already "
+                                     "in the playlist, so nothing was added.",
+                                     dupes, dupes == 1 ? "" : "s",
+                                     dupes == 1 ? "is" : "are")
+                   : g_strdup_printf("Added %u track%s; skipped %u %s "
+                                     "already in the playlist.",
+                                     added, added == 1 ? "" : "s",
+                                     dupes, dupes == 1 ? "track" : "tracks"));
+  if (gap_debug() && dupes)
+    g_printerr("[add] kept=%u dupes=%u (offered=%u)\n", added, dupes, total);
+
+  for (GList *l = fresh; l; l = l->next) {
+    const char *p = l->data;
+    Track *t = g_new0(Track, 1);
+    t->path = g_strdup(p);
+    /* Any field may come back NULL: the tag is simply not in the file. */
+    MetaTags tags;
+    meta_read_tags(p, &tags);
+    t->title = g_strdup(tags.title ? tags.title : "");
+    t->artist = g_strdup(tags.artist ? tags.artist : "");
+    t->album = g_strdup(tags.album ? tags.album : "");
+    t->album_artist = g_strdup(tags.album_artist ? tags.album_artist : "");
+    t->date = g_strdup(tags.date ? tags.date : "");
+    t->track = tags.track;
+    t->disc = tags.disc;
+    meta_tags_free(&tags);
+    t->duration = meta_duration_seconds(p);
+    w->tracks = g_list_append(w->tracks, t);
+  }
+  g_list_free(fresh);
+  g_hash_table_destroy(have);
+  /* The rows are rebuilt as a whole (album groups may have moved) rather than
+   * appended one by one, so a new track lands in the right album. */
+  rebuild_playlist_rows(w);
+  if (play_first && first_new < g_list_length(w->tracks)) {
+    w->current = first_new;
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    player_load(w, t->path);
+    player_play(w);
+    update_now_playing(w);
+  }
+  invalidate_queue(w); /* the permutation no longer matches the list */
+  /* The playlist changed: persist it (RELEASE_GOALS §3). During a session
+   * restore this write is suppressed — the restored state must not reach
+   * the file until something actually changes (see session_saving_paused). */
+  save_session(w);
+}
+
+void gap_cancel(AppWin *w) {
+  atomic_fetch_add(&w->player.prewarm_gen, 1);
+  GstElement *stale = atomic_exchange(&w->player.prewarm_pipe, NULL);
+  if (stale) {
+    gst_element_set_state(stale, GST_STATE_NULL);
+    g_object_unref(stale);
+  }
+}
+
+void select_and_play(AppWin *w, guint index) {
+  if (index >= g_list_length(w->tracks)) return;
+  seek_cancel(w); /* the new track invalidates any in-flight user seek */
+
+  /* Gapless fast path: if this track's pipeline was pre-rolled to PAUSED in
+   * the worker thread, claim it and flip it to PLAYING — no teardown, no
+   * probe, no cold decoder init, no new audio-server stream (RELEASE_GOALS §1).
+   * Claim BEFORE cancelling anything else; a prewarm for a DIFFERENT track is
+   * stale and gets dropped inside gap_claim_prewarm / gap_cancel below. */
+  GstElement *warm = gap_claim_prewarm(w, index);
+  if (!warm)
+    gap_cancel(w); /* anything pre-rolled for the old plan is stale now */
+  if (warm) {
+    w->current = index;
+    /* keep the UI selection in sync (by track, not by row position: the view
+     * may be grouped, where rows and tracks do not line up) */
+    GtkWidget *row = row_for_track(w->playlist_box, index);
+    if (row)
+      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+    /* Tear the old pipeline down first (it is no longer wanted; the claim
+     * already took our warm pipeline out of the slot, and player_destroy
+     * bumps the generation, which only cancels OTHER stale work). */
+    player_destroy(&w->player);
+    trace_reset(&trace_cur);
+    player_attach(w, warm, &trace_cur);
+    /* PAUSED -> PLAYING: the preroll finished, audio starts immediately */
+    gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
+    w->player.state = PL_PLAYING;
+    silent_reflip_schedule(w); /* silent-start resume quirk, see auto_advance */
+    update_now_playing(w);
+    save_session(w); /* track changed: keep the session's current fresh */
+    return;
+  }
+
+  w->current = index;
+  /* move the listbox selection */
+  GtkWidget *row = row_for_track(w->playlist_box, index);
+  if (row)
+    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+
+  Track *t = g_list_nth_data(w->tracks, index);
+  player_load(w, t->path);
+  player_play(w);
+  update_now_playing(w);
+  save_session(w); /* track changed: keep the session's current fresh */
+}
+
+void advance(AppWin *w, int delta) {
+  guint n = g_list_length(w->tracks);
+  if (n == 0) return;
+  if (delta > 0) {
+    /* Forward: the same rules as auto-advance, so manual Next and
+     * end-of-stream always agree (shuffle queue, repeat modes). */
+    int next = pick_next(w);
+    if (next >= 0)
+      select_and_play(w, (guint)next);
+    else if (next == -2) /* repeat-one: re-play the current track */
+      select_and_play(w, w->current);
+    /* -1: end of list, repeat off — stay put */
+  } else {
+    /* Backward stays linear; shuffle queues are forward-only. */
+    if (w->current == G_MAXUINT) w->current = n - 1;
+    w->current = (w->current + (guint)(delta < 0 ? n - (-delta) : delta)) % n;
+    invalidate_queue(w);
+    select_and_play(w, w->current);
+  }
+}
+
+gboolean replay_current_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  Player *p = &w->player;
+  if (!p->pipeline || p->state == PL_STOPPED)
+    return G_SOURCE_REMOVE; /* player went away meanwhile */
+  if (gap_debug()) g_printerr("[gap] repeat-one: replaying current track from 0\n");
+  player_detach_bus(p);
+  gst_element_seek_simple(p->pipeline, GST_FORMAT_TIME,
+                          GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE, 0);
+  gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
+  p->state = PL_PLAYING;
+  trace_reset(&trace_cur);
+  player_watch_bus(w, p);
+  return G_SOURCE_REMOVE;
+}
+
+gboolean silent_reflip_cb(gpointer u) {
+  AppWin *w = u;
+  if (w->player.state == PL_PLAYING && w->player.pipeline) {
+    gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
+    gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void silent_reflip_schedule(AppWin *w) {
+  double v = w->volume_scale
+             ? gtk_range_get_value(GTK_RANGE(w->volume_scale)) : 1.0;
+  if (!w->muted && v > 0.0) return; /* audible start: leave it alone */
+  g_timeout_add(150, silent_reflip_cb, w);
+}
+
+void auto_advance(AppWin *w) {
+  Player *p = &w->player;
+  seek_cancel(w); /* EOS/advance replaces the pipeline: drop any user seek */
+
+  gint64 eos_wall_us = 0, prev_last_end_us = 0;
+  if (gap_debug()) {
+    eos_wall_us = g_get_monotonic_time();
+    prev_last_end_us = atomic_load(&trace_cur.last_end_us); /* trace is reset on attach */
+    g_printerr("[gap] EOS handled %ld us after the last buffer was pushed "
+               "(includes sink buffering); prewarm: %s\n",
+               prev_last_end_us > 0 ? (long)(eos_wall_us - prev_last_end_us) : -1L,
+               atomic_load(&p->prewarm_pipe) ? "ready" : "none");
+  }
+
+  /* The old pipeline is done: detach it. player_destroy() below also bumps
+   * the prewarm generation, so claim the warm pipeline BEFORE destroying. */
+  GstElement *warm = NULL;
+  int next = pick_next(w);
+  if (next == -2) {
+    /* repeat-one: replay the current track in place. The seek must be
+     * deferred to the next main-loop iteration: doing it synchronously
+     * inside the EOS bus callback swallows the pipeline's EOS reset and the
+     * track never plays a second time (verified against GStreamer 1.28:
+     * sync seek -> no second EOS; g_idle_add -> replays indefinitely). */
+    g_idle_add(replay_current_cb, w);
+  } else if (next >= 0) {
+    warm = gap_claim_prewarm(w, (guint)next); /* must claim before destroy cancels it */
+    p->state = PL_STOPPED;
+    player_destroy(p); /* bumps generation, cancels nothing we just claimed */
+    w->current = (guint)next;
+    if (warm) {
+      /* swap in the pre-rolled pipeline: state flip, not a cold start */
+      trace_reset(&trace_cur); /* first_us now tracks the NEW track */
+      player_attach(w, warm, &trace_cur);
+      gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
+      p->state = PL_PLAYING;
+      silent_reflip_schedule(w); /* silent-start resume quirk, see above */
+    } else {
+      Track *t = g_list_nth_data(w->tracks, (guint)next);
+      player_load(w, t ? t->path : NULL);
+      player_play(w);
+    }
+    /* UI selection + labels follow the new track */
+    GtkWidget *row = row_for_track(w->playlist_box, w->current);
+    if (row)
+      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+  } else {
+    /* end of list, repeat off: stop, stay put */
+    p->state = PL_STOPPED;
+    player_destroy(p);
+    gtk_adjustment_set_value(w->pos_adj, 0);
+  }
+  if (gap_debug() && warm) {
+    /* The inter-track gap: from the last buffer of the old track (still held
+     * by the audio server's buffer) to the first buffer pushed through the
+     * new track's volume element. Both timestamps are wall-clock, so this is
+     * the honest user-perceived number. */
+    for (int i = 0; i < 500 && atomic_load(&trace_cur.first_us) < 0; i++)
+      g_usleep(1000);
+    gint64 fb = atomic_load(&trace_cur.first_us);
+    if (fb > 0)
+      g_printerr("[gap] prewarmed switch: first buffer of the new track %.1f ms "
+                 "after EOS handling\n", (double)(fb - eos_wall_us) / 1000.0);
+  }
+  update_now_playing(w);
+  /* Track changed (or the list ended and playback stopped): persist the new
+   * session state (RELEASE_GOALS §3). A position at/after the track end is
+   * dropped by save_session, so an EOS moment can never be restored as an
+   * immediate re-EOS. */
+  save_session(w);
+}
+
+void toggle_play_pause(AppWin *w) {
+  if (w->player.state == PL_PLAYING)
+    player_pause(w);
+  else if (w->player.state == PL_PAUSED)
+    player_play(w);
+  else if (g_list_length(w->tracks) > 0)
+    select_and_play(w, w->current == G_MAXUINT ? 0 : w->current);
+  update_now_playing(w);
+  /* Pausing freezes the position a crash would otherwise lose: checkpoint
+   * it here (the play-from-stopped branch already saved via select_and_play;
+   * the second write is cheap and keeps this handler unconditional). */
+  save_session(w);
+}
+
+gboolean x11_available(void) {
+  const char *name = gdk_display_get_name(gdk_display_get_default());
+  return name != NULL && name[0] == ':';
+}
+
+GdkSurface *x11_surface_of(GtkWidget *win) {
+  /* GtkWindow implements GtkNative; the header ships no cast macro. */
+  return x11_available() ? gtk_native_get_surface((GtkNative *)win) : NULL;
+}
+
+gboolean x11_window_position(GtkWidget *win, int *x, int *y) {
+  GdkSurface *s = x11_surface_of(win);
+  if (!s) return FALSE;
+  Display *dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+  Window child;
+  XTranslateCoordinates(dpy, gdk_x11_surface_get_xid(s),
+                        DefaultRootWindow(dpy), 0, 0, x, y, &child);
+  return TRUE;
+}
+
+void x11_window_move_to(GtkWidget *win, int x, int y) {
+  GdkSurface *s = x11_surface_of(win);
+  if (!s) return;
+  Display *dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+  Window xid = gdk_x11_surface_get_xid(s);
+  Window root = DefaultRootWindow(dpy), parent = root, *children = NULL;
+  unsigned int nchildren = 0;
+  XQueryTree(dpy, xid, &root, &parent, &children, &nchildren);
+  XFree(children);
+  /* XMoveWindow() addresses the client inside its (possibly reparented)
+   * frame, so translate the root-space target into parent space first. */
+  Window child;
+  int cx = x, cy = y;
+  XTranslateCoordinates(dpy, root, parent, x, y, &cx, &cy, &child);
+  XMoveWindow(dpy, xid, cx, cy);
+  XFlush(dpy);
+}
+
+
+
+void settings_load(AppWin *w) {
+  char *path = settings_path();
+  GKeyFile *kf = g_key_file_new();
+  if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    int rm = g_key_file_get_integer(kf, "playback", "repeat-mode", NULL);
+    if (rm >= REPEAT_OFF && rm <= REPEAT_ONE)
+      w->repeat_mode = rm;
+    w->shuffle = g_key_file_get_boolean(kf, "playback", "shuffle-enabled", NULL);
+    GError *e = NULL;
+    double vol = g_key_file_get_double(kf, "playback", "volume", &e);
+    if (!e && vol >= 0.0 && vol <= 1.0)
+      w->volume = vol;
+    g_clear_error(&e);
+    /* Off when the key is missing (get_boolean returns FALSE on error). */
+    w->loudnorm = g_key_file_get_boolean(kf, "playback", "loudness-normalization", NULL);
+    /* View settings live in their own group: they change what is shown, not
+     * how it plays (RELEASE_GOALS §2 album grouping). */
+    w->group_by_album = g_key_file_get_boolean(kf, "view", "group-by-album", NULL);
+    /* Column sort (RELEASE_GOALS §2): name + direction; a missing or
+     * unknown name means the natural order. */
+    char *sc = g_key_file_get_string(kf, "view", "sort-column", NULL);
+    if (sc) {
+      w->sort_col = parse_sort_column(sc);
+      g_free(sc);
+    }
+    w->sort_desc = g_key_file_get_boolean(kf, "view", "sort-descending", NULL);
+    /* Named playlists (RELEASE_GOALS §3): the playlist this session is
+     * bound to; missing or empty means scratch (session only). Checked
+     * against playlists.ini at startup (init_named_playlists). */
+    char *act = g_key_file_get_string(kf, "playlists", "active", NULL);
+    if (act && act[0])
+      w->playlist_name = act;
+    else
+      g_free(act);
+    /* Window geometry (RELEASE_GOALS §2): size always, position on X11 only.
+     * Missing keys read back as 0, which the callers treat as unset. */
+    w->saved_w = g_key_file_get_integer(kf, "window", "width", NULL);
+    w->saved_h = g_key_file_get_integer(kf, "window", "height", NULL);
+    w->saved_x = g_key_file_get_integer(kf, "window", "x", NULL);
+    w->saved_y = g_key_file_get_integer(kf, "window", "y", NULL);
+    w->saved_set = g_key_file_has_key(kf, "window", "x", NULL) ||
+                   g_key_file_has_key(kf, "window", "y", NULL);
+    reorder_flag_trace(w, "settings_load");
+  }
+  /* missing or corrupt file: keep the defaults */
+  g_key_file_free(kf);
+  g_free(path);
+}
+
+void settings_save(AppWin *w) {
+  char *path = settings_path();
+  char *dir = g_path_get_dirname(path);
+  gboolean ok = (g_mkdir_with_parents(dir, 0755) >= 0)
+               || g_file_test(path, G_FILE_TEST_EXISTS);
+  g_free(dir);
+  if (!ok) { /* not fatal: the mode just won't persist */
+    g_free(path);
+    return;
+  }
+  GKeyFile *kf = g_key_file_new();
+  g_key_file_set_integer(kf, "playback", "repeat-mode", w->repeat_mode);
+  g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
+  g_key_file_set_boolean(kf, "playback", "loudness-normalization", w->loudnorm);
+  g_key_file_set_boolean(kf, "view", "group-by-album", w->group_by_album);
+  g_key_file_set_string(kf, "view", "sort-column", sort_column_ini(w->sort_col));
+  g_key_file_set_boolean(kf, "view", "sort-descending", w->sort_desc);
+  /* Named playlists (RELEASE_GOALS §3): the bound playlist, "" = scratch. */
+  g_key_file_set_string(kf, "playlists", "active",
+                        w->playlist_name ? w->playlist_name : "");
+  if (w->volume_scale)
+    g_key_file_set_double(kf, "playback", "volume",
+                          gtk_range_get_value(GTK_RANGE(w->volume_scale)));
+  /* Window geometry (RELEASE_GOALS §2): the current allocation, captured
+   * whenever the rest of the settings are saved (toggles, close-request). */
+  if (w->window) {
+    int ww = gtk_widget_get_width(w->window);
+    int wh = gtk_widget_get_height(w->window);
+    if (ww > 0 && wh > 0) {
+      g_key_file_set_integer(kf, "window", "width", ww);
+      g_key_file_set_integer(kf, "window", "height", wh);
+    }
+    int wx, wy;
+    if (x11_window_position(w->window, &wx, &wy)) {
+      /* Drift guard: reparenting WMs shift client-side moves a little
+       * (xfwm4 by a few pixels), so the restored window can sit off the
+       * saved spot without anyone touching it. Keep the saved intent
+       * unless the user actually moved the window this session (rest_*
+       * is captured ~1.2s after map, before any manual move is likely).
+       * First-ever save has no intent yet: capture whatever is there. */
+      gboolean user_moved = w->rest_set &&
+                            (abs(wx - w->rest_x) > 4 || abs(wy - w->rest_y) > 4);
+      if (!w->saved_set || user_moved) {
+        g_key_file_set_integer(kf, "window", "x", wx);
+        g_key_file_set_integer(kf, "window", "y", wy);
+      } else {
+        g_key_file_set_integer(kf, "window", "x", w->saved_x);
+        g_key_file_set_integer(kf, "window", "y", w->saved_y);
+      }
+    }
+  }
+  char *data = g_key_file_to_data(kf, NULL, NULL);
+  if (data) {
+    g_file_set_contents(path, data, -1, NULL); /* best effort */
+    g_free(data);
+  }
+  g_key_file_free(kf);
+  g_free(path);
+}
+
+gboolean on_tick(gpointer user_data) {
+  AppWin *w = user_data;
+
+  /* Session resume (RELEASE_GOALS §3): the restored track was loaded
+   * paused; issue its position seek once the pipeline answers position
+   * queries (preroll done — local-file preroll measures in single-digit
+   * ms and the first tick is 250 ms after the load, so this is effectively
+   * always ready; the gate keeps a slow preroll from racing the seek). */
+  if (w->resume_pos >= 0.0 && w->player.pipeline &&
+      player_position(w) >= 0.0) {
+    player_seek(w, w->resume_pos);
+    w->resume_pos = -1.0;
+  }
+
+  /* Session checkpoint while playing (RELEASE_GOALS §3): every
+   * SESSION_SAVE_MS, persist the live position so a crash loses at most
+   * that much. Structural saves already happen on add/remove/clear, track
+   * changes and pauses; this only refreshes the position. */
+  if (w->player.state == PL_PLAYING) {
+    gint64 now_us = g_get_monotonic_time();
+    if (now_us - session_last_save_us >= (gint64)SESSION_SAVE_MS * 1000) {
+      session_last_save_us = now_us;
+      save_session(w);
+    }
+  }
+
+  double dur = player_duration(w);
+  if (dur > 0) {
+    gtk_adjustment_set_upper(w->pos_adj, dur);
+    char buf[32];
+    fmt_time(dur, buf, sizeof buf);
+    gtk_label_set_text(GTK_LABEL(w->total_label), buf);
+  }
+
+  /* A user seek is in flight: don't fight the slider or the drag, and don't
+   * overwrite the "seeking…" label — poll for confirmation instead
+   * (RELEASE_GOALS §1 seek accuracy feedback). */
+  if (w->seeking.active) {
+    seek_poll(w);
+    return G_SOURCE_CONTINUE;
+  }
+
+  double pos = player_position(w);
+  if (pos >= 0)
+    gtk_adjustment_set_value(w->pos_adj, pos);
+  char buf[32];
+  fmt_time(pos, buf, sizeof buf);
+  gtk_label_set_text(GTK_LABEL(w->time_label), buf);
+
+  /* Gapless prewarm (RELEASE_GOALS §1): while playing, and within the
+   * PREWARM_MARGIN of the end, start building + pre-rolling the next
+   * track's pipeline in a worker thread. At EOS the main loop then swaps
+   * the warm pipeline in instead of cold-rebuilding. The tick's 250 ms
+   * granularity is far finer than the preroll takes (~10 ms measured), so
+   * triggering from the tick rather than an about-to-finish signal costs
+   * nothing and needs no urisourcebin restructure. */
+  if (w->player.state == PL_PLAYING && dur > 0 && pos >= 0 &&
+      dur - pos <= PREWARM_MARGIN && !atomic_load(&w->player.prewarm_active) &&
+      !gap_prewarm_ready(w))
+    prewarm_start(w);
+  return G_SOURCE_CONTINUE;
+}
+
+void on_repeat_clicked(GtkButton *b, gpointer u) { (void)b; cycle_repeat(u); }
+
+void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); }
+
+void on_mute_clicked(GtkButton *b, gpointer u) { (void)b; toggle_mute(u); }
+
+void on_loudnorm_clicked(GtkButton *b, gpointer u) { (void)b; toggle_loudnorm(u); }
+
+void on_group_clicked(GtkButton *b, gpointer u) { (void)b; toggle_group_by_album(u); }
+
+void on_sort_clicked(GtkButton *b, gpointer u) {
+  AppWin *w = u;
+  SortColumn col = SORT_NONE;
+  for (SortColumn c = SORT_TITLE; c <= SORT_LENGTH; c++)
+    if (w->sort_header_button[c] == GTK_WIDGET(b)) { col = c; break; }
+  if (col == SORT_NONE) return; /* not one of ours; nothing to do */
+
+  if (w->sort_col != col) {
+    w->sort_col = col;
+    w->sort_desc = FALSE;
+  } else if (!w->sort_desc) {
+    w->sort_desc = TRUE;
+  } else {
+    w->sort_col = SORT_NONE;
+    w->sort_desc = FALSE;
+  }
+  reorder_flag_trace(w, "on_sort_clicked");
+  settings_save(w); /* the sort is a view setting, like grouping */
+  update_sort_headers(w);
+  rebuild_playlist_rows(w);
+}
+
+void on_seek_changed(GtkAdjustment *adj, gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->player.state == PL_STOPPED) return;
+  double val = gtk_adjustment_get_value(adj);
+  if (w->seeking.active) {
+    if (fabs(val - w->seeking.target) > 0.25)
+      w->seeking.target = val;
+    return;
+  }
+  double pos = player_position(w);
+  if (pos >= 0 && fabs(val - pos) <= SEEK_DEADBAND_S) return;
+  seek_begin(w, val);
+  player_seek(w, val);
+}
+
+void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
+  (void)box;
+  AppWin *w = user_data;
+  RowRef *r = row_ref(GTK_WIDGET(row));
+  if (!r || r->header) return;
+  w->current = r->track;
+  update_now_playing(w); /* re-marks the list */
+}
+
+void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
+  (void)box;
+  AppWin *w = user_data;
+  RowRef *r = row_ref(GTK_WIDGET(row));
+  if (!r || r->header) return;
+  select_and_play(w, r->track);
+}
+
+void on_search_changed(GtkEntry *entry, gpointer user_data) {
+  AppWin *w = user_data;
+  /* The GtkEditable text API, not the entry-specific one: gtk_entry_get_text
+   * is gone from current GTK 4 headers, gtk_editable_get_text is the
+   * available-in-all spelling and works on every GTK 4 version. */
+  set_filter(w, gtk_editable_get_text(GTK_EDITABLE(entry)));
+  rebuild_playlist_rows(w); /* also refreshes the N-of-M count label */
+}
+
+void on_search_icon_press(GtkEntry *entry, GtkEntryIconPosition pos,
+                                 GdkEvent *event, gpointer user_data) {
+  (void)event; (void)user_data;
+  if (pos == GTK_ENTRY_ICON_SECONDARY)
+    gtk_editable_set_text(GTK_EDITABLE(entry), ""); /* "changed" -> refilter */
+}
+
+void on_search_activate(GtkEntry *entry, gpointer user_data) {
+  AppWin *w = user_data;
+  (void)entry;
+  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (r && !r->header) {
+      select_and_play(w, r->track);
+      return;
+    }
+  }
+}
+
+gboolean on_search_key_pressed(GtkEventControllerKey *ctl, guint keyval,
+                                      guint keycode, GdkModifierType state,
+                                      gpointer user_data) {
+  (void)ctl; (void)keycode; (void)state;
+  AppWin *w = user_data;
+  if (keyval != GDK_KEY_Escape) return FALSE;
+  if (gtk_entry_get_text_length(GTK_ENTRY(w->search_entry)) > 0)
+    gtk_editable_set_text(GTK_EDITABLE(w->search_entry), "");
+  else
+    gtk_widget_grab_focus(w->playlist_box);
+  return TRUE;
+}
+
+void on_remove_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+
+  /* The row the user sees highlighted is the *current* track (CSS class),
+     which is not necessarily the GtkListBox selection. Remove that one; fall
+     back to a real selection if there is no current track. */
+  guint idx = G_MAXUINT;
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
+    idx = w->current;
+  } else {
+    GtkListBoxRow *sel = gtk_list_box_get_selected_row(GTK_LIST_BOX(w->playlist_box));
+    RowRef *r = sel ? row_ref(GTK_WIDGET(sel)) : NULL;
+    if (r && !r->header)
+      idx = r->track;
+  }
+
+  if (idx == G_MAXUINT || idx >= g_list_length(w->tracks))
+    return; /* nothing to remove */
+
+  /* Remove the track from the model. */
+  Track *t = g_list_nth_data(w->tracks, idx);
+  if (t) {
+    /* Unlink first, then release the whole Track: free_track frees the six
+     * strings AND the struct. The old inline block freed the strings only
+     * and leaked every removed Track (memory-audit item, RELEASE_GOALS 5).
+     * Unlinking before the free keeps g_list_remove's pointer comparison
+     * off freed memory. */
+    w->tracks = g_list_remove(w->tracks, t);
+    free_track(t);
+  }
+
+  /* Keep the current index consistent. */
+  gboolean was_current = (idx == w->current);
+  if (was_current) {
+    seek_cancel(w);
+    player_destroy(&w->player);
+    if (w->current >= g_list_length(w->tracks))
+      w->current = g_list_length(w->tracks) ? w->current - 1 : G_MAXUINT;
+  } else if (idx < w->current) {
+    w->current--;
+  }
+
+  invalidate_queue(w);
+  /* Rebuild instead of removing one row: the album may have lost its last
+   * track, and the rows below have shifted (this also refreshes the marks). */
+  rebuild_playlist_rows(w);
+  save_session(w); /* the playlist changed (RELEASE_GOALS §3) */
+}
+
+void free_track(gpointer p) {
+  Track *t = p;
+  if (!t) return;
+  g_free(t->path); g_free(t->title); g_free(t->artist);
+  g_free(t->album); g_free(t->album_artist); g_free(t->date);
+  g_free(t);
+}
+
+void clear_live_playlist(AppWin *w) {
+  seek_cancel(w);
+  player_destroy(&w->player);
+  g_list_free_full(w->tracks, free_track);
+  w->tracks = NULL;
+  w->current = G_MAXUINT;
+  invalidate_queue(w);
+  rebuild_playlist_rows(w); /* empties the listbox, drops the album groups */
+  gtk_adjustment_set_value(w->pos_adj, 0);
+  gtk_label_set_text(GTK_LABEL(w->time_label), "0:00");
+  gtk_label_set_text(GTK_LABEL(w->total_label), "--:--");
+  update_now_playing(w);
+}
+
+void on_clear_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  clear_live_playlist(w);
+  /* An empty playlist is a session state too: saving it here means the next
+   * launch restores nothing instead of the pre-clear list (RELEASE_GOALS §3).
+   * While bound to a named playlist the dual-write empties that group too —
+   * the playlist stays bound; adding tracks again refills it. */
+  save_session(w);
+}
+
+gboolean has_audio_extension(const char *name) {
+  const char *dot = strrchr(name, '.');
+  if (!dot || !dot[1]) return FALSE; /* no extension at all */
+  dot++;
+  for (int i = 0; AUDIO_EXTS[i]; i++)
+    if (g_ascii_strcasecmp(dot, AUDIO_EXTS[i]) == 0) return TRUE;
+  return FALSE;
+}
+
+char *audio_ext_list(void) {
+  GString *s = g_string_new(NULL);
+  for (int i = 0; AUDIO_EXTS[i]; i++) {
+    if (i) g_string_append(s, ", ");
+    g_string_append_printf(s, ".%s", AUDIO_EXTS[i]);
+  }
+  return g_string_free(s, FALSE);
+}
+
+int natural_path_cmp(gconstpointer va, gconstpointer vb) {
+  const char *a = va, *b = vb;
+  while (*a && *b) {
+    if (g_ascii_isdigit((unsigned char)*a) &&
+        g_ascii_isdigit((unsigned char)*b)) {
+      const char *a_end = a, *b_end = b;
+      while (g_ascii_isdigit((unsigned char)*a_end)) a_end++;
+      while (g_ascii_isdigit((unsigned char)*b_end)) b_end++;
+      while (*a == '0') a++; /* leading zeros do not change the value */
+      while (*b == '0') b++;
+      gsize la = (gsize)(a_end - a), lb = (gsize)(b_end - b);
+      if (la != lb) return la < lb ? -1 : 1; /* fewer digits = smaller */
+      int c = strncmp(a, b, la);
+      if (c != 0) return c;
+      a = a_end;
+      b = b_end;
+    } else {
+      gunichar ca = g_utf8_get_char(a), cb = g_utf8_get_char(b);
+      if (ca != cb) {
+        gunichar la = g_unichar_tolower(ca), lb = g_unichar_tolower(cb);
+        if (la != lb) return la < lb ? -1 : 1;
+      }
+      a = g_utf8_next_char(a);
+      b = g_utf8_next_char(b);
+    }
+  }
+  if (*a) return 1;
+  if (*b) return -1;
+  return 0;
+}
+
+gboolean collect_audio_files(GFile *dir, GList **paths) {
+  GError *err = NULL;
+  GFileEnumerator *ent = g_file_enumerate_children(
+      dir,
+      G_FILE_ATTRIBUTE_STANDARD_NAME "," G_FILE_ATTRIBUTE_STANDARD_TYPE,
+      G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, &err);
+  if (!ent) {
+    if (err) g_clear_error(&err);
+    return FALSE;
+  }
+  /* iterate() returns TRUE with NULL info when exhausted, FALSE on error;
+   * the info/child it hands out stay owned by the enumerator. */
+  GFileInfo *info = NULL;
+  GFile *child = NULL;
+  while (g_file_enumerator_iterate(ent, &info, &child, NULL, &err)) {
+    if (!info) break; /* exhausted */
+    const char *name = g_file_info_get_name(info);
+    if (!name || name[0] == '.') continue; /* hidden file or folder */
+    GFileType type = g_file_info_get_file_type(info);
+    if (type == G_FILE_TYPE_DIRECTORY) {
+      collect_audio_files(child, paths);
+    } else if (type == G_FILE_TYPE_REGULAR && has_audio_extension(name)) {
+      char *p = g_file_get_path(child);
+      if (p) *paths = g_list_append(*paths, p);
+    }
+  }
+  if (err) g_clear_error(&err);
+  g_object_unref(ent);
+  return TRUE;
+}
+
+void on_add_opened(GObject *obj, GAsyncResult *res, gpointer user_data) {
+  AppWin *w = user_data;
+  GListModel *lm = gtk_file_dialog_open_multiple_finish(
+      GTK_FILE_DIALOG(obj), res, NULL);
+  if (!lm) return;
+  GList *paths = NULL;
+  for (guint i = 0; i < g_list_model_get_n_items(lm); i++) {
+    GFile *f = g_list_model_get_item(lm, i);
+    if (f) {
+      char *p = g_file_get_path(f);
+      if (p) paths = g_list_prepend(paths, p);
+    }
+  }
+  g_object_unref(lm);
+  if (paths) add_tracks(w, g_list_reverse(paths), TRUE, TRUE);
+}
+
+void on_add_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+
+  GtkFileDialog *dlg = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dlg, "Open music files");
+  gtk_file_dialog_set_accept_label(dlg, "Add");
+
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "Audio files");
+  /* One shared list with the folder scan (AUDIO_EXTS); patterns are
+   * case-sensitive, so each extension gets a lower- and an upper-case
+   * pattern. */
+  for (int i = 0; AUDIO_EXTS[i]; i++) {
+    gchar *pat = g_strdup_printf("*.%s", AUDIO_EXTS[i]);
+    gtk_file_filter_add_pattern(filter, pat);
+    g_free(pat);
+    gchar *up = g_ascii_strup(AUDIO_EXTS[i], -1);
+    pat = g_strdup_printf("*.%s", up);
+    gtk_file_filter_add_pattern(filter, pat);
+    g_free(pat);
+    g_free(up);
+  }
+  gtk_file_dialog_set_default_filter(dlg, filter);
+
+  gtk_file_dialog_open_multiple(dlg, GTK_WINDOW(w->window), NULL,
+                                on_add_opened, w);
+  g_object_unref(dlg);
+}
+
+void on_add_folder_opened(GObject *obj, GAsyncResult *res,
+                                 gpointer user_data) {
+  AppWin *w = user_data;
+  GError *err = NULL;
+  GFile *dir = gtk_file_dialog_select_folder_finish(
+      GTK_FILE_DIALOG(obj), res, &err);
+  if (gap_debug())
+    g_printerr("[addfolder] select-folder finish: dir=%p err=%s\n",
+               (void *)dir, err ? err->message : "none");
+  if (!dir) {
+    if (err) {
+      char *detail = g_strdup(err->message);
+      g_clear_error(&err);
+      show_alert_on(w->window, "Could not open folder", detail);
+    }
+    return; /* the user cancelled */
+  }
+  char *path = g_file_get_path(dir); /* for the alerts; may be NULL */
+  GList *paths = NULL;
+  gboolean readable = collect_audio_files(dir, &paths);
+  g_object_unref(dir);
+  if (gap_debug())
+    g_printerr("[addfolder] path=%s readable=%d found=%u\n",
+               path ? path : "(null)", readable,
+               g_list_length(paths));
+  if (!path) return;
+  if (!readable) {
+    char *detail = g_strdup_printf("Could not read the contents of\n%s", path);
+    show_alert_on(w->window, "Could not scan folder", detail);
+    g_free(path);
+    return;
+  }
+  if (!paths) {
+    char *list = audio_ext_list();
+    char *detail = g_strdup_printf("No audio files (%s) were found under\n%s",
+                                   list, path);
+    g_free(list);
+    show_alert_on(w->window, "Nothing to add", detail);
+    g_free(path);
+    return;
+  }
+  /* Filename order (natural, digit-aware) so a rip lands in track order. */
+  paths = g_list_sort(paths, natural_path_cmp);
+  add_tracks(w, paths, TRUE, TRUE); /* paths stolen by add_tracks */
+  g_free(path);
+}
+
+void on_add_folder_clicked(GtkButton *b, gpointer user_data) {
+  (void)b;
+  AppWin *w = user_data;
+  GtkFileDialog *dlg = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dlg, "Add folder");
+  gtk_file_dialog_set_accept_label(dlg, "Add");
+  gtk_file_dialog_select_folder(dlg, GTK_WINDOW(w->window), NULL,
+                                on_add_folder_opened, w);
+  g_object_unref(dlg);
+}
+
+gboolean on_drop(GtkDropTarget *target, GValue *value,
+                        double x, double y, gpointer user_data) {
+  (void)target; (void)x; (void)y;
+  AppWin *w = user_data;
+
+  GList *paths = NULL;
+  if (G_VALUE_HOLDS_BOXED(value)) {
+    GdkFileList *fl = g_value_get_boxed(value);
+    GSList *files = gdk_file_list_get_files(fl);
+    for (GSList *s = files; s; s = s->next) {
+      GFile *f = s->data;
+      char *p = g_file_get_path(f);
+      if (p) paths = g_list_prepend(paths, p);
+    }
+    g_slist_free(files);
+  } else if (G_VALUE_HOLDS(value, G_TYPE_VARIANT)) {
+    /* Portable fallback: variant of array-of-file or single file.
+     * A "file" variant is the tuple (oay): object-path + local-only bytes. */
+    GVariant *v = g_value_get_variant(value);
+    if (g_variant_is_of_type(v, G_VARIANT_TYPE("av"))) {
+      for (guint i = 0; i < g_variant_n_children(v); i++) {
+        GVariant *child = g_variant_get_child_value(v, i);
+        if (g_variant_is_of_type(child, G_VARIANT_TYPE("(oay)"))) {
+          const char *op = g_variant_get_string(child, NULL);
+          if (op) {
+            gchar *uri = g_strdup_printf("file%s", op);
+            GFile *f = g_file_new_for_uri(uri);
+            char *p = f ? g_file_get_path(f) : NULL;
+            if (p) paths = g_list_prepend(paths, p);
+            if (f) g_object_unref(f);
+            g_free(uri);
+          }
+        }
+      }
+    } else if (g_variant_is_of_type(v, G_VARIANT_TYPE("(oay)"))) {
+      const char *op = g_variant_get_string(v, NULL);
+      if (op) {
+        gchar *uri = g_strdup_printf("file%s", op);
+        GFile *f = g_file_new_for_uri(uri);
+        char *p = f ? g_file_get_path(f) : NULL;
+        if (p) paths = g_list_prepend(paths, p);
+        if (f) g_object_unref(f);
+        g_free(uri);
+      }
+    }
+  }
+
+  if (paths)
+    add_tracks(w, g_list_reverse(paths), TRUE, TRUE);
+  return TRUE;
+}
+
+gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
+                               guint keycode, GdkModifierType state, gpointer user_data) {
+  (void)ctl; (void)keycode;
+  AppWin *w = user_data;
+  /* Keys typed into the search box belong to the entry: no single-key
+   * shortcut may fire while it has focus. The entry consumes printable
+   * keys before this bubble-phase controller sees them anyway; the guard
+   * makes the invariant explicit and phase-independent. */
+  if (w->search_entry && gtk_widget_has_focus(w->search_entry))
+    return FALSE;
+  switch (keyval) {
+    case GDK_KEY_space: toggle_play_pause(w); return TRUE;
+    case GDK_KEY_n:
+    case GDK_KEY_N: advance(w, 1); return TRUE;
+    case GDK_KEY_p:
+    case GDK_KEY_P: advance(w, -1); return TRUE;
+    case GDK_KEY_r:
+    case GDK_KEY_R: cycle_repeat(w); return TRUE;
+    case GDK_KEY_s:
+    case GDK_KEY_S: toggle_shuffle(w); return TRUE;
+    case GDK_KEY_m:
+    case GDK_KEY_M: toggle_mute(w); return TRUE;
+    case GDK_KEY_l:
+    case GDK_KEY_L: toggle_loudnorm(w); return TRUE;
+    case GDK_KEY_g:
+    case GDK_KEY_G: toggle_group_by_album(w); return TRUE;
+    /* Search / filter (RELEASE_GOALS §2): "/" or Ctrl+F focuses the box. */
+    case GDK_KEY_slash:
+      if (!(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) {
+        gtk_widget_grab_focus(w->search_entry);
+        return TRUE;
+      }
+      return FALSE;
+    case GDK_KEY_f:
+      if (state & GDK_CONTROL_MASK) {
+        gtk_widget_grab_focus(w->search_entry);
+        return TRUE;
+      }
+      return FALSE;
+    case GDK_KEY_Escape:
+      /* Escape anywhere cancels an active filter. While the entry itself
+       * has focus its capture-phase controller clears the query first and
+       * never lets the key reach here. */
+      if (w->filter && w->filter[0]) {
+        gtk_editable_set_text(GTK_EDITABLE(w->search_entry), "");
+        return TRUE;
+      }
+      return FALSE;
+    /* Move tracks (RELEASE_GOALS §3): Ctrl+Shift+Up/Down moves the selected
+     * track one visible slot up or down (see move_selected_track()). */
+    case GDK_KEY_Up:
+    case GDK_KEY_Down:
+      if ((state & GDK_CONTROL_MASK) && (state & GDK_SHIFT_MASK) &&
+          !(state & (GDK_ALT_MASK | GDK_SUPER_MASK))) {
+        move_selected_track(w, keyval == GDK_KEY_Down);
+        return TRUE;
+      }
+      return FALSE; /* plain arrows: the list box navigates rows */
+    default: return FALSE;
+  }
+}
+
+void on_volume_changed(GtkRange *range, gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->player.volume)
+    g_object_set(w->player.volume, "volume", gtk_range_get_value(range), NULL);
+  /* Moving the slider while muted unmutes, and the new slider value becomes
+   * the remembered level (RELEASE_GOALS §1 slider-while-muted semantics):
+   * what the slider shows is always what unmute restores. */
+  if (w->muted) {
+    w->muted = FALSE;
+    if (w->player.volume)
+      g_object_set(w->player.volume, "mute", FALSE, NULL);
+  }
+  update_mute_button(w);
+  mpris_sync(w); /* Volume push */
+}
+
+void apply_css(void) {
+  GtkCssProvider *provider = gtk_css_provider_new();
+  char exe[PATH_MAX] = {0};
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  GList *candidates = NULL;
+  if (n > 0) {
+    exe[n] = 0;
+    char *slash = strrchr(exe, '/');
+    if (slash) *slash = 0;
+    candidates = g_list_prepend(candidates, g_strdup_printf("%s/ui.css", exe));
+  }
+  candidates = g_list_prepend(candidates, g_strdup("ui.css"));
+  candidates = g_list_prepend(candidates, g_strdup("../ui.css"));
+
+  for (GList *l = candidates; l; l = l->next) {
+    if (g_file_test(l->data, G_FILE_TEST_EXISTS)) {
+      gtk_css_provider_load_from_path(provider, l->data);
+      break;
+    }
+  }
+  g_list_free_full(candidates, g_free);
+
+  gtk_style_context_add_provider_for_display(
+      gdk_display_get_default(), GTK_STYLE_PROVIDER(provider),
+      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  g_object_unref(provider);
+}
+
+void on_prev_clicked(GtkButton *b, gpointer u) { (void)b; advance(u, -1); }
+
+void on_play_clicked(GtkButton *b, gpointer u) { (void)b; toggle_play_pause(u); }
+
+void on_next_clicked(GtkButton *b, gpointer u) { (void)b; advance(u, 1); }
+
+gboolean apply_saved_position(gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->window && (w->saved_x || w->saved_y))
+    x11_window_move_to(w->window, w->saved_x, w->saved_y);
+  return G_SOURCE_REMOVE;
+}
+
+gboolean record_resting_position(gpointer user_data) {
+  AppWin *w = user_data;
+  if (!w->window) return G_SOURCE_REMOVE;
+  int cx, cy;
+  if (x11_window_position(w->window, &cx, &cy)) {
+    w->rest_x = cx;
+    w->rest_y = cy;
+    w->rest_set = TRUE;
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void on_window_map(GtkWidget *win, gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->saved_x || w->saved_y)
+    g_timeout_add(200, apply_saved_position, w);
+  g_timeout_add(1200, record_resting_position, w);
+}
+
+void build_window(AppWin *w) {
+  w->window = gtk_application_window_new(w->app);
+  g_signal_connect(w->window, "close-request", G_CALLBACK(on_window_close_request), w);
+  gtk_window_set_title(GTK_WINDOW(w->window), "Cascara");
+  /* Window geometry (RELEASE_GOALS §2): the remembered size wins when sane,
+   * otherwise the stock 820x560; the remembered position lands on map. */
+  int dw = w->saved_w, dh = w->saved_h;
+  if (dw < 400 || dh < 300) { dw = 820; dh = 560; }
+  gtk_window_set_default_size(GTK_WINDOW(w->window), dw, dh);
+  g_signal_connect(w->window, "map", G_CALLBACK(on_window_map), w);
+
+  /* App icon (RELEASE_GOALS §2): the PNG set ships as a GResource; adding its
+   * path to the default icon theme makes the name resolve from the binary. */
+  gtk_icon_theme_add_resource_path(gtk_icon_theme_get_for_display(
+      gtk_widget_get_display(w->window)), "/org/cascara/icons");
+  gtk_window_set_icon_name(GTK_WINDOW(w->window), "cascara");
+
+  /* Now playing: cover tile beside the title/artist labels (RELEASE_GOALS
+   * §2). The tile shows the embedded artwork, or the initial-letter fallback. */
+  w->cover_area = gtk_drawing_area_new();
+  gtk_widget_set_size_request(w->cover_area, COVER_SIZE, COVER_SIZE);
+  gtk_widget_set_valign(w->cover_area, GTK_ALIGN_CENTER);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(w->cover_area),
+                                 on_cover_draw, w, NULL);
+
+  w->title_label = gtk_label_new("No track loaded");
+  gtk_widget_add_css_class(w->title_label, "song-title");
+  gtk_widget_set_halign(w->title_label, GTK_ALIGN_CENTER);
+
+  w->artist_label = gtk_label_new("");
+  gtk_widget_add_css_class(w->artist_label, "song-artist");
+  gtk_widget_set_halign(w->artist_label, GTK_ALIGN_CENTER);
+
+  GtkWidget *label_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_valign(label_col, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(label_col), w->title_label);
+  gtk_box_append(GTK_BOX(label_col), w->artist_label);
+
+  GtkWidget *now_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+  gtk_widget_set_halign(now_row, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(now_row), w->cover_area);
+  gtk_box_append(GTK_BOX(now_row), label_col);
+
+  /* Seek bar */
+  w->pos_adj = GTK_ADJUSTMENT(gtk_adjustment_new(0, 0, 1, 0.5, 5, 0));
+  w->seekbar = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 1, 0.5);
+  gtk_range_set_adjustment(GTK_RANGE(w->seekbar), w->pos_adj);
+  gtk_scale_set_draw_value(GTK_SCALE(w->seekbar), FALSE);
+  gtk_widget_set_hexpand(w->seekbar, TRUE);
+  g_signal_connect(w->pos_adj, "value-changed", G_CALLBACK(on_seek_changed), w);
+
+  w->time_label = gtk_label_new("0:00");
+  gtk_widget_add_css_class(w->time_label, "time-label");
+  w->total_label = gtk_label_new("--:--");
+  gtk_widget_add_css_class(w->total_label, "time-label");
+
+  GtkWidget *seek_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(seek_box), w->time_label);
+  gtk_box_append(GTK_BOX(seek_box), w->seekbar);
+  gtk_box_append(GTK_BOX(seek_box), w->total_label);
+
+  /* Volume (level persists in settings.ini; 0.7 is the built-in default) */
+  w->volume_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 1, 0.01);
+  gtk_adjustment_set_value(gtk_range_get_adjustment(GTK_RANGE(w->volume_scale)), w->volume);
+  gtk_widget_set_size_request(w->volume_scale, 140, -1);
+  g_signal_connect(w->volume_scale, "value-changed", G_CALLBACK(on_volume_changed), w);
+
+  /* Transport */
+  GtkWidget *prev_btn = gtk_button_new();
+  gtk_button_set_icon_name(GTK_BUTTON(prev_btn), "media-skip-backward-symbolic");
+  gtk_widget_add_css_class(prev_btn, "transport");
+  gtk_widget_set_tooltip_text(prev_btn, "Previous (P)");
+  g_signal_connect(prev_btn, "clicked", G_CALLBACK(on_prev_clicked), w);
+
+  w->play_icon = gtk_image_new_from_icon_name("media-playback-start-symbolic");
+  w->play_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->play_button), w->play_icon);
+  gtk_widget_add_css_class(w->play_button, "play-button");
+  gtk_widget_set_tooltip_text(w->play_button, "Play / Pause (Space)");
+  g_signal_connect(w->play_button, "clicked", G_CALLBACK(on_play_clicked), w);
+
+  GtkWidget *next_btn = gtk_button_new();
+  gtk_button_set_icon_name(GTK_BUTTON(next_btn), "media-skip-forward-symbolic");
+  gtk_widget_add_css_class(next_btn, "transport");
+  gtk_widget_set_tooltip_text(next_btn, "Next (N)");
+  g_signal_connect(next_btn, "clicked", G_CALLBACK(on_next_clicked), w);
+
+  /* Repeat cycles off -> all -> one; the image is blank while off. */
+  w->repeat_icon = gtk_image_new_from_icon_name(NULL);
+  w->repeat_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->repeat_button), w->repeat_icon);
+  gtk_widget_add_css_class(w->repeat_button, "transport");
+  g_signal_connect(w->repeat_button, "clicked", G_CALLBACK(on_repeat_clicked), w);
+
+  /* Shuffle is a plain on/off toggle with an active state. */
+  w->shuffle_icon = gtk_image_new_from_icon_name("media-playlist-shuffle-symbolic");
+  w->shuffle_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->shuffle_button), w->shuffle_icon);
+  gtk_widget_add_css_class(w->shuffle_button, "transport");
+  g_signal_connect(w->shuffle_button, "clicked", G_CALLBACK(on_shuffle_clicked), w);
+
+  /* Mute: plain button + icon swapped on state change (repeat/shuffle
+   * pattern), directly next to the volume slider. */
+  w->mute_icon = gtk_image_new_from_icon_name("audio-volume-high-symbolic");
+  w->mute_button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(w->mute_button), w->mute_icon);
+  gtk_widget_add_css_class(w->mute_button, "transport");
+  g_signal_connect(w->mute_button, "clicked", G_CALLBACK(on_mute_clicked), w);
+
+  /* Loudness normalization (RELEASE_GOALS §1): on/off toggle with the
+   * shuffle mode-active pattern; disabled when the rgvolume plugin is not
+   * installed (startup guard). */
+  w->loudnorm_button = gtk_button_new_with_label("Norm");
+  gtk_widget_add_css_class(w->loudnorm_button, "transport");
+  gtk_widget_set_sensitive(w->loudnorm_button, rgvolume_available);
+  gtk_widget_set_tooltip_text(w->loudnorm_button, "Loudness normalization (L)");
+  g_signal_connect(w->loudnorm_button, "clicked", G_CALLBACK(on_loudnorm_clicked), w);
+
+  GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(transport), prev_btn);
+  gtk_box_append(GTK_BOX(transport), w->play_button);
+  gtk_box_append(GTK_BOX(transport), next_btn);
+
+  GtkWidget *controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+  gtk_widget_set_halign(controls, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(controls), transport);
+  gtk_box_append(GTK_BOX(controls), w->repeat_button);
+  gtk_box_append(GTK_BOX(controls), w->shuffle_button);
+  gtk_box_append(GTK_BOX(controls), w->loudnorm_button);
+  gtk_box_append(GTK_BOX(controls), w->volume_scale);
+  gtk_box_append(GTK_BOX(controls), w->mute_button);
+
+  update_mode_buttons(w);
+  update_mute_button(w);
+  update_loudnorm_button(w);
+  /* update_group_button() is *not* called here: the group button and the
+   * playlist header label it writes to are created further down, and calling
+   * it on the half-built window would assert on NULL widgets (and leave the
+   * toolbar showing "off" while a persisted grouping is on). It is called
+   * once the toolbar exists, below. */
+
+  /* Playlist */
+  w->playlist_box = gtk_list_box_new();
+  gtk_list_box_set_selection_mode(GTK_LIST_BOX(w->playlist_box), GTK_SELECTION_SINGLE);
+  g_signal_connect(w->playlist_box, "row-selected", G_CALLBACK(on_row_selected), w);
+  g_signal_connect(w->playlist_box, "row-activated", G_CALLBACK(on_row_activated), w);
+
+  /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the list box accepts
+   * the string payloads from the row drag sources (see the drag-to-reorder
+   * section). A different content type from the window's file-drop target
+   * below, so file drags and track drags never collide on one drop. */
+  GtkDropTarget *reorder_dt =
+      gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+  g_signal_connect(reorder_dt, "enter", G_CALLBACK(on_reorder_motion), w);
+  g_signal_connect(reorder_dt, "motion", G_CALLBACK(on_reorder_motion), w);
+  g_signal_connect(reorder_dt, "leave", G_CALLBACK(on_reorder_leave), w);
+  g_signal_connect(reorder_dt, "drop", G_CALLBACK(on_reorder_drop), w);
+  gtk_widget_add_controller(w->playlist_box, GTK_EVENT_CONTROLLER(reorder_dt));
+
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(scroll, TRUE);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), w->playlist_box);
+
+  w->playlist_header_label = gtk_label_new("Playlist");
+  gtk_widget_set_halign(w->playlist_header_label, GTK_ALIGN_START);
+  gtk_widget_set_hexpand(w->playlist_header_label, TRUE);
+  gtk_label_set_ellipsize(GTK_LABEL(w->playlist_header_label),
+                          PANGO_ELLIPSIZE_END);
+  gtk_widget_add_css_class(w->playlist_header_label, "playlist-header");
+
+  /* Named playlists (RELEASE_GOALS §3 "Named playlists"): the "Playlists"
+   * picker on the header row. The popover's content is rebuilt by
+   * refresh_playlist_menu() — one button per saved playlist plus the
+   * save/rename/delete/new actions. */
+  w->playlist_menu_button = gtk_button_new_with_label("Playlists");
+  gtk_widget_set_tooltip_text(w->playlist_menu_button,
+                              "Saved playlists: load, save, rename, delete");
+  gtk_widget_set_valign(w->playlist_menu_button, GTK_ALIGN_CENTER);
+  /* The picker is a small transient dialog window, not a popover: a popover
+   * anchored mid-window is height-capped to the space below the anchor (measured
+   * ~220px here), and the scrolled list — the only shrinkable child — collapses
+   * to a sliver with its rows clipped. A dialog window sizes to its content
+   * with no space cap. */
+  w->playlist_popover = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(w->playlist_popover), "Playlists");
+  gtk_window_set_resizable(GTK_WINDOW(w->playlist_popover), FALSE);
+  gtk_window_set_transient_for(GTK_WINDOW(w->playlist_popover),
+                               GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(w->playlist_popover), TRUE);
+  g_signal_connect(w->playlist_popover, "close-request",
+                   G_CALLBACK(on_playlist_dialog_close_request), NULL);
+  g_signal_connect(w->playlist_menu_button, "clicked",
+                   G_CALLBACK(on_playlist_picker_clicked), w);
+
+  GtkWidget *header_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(header_row, GTK_ALIGN_FILL);
+  gtk_box_append(GTK_BOX(header_row), w->playlist_header_label);
+  gtk_box_append(GTK_BOX(header_row), w->playlist_menu_button);
+
+  /* Search / filter (RELEASE_GOALS §2): a live filter on its own row above
+   * the playlist. The entry's secondary icon doubles as the clear button;
+   * a capture-phase key controller on the entry lets Escape clear the
+   * query (and then leave the box) before the entry sees the key. */
+  w->search_entry = gtk_entry_new();
+  gtk_widget_set_hexpand(w->search_entry, TRUE);
+  gtk_entry_set_placeholder_text(GTK_ENTRY(w->search_entry),
+                                 "Search title, artist, album\342\200\246"); /* … */
+  gtk_entry_set_icon_from_icon_name(GTK_ENTRY(w->search_entry),
+                                    GTK_ENTRY_ICON_PRIMARY, "edit-find-symbolic");
+  gtk_entry_set_icon_from_icon_name(GTK_ENTRY(w->search_entry),
+                                    GTK_ENTRY_ICON_SECONDARY, "edit-clear-symbolic");
+  gtk_entry_set_icon_activatable(GTK_ENTRY(w->search_entry),
+                                 GTK_ENTRY_ICON_SECONDARY, TRUE);
+  gtk_entry_set_icon_tooltip_text(GTK_ENTRY(w->search_entry),
+                                  GTK_ENTRY_ICON_SECONDARY, "Clear filter");
+  gtk_widget_set_tooltip_text(w->search_entry,
+                              "Filter the playlist (/ or Ctrl+F, Esc clears)");
+  g_signal_connect(w->search_entry, "changed", G_CALLBACK(on_search_changed), w);
+  g_signal_connect(w->search_entry, "icon-press",
+                   G_CALLBACK(on_search_icon_press), w);
+  g_signal_connect(w->search_entry, "activate", G_CALLBACK(on_search_activate), w);
+  GtkEventController *search_keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(search_keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(search_keys, "key-pressed", G_CALLBACK(on_search_key_pressed), w);
+  gtk_widget_add_controller(w->search_entry, search_keys);
+
+  w->search_count_label = gtk_label_new("");
+  gtk_widget_add_css_class(w->search_count_label, "search-count");
+  gtk_widget_set_valign(w->search_count_label, GTK_ALIGN_CENTER);
+
+  GtkWidget *search_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_box_append(GTK_BOX(search_row), w->search_entry);
+  gtk_box_append(GTK_BOX(search_row), w->search_count_label);
+
+  /* Column header bar (RELEASE_GOALS §2 "Column headers + sortable
+   * playlist"): one flat, clickable button per sortable column, fixed above
+   * the list — the overlay scrollbar floats over the rows instead of taking
+   * layout space, so the header stays aligned with them. Same margins and
+   * same fixed column widths as the rows (no horizontal button padding, see
+   * ui.css) keep header and columns in line; the title column expands like
+   * the row titles do. Click sorts ascending, again descending, a third
+   * click clears; the active column shows an arrow and the accent colour. */
+  GtkWidget *col_headers = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_widget_set_halign(col_headers, GTK_ALIGN_FILL);
+  gtk_widget_set_margin_start(col_headers, 12);
+  gtk_widget_set_margin_end(col_headers, 12);
+  gtk_widget_add_css_class(col_headers, "column-headers");
+  static const SortColumn header_cols[] = {SORT_TITLE, SORT_ARTIST,
+                                           SORT_ALBUM, SORT_LENGTH};
+  for (int h = 0; h < 4; h++) {
+    SortColumn col = header_cols[h];
+    GtkWidget *btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "column-header");
+    gtk_widget_set_halign(btn, GTK_ALIGN_FILL);
+    gtk_widget_set_hexpand(btn, col == SORT_TITLE);
+    char *tip = g_strdup_printf("Sort by %s — click: ascending, "
+                                "descending, off", sort_column_name(col));
+    gtk_widget_set_tooltip_text(btn, tip);
+    g_free(tip);
+    GtkWidget *lbl = gtk_label_new(sort_column_name(col));
+    gtk_label_set_xalign(GTK_LABEL(lbl), col == SORT_LENGTH ? 1.0 : 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    if (col == SORT_TITLE) {
+      gtk_widget_set_hexpand(lbl, TRUE);
+    } else if (col == SORT_ARTIST) {
+      gtk_label_set_width_chars(GTK_LABEL(lbl), ARTIST_COLUMN_CHARS);
+      gtk_label_set_max_width_chars(GTK_LABEL(lbl), ARTIST_COLUMN_CHARS);
+    } else if (col == SORT_ALBUM) {
+      gtk_label_set_width_chars(GTK_LABEL(lbl), ALBUM_COLUMN_CHARS);
+      gtk_label_set_max_width_chars(GTK_LABEL(lbl), ALBUM_COLUMN_CHARS);
+    } else {
+      gtk_label_set_width_chars(GTK_LABEL(lbl), DURATION_COLUMN_CHARS);
+    }
+    gtk_button_set_child(GTK_BUTTON(btn), lbl);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_sort_clicked), w);
+    w->sort_header_button[col] = btn;
+    w->sort_header_label[col] = lbl;
+    gtk_box_append(GTK_BOX(col_headers), btn);
+  }
+  update_sort_headers(w);
+
+  GtkWidget *add_btn = gtk_button_new_with_label("Add files\342\200\246"); /* … */
+  g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_clicked), w);
+  /* Add folder (RELEASE_GOALS §3): recursive scan of a whole directory. */
+  GtkWidget *add_folder_btn =
+      gtk_button_new_with_label("Add folder\342\200\246"); /* … */
+  gtk_widget_set_tooltip_text(add_folder_btn,
+                              "Recursively add a folder's audio files, "
+                              "sorted by filename");
+  g_signal_connect(add_folder_btn, "clicked",
+                   G_CALLBACK(on_add_folder_clicked), w);
+  GtkWidget *remove_btn = gtk_button_new_with_label("Remove");
+  g_signal_connect(remove_btn, "clicked", G_CALLBACK(on_remove_clicked), w);
+  GtkWidget *clear_btn = gtk_button_new_with_label("Clear");
+  g_signal_connect(clear_btn, "clicked", G_CALLBACK(on_clear_clicked), w);
+
+  /* Album grouping is a view option rather than a list action, so a spacer
+   * pushes it to the right edge of the toolbar. */
+  w->group_button = gtk_button_new_with_label("Group by album");
+  gtk_widget_add_css_class(w->group_button, "transport");
+  g_signal_connect(w->group_button, "clicked", G_CALLBACK(on_group_clicked), w);
+
+  GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_hexpand(spacer, TRUE);
+
+  GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(toolbar), add_btn);
+  gtk_box_append(GTK_BOX(toolbar), add_folder_btn);
+  gtk_box_append(GTK_BOX(toolbar), remove_btn);
+  gtk_box_append(GTK_BOX(toolbar), clear_btn);
+  gtk_box_append(GTK_BOX(toolbar), spacer);
+  gtk_box_append(GTK_BOX(toolbar), w->group_button);
+
+  /* Now that both widgets exist, sync the toggle to the persisted state. */
+  update_group_button(w);
+
+  /* Assemble */
+  GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+  gtk_widget_set_margin_top(main_box, 16);
+  gtk_widget_set_margin_bottom(main_box, 16);
+  gtk_widget_set_margin_start(main_box, 20);
+  gtk_widget_set_margin_end(main_box, 20);
+
+  gtk_box_append(GTK_BOX(main_box), now_row);
+  gtk_box_append(GTK_BOX(main_box), seek_box);
+  gtk_box_append(GTK_BOX(main_box), controls);
+  gtk_box_append(GTK_BOX(main_box), toolbar);
+  gtk_box_append(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+  gtk_box_append(GTK_BOX(main_box), header_row);
+  gtk_box_append(GTK_BOX(main_box), search_row);
+  gtk_box_append(GTK_BOX(main_box), col_headers);
+  gtk_box_append(GTK_BOX(main_box), scroll);
+
+  /* Error toast (RELEASE_GOALS section 5, "Error surfacing"): the main box
+   * lives inside an overlay so the revealer can pin itself to the bottom
+   * without displacing anything. */
+  GtkOverlay *overlay = GTK_OVERLAY(gtk_overlay_new());
+  gtk_overlay_set_child(overlay, main_box);
+  w->toast_revealer = gtk_revealer_new();
+  gtk_revealer_set_transition_duration(GTK_REVEALER(w->toast_revealer), 180);
+  w->toast_label = gtk_label_new(NULL);
+  gtk_widget_add_css_class(w->toast_label, "toast");
+  gtk_label_set_wrap(GTK_LABEL(w->toast_label), TRUE);
+  gtk_widget_set_size_request(w->toast_label, 480, -1);
+  gtk_revealer_set_child(GTK_REVEALER(w->toast_revealer), w->toast_label);
+  gtk_widget_set_halign(w->toast_revealer, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(w->toast_revealer, GTK_ALIGN_END);
+  gtk_widget_set_margin_bottom(w->toast_revealer, 28);
+  gtk_overlay_add_overlay(overlay, w->toast_revealer);
+  gtk_window_set_child(GTK_WINDOW(w->window), GTK_WIDGET(overlay));
+
+  /* Drag & drop */
+  GType file_list_type = g_type_from_name("GdkFileList");
+  if (file_list_type == G_TYPE_INVALID)
+    file_list_type = GDK_TYPE_FILE_LIST;
+  GtkDropTarget *dt = gtk_drop_target_new(file_list_type, GDK_ACTION_COPY);
+  g_signal_connect(dt, "drop", G_CALLBACK(on_drop), w);
+  gtk_widget_add_controller(main_box, GTK_EVENT_CONTROLLER(dt));
+
+  /* Keyboard */
+  GtkEventController *keys = gtk_event_controller_key_new();
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), w);
+  gtk_widget_add_controller(w->window, keys);
+
+  apply_css();
+
+  w->tick_id = g_timeout_add(250, on_tick, w);
+  update_now_playing(w);
+}

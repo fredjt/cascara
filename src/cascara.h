@@ -1,0 +1,414 @@
+#ifndef CASCARA_H
+#define CASCARA_H
+
+// Cascara — a feature-rich GTK4 music player for Linux.
+//
+// UI:      GTK 4 (C)
+// Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! [rgvolume !] volume ! autoaudiosink"
+//          (rgvolume = optional per-track loudness normalization, RELEASE_GOALS §1)
+// Tags:    built-in ID3v2 / Vorbis-comment readers + FLAC/WAV duration (metadata.cpp, C++)
+
+#include <gtk/gtk.h>
+#include <glib.h>
+#include <gio/gio.h>
+#include <gst/gst.h>
+
+/* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
+ * inert on Wayland-only builds, where client-set positions are impossible. */
+#if defined(GDK_WINDOWING_X11)
+#include <gdk/x11/gdkx.h>
+#endif
+
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <limits.h>
+#include <stdatomic.h>
+#include <math.h>
+
+/* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
+ * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
+#include "meta_c.h"
+#include "mpris.h"
+
+#ifndef G_FUNC
+#define G_FUNC(f) ((void (*)(void))(f))
+#endif
+
+#include "mpris.h"
+#include "meta_c.h"
+
+/* Shared macros hoisted from the moved sections. */
+#define PREWARM_MARGIN 5.0
+#define SEEK_DEADBAND_S   1.5  /* slider moves <= this are not user seeks */
+#define SEEK_TOLERANCE_S  1.0  /* "at target": query this close to target */
+#define SEEK_STABLE_POLLS 2    /* consecutive matching polls to confirm */
+#define SEEK_DEADLINE_MS  2000 /* accept the query result after this long */
+#define ALBUM_COLUMN_CHARS 22
+#define ARTIST_COLUMN_CHARS 20
+#define DURATION_COLUMN_CHARS 8 /* fits "12:34:56"; tabular numerals keep it steady */
+#define COVER_SIZE 96 /* tile edge in px */
+#define SESSION_SAVE_MS 10000
+
+/* Shared types (typedef blocks hoisted from main.c, dependency-ordered). */
+typedef enum { PL_STOPPED, PL_PLAYING, PL_PAUSED } PlayerState;
+
+/* Repeat mode. Enum order matches MPRIS LoopStatus (None/Track/Playlist)
+ * so the D-Bus layer later maps with a one-line switch: off -> None,
+ * all -> Playlist, one -> Track. */
+typedef enum { REPEAT_OFF = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 } RepeatMode;
+
+/* Opt-in inter-track gap logging for the RELEASE_GOALS §1 validation plan:
+ * CASCARA_GAP_DEBUG=1 prints, for every auto-advance, when EOS was handled and
+ * when the first buffer of the next track passed the volume element, plus how
+ * long the prewarm (if any) took. Wall-clock deltas only — they include the
+ * audio-server stream restart, which is the honest user-perceived number. */
+
+/* Time the audio: when the first buffer of a track passes `vol` and when the
+ * last one leaves it. The last sample's wall time is the reference point for
+ * the gap to the next track. */
+typedef struct {
+  _Atomic gint64 first_us; /* wall µs of first buffer, -1 until seen */
+  _Atomic gint64 last_end_us; /* wall µs the current track's audio ends */
+} AudioTrace;
+
+typedef struct {
+  GstElement *pipeline;   /* owned */
+  GstElement *src;        /* borrowed from pipeline */
+  GstElement *volume;     /* borrowed from pipeline */
+  GstBus *bus;            /* owned, NULL when stopped */
+  PlayerState state;
+  guint watch_id;         /* GSource id of the bus watch (0 = none) */
+
+  /* Gapless prewarm (RELEASE_GOALS §1): while a track plays, the next track's
+   * pipeline is built and pre-rolled to PAUSED in a worker thread. At EOS the
+   * main loop claims it and flips it to PLAYING, instead of tearing everything
+   * down and cold-rebuilding (~400 ms: 250 ms tick wait + probe + decoder +
+   * fresh audio-server stream; measured 2026-12 on this machine).
+   *
+   * Ownership: the worker holds one ref on its pipeline for its whole life and
+   * publishes that single ref into prewarm_pipe when preroll succeeded (the
+   * main loop takes it over with atomic_exchange, and may unref it to cancel).
+   * A generation counter cancels stale work: the worker re-checks it before
+   * publishing and frees its own pipeline if a newer request replaced it.
+   * player_destroy() bumps the generation and waits (bounded) for the worker. */
+  _Atomic int prewarm_gen;
+  _Atomic int prewarm_active;          /* worker running right now */
+  _Atomic(GstElement *) prewarm_pipe;  /* one ref, NULL when none ready */
+  guint prewarm_index;                 /* track index of the ready pipeline */
+  _Atomic gint64 prewarm_start_us;     /* worker start, for gap_debug timing */
+} Player;
+
+typedef struct {
+  char *path;     /* owned */
+  char *title;    /* owned, may be empty */
+  char *artist;   /* owned, may be empty */
+  char *album;        /* owned, may be empty (RELEASE_GOALS §2) */
+  char *album_artist; /* owned, may be empty */
+  char *date;         /* owned, may be empty */
+  int track;      /* track number, 0 when unknown */
+  int disc;       /* disc number, 0 when unknown */
+  double duration;/* seconds, -1 if unknown */
+} Track;
+
+typedef enum { SORT_NONE = 0, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_LENGTH } SortColumn;
+
+typedef struct {
+  GtkApplication *app;
+  Player player;
+
+  GList *tracks;              /* list of Track* (owned) */
+  guint current;              /* index into tracks, or G_MAXUINT */
+
+  GtkWidget *window;
+  int saved_w, saved_h;    /* restored window size (RELEASE_GOALS §2), 0 = unset */
+  int saved_x, saved_y;    /* restored window position (X11), 0,0 = unset */
+  gboolean saved_set;      /* a position was actually loaded from settings */
+  int rest_x, rest_y;      /* where the window sat ~1.2s after map */
+  gboolean rest_set;       /* rest_x/rest_y captured (drift guard below) */
+  GtkWidget *toast_revealer; /* bottom-overlay error toast (RELEASE_GOALS section 5) */
+  GtkWidget *toast_label;
+  guint toast_hide_timer;    /* pending auto-dismiss; 0 = none */
+  GtkWidget *cover_area;      /* album-art tile next to the now-playing labels */
+  GdkPixbuf *cover_pixbuf;    /* owned; NULL -> initial-letter fallback tile */
+  char *cover_for_path;       /* path cover_pixbuf was loaded for (change cache) */
+  gunichar cover_letter;      /* first char of the track for the fallback tile */
+  GtkWidget *title_label;
+  GtkWidget *artist_label;
+  GtkWidget *time_label;
+  GtkWidget *total_label;
+  GtkWidget *seekbar;
+  GtkAdjustment *pos_adj;
+  GtkWidget *volume_scale;
+  GtkWidget *mute_button;
+  GtkWidget *mute_icon;      /* image inside mute_button */
+  GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */
+  GtkWidget *group_button;    /* "group by album" view toggle (RELEASE_GOALS §2) */
+  GtkWidget *play_button;
+  GtkWidget *play_icon;       /* image inside play_button */
+  GtkWidget *repeat_button;
+  GtkWidget *repeat_icon;
+  GtkWidget *shuffle_button;
+  GtkWidget *shuffle_icon;
+  GtkWidget *playlist_box;    /* GtkListBox */
+  GtkWidget *playlist_header_label; /* "Playlist" / "Playlist — grouped by album" */
+  GtkWidget *search_entry;    /* live playlist filter (RELEASE_GOALS §2) */
+  GtkWidget *search_count_label; /* "N of M" / "no matches" while filtering */
+  char *filter;               /* lowercased query; NULL/empty = no filtering */
+
+  /* Named playlists (RELEASE_GOALS §3 "Named playlists"): the playlist this
+   * session is bound to, or NULL when the live list is scratch (session
+   * only). While bound, every save_session() also refreshes that playlist's
+   * group in playlists.ini, so adds, removes, reorders and the play position
+   * all persist into the named playlist itself. */
+  char *playlist_name;
+  GtkWidget *playlist_menu_button; /* "Playlists" picker on the header row */
+  GtkWidget *playlist_popover;     /* dialog window, rebuilt by refresh_playlist_menu() */
+
+  /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the row currently
+   * showing the insertion line, and which side the dragged track would
+   * land on. Cleared on drag leave, drop, drag-end and drag-cancel. */
+  GtkWidget *reorder_line_row; /* not owned; NULL when no line is shown */
+  gboolean reorder_line_after; /* TRUE = line below the row, FALSE = above */
+
+  RepeatMode repeat_mode;     /* off / all / one */
+  gboolean shuffle;           /* separate axis from repeat (MPRIS ShuffleStatus) */
+  gboolean muted;             /* mute toggle (RELEASE_GOALS §1): the volume
+                               * element carries the real level, so unmuting
+                               * restores it with no extra bookkeeping */
+  gboolean loudnorm;          /* loudness normalization (RELEASE_GOALS §1):
+                               * optional per-track rgvolume in the pipeline;
+                               * persisted, off by default */
+  double volume;              /* user's volume level, persisted in settings */
+  guint *queue;               /* play-order permutation of track indices (owned) */
+  guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
+  gboolean queue_dirty;       /* set on add/remove/clear or shuffle toggle */
+
+  /* Album grouping view (RELEASE_GOALS §2). Presentation-only: `tracks` stays
+   * the canonical order and playback keeps working over it, so toggling the
+   * view never changes what plays next. `groups` is the view model, rebuilt
+   * whenever the playlist or the toggle changes (see rebuild_playlist_rows). */
+  gboolean group_by_album;
+  GArray *groups;             /* owned; album groups of the current view */
+
+  /* Column sort (RELEASE_GOALS §2 "Column headers + sortable playlist").
+   * Presentation-only like grouping and filtering: `tracks` stays the
+   * canonical order and playback keeps working over it, so sorting can
+   * never change what plays next; clearing the sort restores the add order
+   * exactly. The header bar widgets are indexed by SortColumn and created
+   * in build_window(). */
+  SortColumn sort_col;
+  gboolean sort_desc;         /* only meaningful while sort_col != SORT_NONE */
+  GtkWidget *sort_header_button[SORT_LENGTH + 1];
+  GtkWidget *sort_header_label[SORT_LENGTH + 1];
+
+  guint tick_id;
+
+  /* Seek accuracy feedback (RELEASE_GOALS §1): optimistic slider gated by
+   * `seeking` + poll-to-confirm. While a user seek is in flight the tick
+   * suppresses its slider/label overwrite and shows a "seeking…" state;
+   * confirmation polls player_position() until it settles near the target
+   * (bus messages don't arrive per-seek — measured — so they are not used),
+   * then the slider snaps to the real queried position. `seek_gen` is bumped
+   * on track change/stop so a late confirmation is discarded. */
+  struct {
+    gboolean active;
+    double target;  /* where the user wants to land (drag moves it) */
+    double issued;  /* last target actually sent to the pipeline */
+    int stable;     /* consecutive polls within tolerance of target */
+    gint64 deadline;/* monotonic ms; after this accept the query result */
+    guint gen;      /* seek_gen when the seek started */
+  } seeking;
+  guint seek_gen;
+
+  /* Session resume (RELEASE_GOALS §3 playlist persistence): position to
+   * resume at once the restored playlist's current track is loaded. Set by
+   * restore_session(); the first tick whose position query succeeds (the
+   * preroll finished) issues the seek and clears it. < 0 = no resume. */
+  double resume_pos;
+
+  /* MPRIS 2 export handle (RELEASE_GOALS §4). NULL when there is no session
+   * bus or the bus name is taken; every export call tolerates NULL, so the
+   * UI code never checks it. */
+  Mpris *mpris;
+} AppWin;
+
+typedef struct {
+  AppWin *w;
+  char *path;
+  int gen;
+  gboolean loudnorm; /* snapshot of the toggle at request time */
+} PrewarmJob;
+
+typedef struct {
+  gboolean header;  /* album header row instead of a track row */
+  guint track;      /* index into w->tracks (unused when header) */
+  guint group;      /* index into w->groups */
+  GtkWidget *artist; /* the row's artist label; hidden while the view is grouped */
+  GtkWidget *album; /* the row's album label; hidden while the view is grouped */
+} RowRef;
+
+typedef struct {
+  char *key;   /* normalized grouping key (album artist + album title) */
+  char *album; /* album title; NULL for the synthetic "(no album)" group */
+  char *artist;/* album artist when tagged, else the first track artist */
+  gboolean artist_is_album_artist; /* upgrade rule, see compute_view() */
+  char *date;  /* first non-empty date in the group; NULL when there is none */
+  GArray *entries; /* GroupEntry, sorted into display order */
+} AlbumGroup;
+
+typedef struct {
+  guint index;
+  int disc;
+  int track;
+  int pos; /* -1 while no column sort is active */
+} GroupEntry;
+
+typedef struct {
+  guint index;
+  char *key; /* owned; NULL for the length column */
+  double num;
+} SortKey;
+
+typedef enum { PROMPT_SAVE_AS, PROMPT_RENAME, PROMPT_NEW } NamePromptMode;
+
+typedef struct {
+  AppWin *w;
+  NamePromptMode mode;
+  char *initial; /* pre-filled text (rename), or "" */
+} NamePrompt;
+
+typedef struct {
+  AppWin *w;
+  char *name;
+} PickJob;
+
+typedef struct {
+  AppWin *w;
+  char *name;
+} DeleteJob;
+
+
+/* Shared state (was the 'Window / app state' section of main.c). */
+/* Window / app state                                                  */
+/* ------------------------------------------------------------------ */
+
+
+/* Sortable playlist columns (RELEASE_GOALS §2 "Column headers + sortable
+ * playlist"). SORT_NONE is the natural order: insertion order in the flat
+ * view, disc/track order inside album groups when the view is grouped. */
+
+extern const char *TRACK_CSS_CURRENT;
+
+void seek_cancel(AppWin *w);
+
+/* ------------------------------------------------------------------ */
+
+/* Forward declarations shared across modules. */
+void auto_advance(AppWin *w);
+void silent_reflip_schedule(AppWin *w);
+void save_session(AppWin *w);
+void restore_session(AppWin *w);
+void free_track(gpointer p);
+void clear_live_playlist(AppWin *w);
+void update_playlist_header(AppWin *w);
+void refresh_playlist_menu(AppWin *w);
+GKeyFile *playlists_load(void);
+void playlists_store(GKeyFile *kf);
+void player_watch_bus(gpointer w, Player *p);
+int pick_next(AppWin *w);
+void update_now_playing(AppWin *w);
+gboolean reorder_draggable(AppWin *w);
+void reorder_flag_trace(AppWin *w, const char *where);
+void attach_drag_source(GtkWidget *row, AppWin *w, const char *path);
+void invalidate_queue(AppWin *w);
+void mpris_sync(AppWin *w);
+void invalidate_queue(AppWin *w);
+int pick_next(AppWin *w);
+gboolean gap_prewarm_ready(AppWin *w);
+gboolean on_window_close_request(GtkWidget *win, gpointer user_data);
+
+/* Cross-module functions. */
+gboolean gap_debug(void);
+void trace_reset(AudioTrace *t);
+void player_detach_bus(Player *p);
+void player_destroy(Player *p);
+void fmt_time(double seconds, char *out, size_t n);
+char *file_stem(const char *path);
+void show_alert_on(GtkWidget *parent, const char *message, char *detail );
+void show_alert(AppWin *w, const char *message, char *detail );
+void show_toast(AppWin *w, const char *message);
+void player_watch_bus(gpointer w, Player *p);
+void player_attach(AppWin *w, GstElement *pipe, AudioTrace *trace);
+void prewarm_start(AppWin *w);
+GstElement *gap_claim_prewarm(AppWin *w, guint index);
+gboolean gap_prewarm_ready(AppWin *w);
+void player_load(AppWin *w, const char *path);
+void player_play(AppWin *w);
+void player_pause(AppWin *w);
+void player_seek(AppWin *w, double seconds);
+double player_position(AppWin *w);
+double player_duration(AppWin *w);
+void seek_cancel(AppWin *w);
+void seek_begin(AppWin *w, double target);
+void seek_poll(AppWin *w);
+RowRef *row_ref(GtkWidget *row);
+void attach_row_ref(GtkWidget *row, gboolean header, guint track, guint group, GtkWidget *artist, GtkWidget *album);
+void select_current_row(AppWin *w);
+gboolean track_matches_filter(const Track *t, const char *needle_lc);
+void update_search_count(AppWin *w);
+const char *sort_column_name(SortColumn c);
+const char *sort_column_ini(SortColumn c);
+SortColumn parse_sort_column(const char *name);
+void update_sort_headers(AppWin *w);
+void rebuild_playlist_rows(AppWin *w);
+void refresh_playlist_marks(AppWin *w);
+void reorder_flag_trace(AppWin *w, const char *where);
+GdkDragAction on_reorder_motion(GtkDropTarget *target, double x, double y, gpointer user_data);
+void on_reorder_leave(GtkDropTarget *target, gpointer user_data);
+gboolean on_reorder_drop(GtkDropTarget *target, GValue *value, double x, double y, gpointer user_data);
+void move_selected_track(AppWin *w, gboolean down);
+void update_now_playing(AppWin *w);
+void add_tracks(AppWin *w, GList *paths , gboolean play_first, gboolean announce_dupes  );
+void select_and_play(AppWin *w, guint index);
+void advance(AppWin *w, int delta);
+void auto_advance(AppWin *w);
+void toggle_play_pause(AppWin *w);
+char *settings_path(void);
+void settings_load(AppWin *w);
+void settings_save(AppWin *w);
+void save_session(AppWin *w);
+void restore_session(AppWin *w);
+void init_named_playlists(AppWin *w);
+void refresh_playlist_menu(AppWin *w);
+gboolean on_playlist_dialog_close_request(GtkWidget *win, gpointer u);
+void on_playlist_picker_clicked(GtkButton *btn, gpointer user_data);
+void invalidate_queue(AppWin *w);
+int pick_next(AppWin *w);
+void update_mode_buttons(AppWin *w);
+void cycle_repeat(AppWin *w);
+void toggle_shuffle(AppWin *w);
+void update_group_button(AppWin *w);
+void toggle_group_by_album(AppWin *w);
+void update_mute_button(AppWin *w);
+void toggle_mute(AppWin *w);
+void update_loudnorm_button(AppWin *w);
+void toggle_loudnorm(AppWin *w);
+gboolean on_tick(gpointer user_data);
+void free_track(gpointer p);
+void clear_live_playlist(AppWin *w);
+void on_volume_changed(GtkRange *range, gpointer user_data);
+void build_window(AppWin *w);
+extern gboolean sort_cmp_desc;
+
+/* Cross-module file-scope variables (defined once, in their module). */
+extern AudioTrace trace_cur;
+extern gboolean rgvolume_available;
+extern gint64 session_last_save_us;
+extern gboolean session_saving_paused;
+extern int reorder_debug_on;
+extern const char ROW_REF_KEY[];
+extern const char *AUDIO_EXTS[];
+
+#endif /* CASCARA_H */

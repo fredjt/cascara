@@ -33,6 +33,9 @@ add_custom_command(
 
 add_executable(cascara
   src/main.c
+  src/player.c
+  src/playlist.c
+  src/ui.c
   src/mpris.c
   src/metadata.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
