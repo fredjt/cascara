@@ -1,0 +1,12 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: cascara
+Upstream-Contact: fredjt <fredjt@users.noreply.github.com>
+Source: https://github.com/fredjt/cascara
+
+Files: *
+Copyright: 2026 fredjt
+License: FIXME-no-license-declared
+ The upstream repository does not declare a license yet (no LICENSE file,
+ nothing in the README). The packaging is in place so that a .deb builds
+ and installs; once a license is chosen, add the full text under this
+ paragraph before the package is distributed anywhere public.

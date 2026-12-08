@@ -1,0 +1,7 @@
+cascara (0.1.0-1) unstable; urgency=medium
+
+  * Initial Debian packaging (RELEASE_GOALS 9 "Packaging"): a .deb built
+    by dpkg-buildpackage locally and by the CI package job, uploaded as
+    an artifact and smoke-tested after install.
+
+ -- fredjt <fredjt@users.noreply.github.com>  Tue, 08 Dec 2026 02:06:48 -0500

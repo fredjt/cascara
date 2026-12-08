@@ -73,6 +73,27 @@ cmake --build build -j
 
 The stylesheet `ui.css` is copied next to the binary and loaded at startup.
 
+### Package a .deb
+
+The `debian/` directory carries standard debhelper packaging (cmake
+buildsystem), so any Debian-based machine can produce an installable
+package:
+
+```sh
+sudo apt-get install devscripts debhelper fakeroot cmake ninja-build \
+  libgtkmm-4.0-dev libgstreamer1.0-dev libglib2.0-dev libx11-dev
+dpkg-buildpackage -us -uc -b     # .deb lands in the parent directory
+sudo apt-get install ../cascara_*_amd64.deb
+```
+
+The CI `package` job runs the same build on every push and uploads the
+`.deb` (plus its `.changes`/`.buildinfo`) as the `cascara-deb` artifact,
+then installs it and smoke-runs it headless, so the published artifact is
+always tested, not just built. Runtime dependencies come from
+`dh_shlibdeps` against the linked libraries; the GStreamer decoder plugins
+are declared explicitly, with `gstreamer1.0-libav` a Recommend so minimal
+systems can still install.
+
 ## Code style
 
 The app is split into small C translation units around one shared header,

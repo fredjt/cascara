@@ -4,6 +4,13 @@ build-ninja/
 *.o
 *.a
 
+# Debian package build output (dpkg-buildpackage lands these beside the
+# tree; the CI package job collects them into dist/ for the artifact).
+dist/
+*.deb
+*.buildinfo
+*.changes
+
 # Test fixtures and harnesses are committed (RELEASE_GOALS §5 "Test suite"):
 # CI runs ctest against them, so they must be in the tree. The make_*.py
 # scripts beside them remain the provenance record.

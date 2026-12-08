@@ -1,0 +1,34 @@
+Source: cascara
+Section: sound
+Priority: optional
+Maintainer: fredjt <fredjt@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               cmake,
+               ninja-build,
+               pkg-config,
+               libgtkmm-4.0-dev,
+               libgstreamer1.0-dev,
+               libglib2.0-dev,
+               libx11-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Vcs-Git: https://github.com/fredjt/cascara.git
+Vcs-Browser: https://github.com/fredjt/cascara
+
+Package: cascara
+Architecture: any
+# shlibs:Depends is filled by dh_shlibdeps from the linked libraries, so the
+# GTK/GStreamer/glib soname versions always match the build machine. The
+# plugin packages are declared by hand because nothing links them directly:
+# playback of each format needs its decoder element at runtime. libav is a
+# recommend, not a hard dependency, so minimal systems still install (the
+# optional-dependency goal, RELEASE_GOALS 11).
+Depends: ${shlibs:Depends}, ${misc:Depends},
+         gstreamer1.0-plugins-base,
+         gstreamer1.0-plugins-good
+Recommends: gstreamer1.0-plugins-bad, gstreamer1.0-libav
+Description: play and organize a local music collection
+ Cascara is a GTK4 music player for a local library: gapless playback,
+ named playlists, drag-and-drop reordering, grouped and sorted views,
+ cover art display, tag editing, a search filter, session restore and
+ MPRIS2/media-key support.

@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+
+# debhelper's cmake buildsystem: configure, build, cmake --install into
+# debian/cascara, then the dh sequence fixes up the tree. CMakeLists.txt
+# already defaults to Release when CMAKE_BUILD_TYPE is unset, but the
+# package should not depend on that default.
+%:
+	dh $@ --buildsystem=cmake
+
+override_dh_auto_configure:
+	dh_auto_configure -- -DCMAKE_BUILD_TYPE=Release

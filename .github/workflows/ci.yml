@@ -74,3 +74,50 @@ jobs:
           # 124 = timeout killed a healthy app; anything else (incl. a
           # sanitizer abort, 134) fails the step.
           timeout 8 ./build/cascara || [ $? -eq 124 ]
+
+  # Packaging (RELEASE_GOALS 9): build the .deb with dpkg-buildpackage and
+  # upload it as an artifact. The produced package is then installed and
+  # smoke-run headless, so a green job means the artifact works, not just
+  # that it exists.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            devscripts debhelper fakeroot dpkg-dev xvfb \
+            cmake ninja-build pkg-config \
+            libgtkmm-4.0-dev \
+            libgstreamer1.0-dev libglib2.0-dev libx11-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+      - name: Build package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist
+          mv ../cascara_*.deb ../cascara_*.changes ../cascara_*.buildinfo dist/
+
+      - name: Inspect package
+        run: |
+          dpkg-deb --info dist/cascara_*.deb
+          dpkg-deb --contents dist/cascara_*.deb
+
+      - name: Install and smoke-test
+        env:
+          DISPLAY: ":99"
+          GDK_BACKEND: x11
+        run: |
+          sudo apt-get install -y ./dist/cascara_*.deb
+          Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
+          sleep 1
+          # 124 = timeout killed a healthy app (the window stays open).
+          timeout 8 cascara || [ $? -eq 124 ]
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cascara-deb
+          path: dist/
