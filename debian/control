@@ -2,7 +2,8 @@ Source: cascara
 Section: sound
 Priority: optional
 Maintainer: fredjt <fredjt@users.noreply.github.com>
-Build-Depends: debhelper-compat (= 13),
+Build-Depends: build-essential,
+               debhelper-compat (= 13),
                cmake,
                ninja-build,
                pkg-config,
