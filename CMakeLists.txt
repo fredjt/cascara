@@ -12,10 +12,25 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTKMM REQUIRED IMPORTED_TARGET gtkmm-4.0)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 
+# App icon set (RELEASE_GOALS §2): compiled into the binary as a GResource so
+# the icon resolves from the executable itself, dev build or installed.
+find_program(GLIB_COMPILE_RESOURCES NAMES glib-compile-resources REQUIRED)
+file(GLOB_RECURSE CASCARA_ICONS ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor/*/apps/*.png)
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
+  COMMAND ${GLIB_COMPILE_RESOURCES}
+          --target=${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
+          --generate-source
+          --sourcedir=${CMAKE_CURRENT_SOURCE_DIR}/data
+          ${CMAKE_CURRENT_SOURCE_DIR}/data/cascara.gresource.xml
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/cascara.gresource.xml ${CASCARA_ICONS}
+  VERBATIM)
+
 add_executable(cascara
   src/main.c
   src/mpris.c
   src/metadata.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
 )
 
 target_link_libraries(cascara PRIVATE
@@ -34,3 +49,5 @@ include(GNUInstallDirs)
 install(TARGETS cascara RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/org.cascara.Player.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- App icon set (RELEASE_GOALS §2): embedded so the icon resolves from the
+     binary itself, in dev builds as well as installed ones. -->
+<gresources>
+  <gresource prefix="/org/cascara/icons">
+    <file>icons/hicolor/16x16/apps/cascara.png</file>
+    <file>icons/hicolor/24x24/apps/cascara.png</file>
+    <file>icons/hicolor/32x32/apps/cascara.png</file>
+    <file>icons/hicolor/48x48/apps/cascara.png</file>
+    <file>icons/hicolor/64x64/apps/cascara.png</file>
+    <file>icons/hicolor/128x128/apps/cascara.png</file>
+    <file>icons/hicolor/256x256/apps/cascara.png</file>
+    <file>icons/hicolor/512x512/apps/cascara.png</file>
+  </gresource>
+</gresources>

@@ -4134,6 +4134,12 @@ static void build_window(AppWin *w) {
   gtk_window_set_title(GTK_WINDOW(w->window), "Cascara");
   gtk_window_set_default_size(GTK_WINDOW(w->window), 820, 560);
 
+  /* App icon (RELEASE_GOALS §2): the PNG set ships as a GResource; adding its
+   * path to the default icon theme makes the name resolve from the binary. */
+  gtk_icon_theme_add_resource_path(gtk_icon_theme_get_for_display(
+      gtk_widget_get_display(w->window)), "/org/cascara/icons");
+  gtk_window_set_icon_name(GTK_WINDOW(w->window), "cascara");
+
   /* Now playing: cover tile beside the title/artist labels (RELEASE_GOALS
    * §2). The tile shows the embedded artwork, or the initial-letter fallback. */
   w->cover_area = gtk_drawing_area_new();
