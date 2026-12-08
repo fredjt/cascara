@@ -75,6 +75,59 @@ jobs:
           # sanitizer abort, 134) fails the step.
           timeout 8 ./build/cascara || [ $? -eq 124 ]
 
+      - name: MPRIS malformed-input regression
+        env:
+          DISPLAY: ":99"
+          GDK_BACKEND: x11
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          # Any client on the session bus can send a method call with a
+          # variant of the wrong type inside Properties.Set's "v" slot:
+          # GIO validates the outer tuple against introspection, but the
+          # nested value carries no signature of its own. Pre-fix, one
+          # malformed Set segfaulted the player (uninitialized pointer in
+          # strcmp) and another fed an uninitialized double to set_volume().
+          # Fire every known malformed shape at a live app; fail if it dies
+          # or logs a GLib-CRITICAL.
+          gcc tests/mpris_raw_probe.c -o /tmp/mpris_raw_probe \
+            $(pkg-config --cflags --libs gio-unix-2.0 glib-2.0)
+          dbus-run-session -- bash -c '
+            ./build/cascara >/tmp/mpris-app.log 2>&1 &
+            APP=$!
+            # Wait for the MPRIS name (ASan startup is slow); without this
+            # the probes would fire at nothing and pass vacuously.
+            for i in $(seq 1 40); do
+              gdbus call --session --dest org.freedesktop.DBus \
+                --object-path /org/freedesktop/DBus \
+                --method org.freedesktop.DBus.ListNames 2>/dev/null \
+                | grep -q "org.mpris.MediaPlayer2.cascara" && break
+              sleep 0.5
+            done
+            gdbus call --session --dest org.freedesktop.DBus \
+                --object-path /org/freedesktop/DBus \
+                --method org.freedesktop.DBus.ListNames 2>/dev/null \
+              | grep -q "org.mpris.MediaPlayer2.cascara" \
+                || { echo "MPRIS name never appeared on the bus"; exit 1; }
+            for c in get-noargs get-ints set-wrapped-int set-wrapped-str \
+                     setloop-wrapped-int seek-double seek-noargs \
+                     setvolume-string setshuffle-int setloop-int getall-noargs; do
+              /tmp/mpris_raw_probe "$c" >/dev/null 2>&1 || true
+              state=$(awk "{print \$3}" /proc/$APP/stat 2>/dev/null || true)
+              if [ -z "$state" ] || [ "$state" = "Z" ]; then
+                echo "app died at case: $c"; cat /tmp/mpris-app.log; exit 1
+              fi
+            done
+            kill $APP 2>/dev/null || true
+            wait $APP 2>/dev/null || true
+            if grep -q "GLib-CRITICAL" /tmp/mpris-app.log; then
+              echo "GLib-CRITICAL emitted during the run:"
+              grep "GLib-CRITICAL" /tmp/mpris-app.log
+              exit 1
+            fi
+            echo "mpris-malformed: app survived all 11 cases, no criticals"
+          '
+
   # Packaging (RELEASE_GOALS 9): build the .deb with dpkg-buildpackage and
   # upload it as an artifact. The produced package is then installed and
   # smoke-run headless, so a green job means the artifact works, not just

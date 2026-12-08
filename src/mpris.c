@@ -180,6 +180,30 @@ static void return_not_supported(GDBusMethodInvocation *inv) {
       "Cascara adds files by path and does not open URIs");
 }
 
+/* Untrusted-input guard for every g_variant_get in this file. GIO validates
+ * an incoming message body against the introspection XML before dispatch, so
+ * the outer tuple types are already enforced — but a variant nested inside
+ * "v" (Properties.Set's value argument) carries no signature of its own:
+ * measured on the pre-fix build, Set("…Player", "Volume", <int32>) passed
+ * validation, left the extracted double uninitialized (GLib-CRITICAL) and
+ * fed garbage to set_volume(), and Set("…Player", "LoopStatus", <int32>)
+ * segfaulted in strcmp over the uninitialized pointer — one malformed call
+ * from any session-bus client killed the player. Every extraction below is
+ * therefore preceded by an explicit type check that answers INVALID_ARGS
+ * instead; the outer-tuple checks keep the code correct even if the
+ * introspection XML and this file ever drift apart. */
+static gboolean expect_type(GVariant *v, const GVariantType *type,
+                            const char *what, GDBusMethodInvocation *inv) {
+  if (g_variant_is_of_type(v, type))
+    return TRUE;
+  char *ts = g_variant_type_dup_string(type);
+  g_dbus_method_invocation_return_error(
+      inv, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+      "%s expects %s, got %s", what, ts, g_variant_get_type_string(v));
+  g_free(ts);
+  return FALSE;
+}
+
 static void handle_method_call(GDBusConnection *conn, const char *sender,
                                const char *path, const char *iface,
                                const char *method, GVariant *params,
@@ -191,6 +215,8 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
   if (!strcmp(iface, "org.freedesktop.DBus.Properties")) {
     if (!strcmp(method, "Get")) {
       const char *piface, *pname;
+      if (!expect_type(params, G_VARIANT_TYPE("(ss)"), "Get", inv))
+        return;
       g_variant_get(params, "(ss)", &piface, &pname);
       GVariant *v = prop_value(m, piface, pname);
       if (!v) {
@@ -208,6 +234,8 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
     }
     if (!strcmp(method, "GetAll")) {
       const char *piface;
+      if (!expect_type(params, G_VARIANT_TYPE("(s)"), "GetAll", inv))
+        return;
       g_variant_get(params, "(s)", &piface);
       GVariantBuilder b;
       g_variant_builder_init(&b, G_VARIANT_TYPE("(a{sv})"));
@@ -233,6 +261,8 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
     if (!strcmp(method, "Set")) {
       const char *piface, *pname;
       GVariant *wrapped;
+      if (!expect_type(params, G_VARIANT_TYPE("(ssv)"), "Set", inv))
+        return;
       g_variant_get(params, "(ssv)", &piface, &pname, &wrapped);
       if (strcmp(piface, "org.mpris.MediaPlayer2.Player")) {
         g_dbus_method_invocation_return_error(
@@ -242,10 +272,16 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
       }
       if (!strcmp(pname, "Shuffle")) {
         gboolean on;
+        if (!expect_type(wrapped, G_VARIANT_TYPE_BOOLEAN,
+                         "Shuffle value", inv))
+          return;
         g_variant_get(wrapped, "b", &on);
         m->hooks->set_shuffle(m->user, on);
       } else if (!strcmp(pname, "Volume")) {
         double v;
+        if (!expect_type(wrapped, G_VARIANT_TYPE_DOUBLE,
+                         "Volume value", inv))
+          return;
         g_variant_get(wrapped, "d", &v);
         if (v < 0.0 || v > 1.0) {
           g_dbus_method_invocation_return_error(
@@ -256,6 +292,9 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
         m->hooks->set_volume(m->user, v);
       } else if (!strcmp(pname, "LoopStatus")) {
         const char *s;
+        if (!expect_type(wrapped, G_VARIANT_TYPE_STRING,
+                         "LoopStatus value", inv))
+          return;
         g_variant_get(wrapped, "s", &s);
         if (strcmp(s, "None") && strcmp(s, "Playlist") &&
             strcmp(s, "Track")) {
@@ -313,10 +352,14 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
       m->hooks->previous(m->user);
     else if (!strcmp(method, "Seek")) {
       gint64 off;
+      if (!expect_type(params, G_VARIANT_TYPE("(x)"), "Seek", inv))
+        return;
       g_variant_get(params, "(x)", &off);
       m->hooks->seek(m->user, off);
     } else if (!strcmp(method, "SetLoopStatus")) {
       const char *s;
+      if (!expect_type(params, G_VARIANT_TYPE("(s)"), "SetLoopStatus", inv))
+        return;
       g_variant_get(params, "(s)", &s);
       if (strcmp(s, "None") && strcmp(s, "Playlist") && strcmp(s, "Track")) {
         g_dbus_method_invocation_return_error(
@@ -330,6 +373,8 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
       return;
     } else if (!strcmp(method, "SetShuffle")) {
       gboolean on;
+      if (!expect_type(params, G_VARIANT_TYPE("(b)"), "SetShuffle", inv))
+        return;
       g_variant_get(params, "(b)", &on);
       m->hooks->set_shuffle(m->user, on);
       mpris_notify(m);
@@ -337,6 +382,8 @@ static void handle_method_call(GDBusConnection *conn, const char *sender,
       return;
     } else if (!strcmp(method, "SetVolume")) {
       double v;
+      if (!expect_type(params, G_VARIANT_TYPE("(d)"), "SetVolume", inv))
+        return;
       g_variant_get(params, "(d)", &v);
       if (v < 0.0 || v > 1.0) {
         g_dbus_method_invocation_return_error(

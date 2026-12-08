@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- MPRIS D-Bus interface: every method-call argument is now type-checked
+  before extraction. `Properties.Set` carries its value inside a variant
+  slot, which has no signature of its own, so a client sending the wrong
+  inner type (e.g. an int32 where `Volume` expects a double) reached
+  `g_variant_get` with a type mismatch and left the output argument
+  uninitialized — garbage volume/shuffle state, and a segfault on
+  `LoopStatus` (strcmp over an uninitialized pointer) that any
+  session-bus client could trigger with one call. Malformed calls now
+  get a clean `INVALID_ARGS` error. Covered by the CI step
+  "MPRIS malformed-input regression" (`tests/mpris_raw_probe.c`).
+
 ## [0.1.0] - 2026-12-08
 
 Initial release of Cascara, a feature-rich GTK4 music player for Linux.
