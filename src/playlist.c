@@ -27,6 +27,7 @@
 /* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
  * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
 #include "meta_c.h"
+#include "m3u.h"
 #include "mpris.h"
 
 #ifndef G_FUNC
@@ -1425,6 +1426,10 @@ void on_playlist_new_clicked(GtkButton *b, gpointer user_data) {
   prompt_playlist_name(w, PROMPT_NEW, NULL);
 }
 
+static void on_export_m3u_finished(GObject *obj, GAsyncResult *res,
+                                   gpointer user_data);
+static void on_export_m3u_clicked(GtkButton *btn, gpointer user_data);
+
 void refresh_playlist_menu(AppWin *w) {
   if (!w->playlist_popover)
     return; /* not built yet */
@@ -1535,6 +1540,17 @@ void refresh_playlist_menu(AppWin *w) {
                    G_CALLBACK(on_playlist_save_clicked), w);
   gtk_box_append(GTK_BOX(box), save_btn);
 
+  GtkWidget *export_btn =
+      gtk_button_new_with_label("Export as M3U\342\200\246"); /* … */
+  gtk_widget_set_halign(export_btn, GTK_ALIGN_FILL);
+  gtk_widget_set_tooltip_text(export_btn,
+                              "Write the current list as an M3U8 playlist "
+                              "other players can read");
+  gtk_widget_set_sensitive(export_btn, w->tracks != NULL);
+  g_signal_connect(export_btn, "clicked",
+                   G_CALLBACK(on_export_m3u_clicked), w);
+  gtk_box_append(GTK_BOX(box), export_btn);
+
   GtkWidget *mgmt = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   GtkWidget *rename_btn = gtk_button_new_with_label("Rename\342\200\246");
   GtkWidget *delete_btn = gtk_button_new_with_label("Delete\342\200\246");
@@ -1570,6 +1586,70 @@ gboolean on_playlist_dialog_close_request(GtkWidget *win, gpointer u) {
   (void)u;
   gtk_widget_set_visible(win, FALSE);
   return TRUE;
+}
+
+/* Export the current list as M3U8 (RELEASE_GOALS 0.2.0 §1): the save
+ * dialog picks the destination, m3u_write() does the rest. Titles fall
+ * back to the row label (EXTINF-imported titles included), so an exported
+ * list re-imports with the same display names. */
+static void on_export_m3u_finished(GObject *obj, GAsyncResult *res,
+                                   gpointer user_data) {
+  AppWin *w = user_data;
+  GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(obj), res, NULL);
+  if (!file)
+    return; /* cancelled */
+  char *path = g_file_get_path(file);
+  if (!path) {
+    show_alert(w, "Export failed",
+               g_strdup("The chosen location is not a local file."));
+    g_object_unref(file);
+    return;
+  }
+  GList *entries = NULL;
+  for (GList *l = w->tracks; l; l = l->next) {
+    Track *t = l->data;
+    M3uEntry *e = g_new0(M3uEntry, 1);
+    e->path = g_strdup(t->path);
+    e->title = (t->title && *t->title) ? g_strdup(t->title) : NULL;
+    e->duration = t->duration;
+    entries = g_list_append(entries, e);
+  }
+  guint n = g_list_length(entries);
+  GError *e = NULL;
+  gboolean ok = m3u_write(path, entries, &e);
+  if (ok)
+    show_alert(w, "Playlist exported",
+               g_strdup_printf("Exported %u track%s to %s", n,
+                               n == 1 ? "" : "s", path));
+  else
+    show_alert(w, "Export failed",
+               g_strdup(e ? e->message : "unknown error"));
+  if (e)
+    g_error_free(e);
+  m3u_entries_free(entries);
+  g_free(path);
+  g_object_unref(file);
+}
+
+static void on_export_m3u_clicked(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  AppWin *w = user_data;
+  GtkFileDialog *dlg = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dlg, "Export playlist as M3U");
+  gtk_file_dialog_set_accept_label(dlg, "Export");
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "M3U playlists");
+  gtk_file_filter_add_pattern(filter, "*.m3u");
+  gtk_file_filter_add_pattern(filter, "*.m3u8");
+  gtk_file_dialog_set_default_filter(dlg, filter);
+  const char *base =
+      (w->playlist_name && *w->playlist_name) ? w->playlist_name : "playlist";
+  char *def = g_strdup_printf("%s.m3u8", base);
+  gtk_file_dialog_set_initial_name(dlg, def);
+  g_free(def);
+  gtk_file_dialog_save(dlg, GTK_WINDOW(w->window), NULL,
+                       on_export_m3u_finished, w);
+  g_object_unref(dlg);
 }
 
 void on_playlist_picker_clicked(GtkButton *btn, gpointer user_data) {

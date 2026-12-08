@@ -27,6 +27,7 @@
 /* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
  * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
 #include "meta_c.h"
+#include "m3u.h"
 #include "mpris.h"
 
 #ifndef G_FUNC
@@ -420,10 +421,15 @@ char *path_key(const char *p) {
   return r ? r : g_strdup(p);
 }
 
-void add_tracks(AppWin *w, GList *paths ,
+/* add_tracks with per-path #EXTINF overrides (RELEASE_GOALS 0.2.0 §1):
+ * `extinf` maps path_key() -> M3uEntry* (borrowed; NULL = no overrides).
+ * A file with no title tag takes the EXTINF title as its row label; an
+ * unknown metadata duration is filled from the EXTINF. Metadata always
+ * wins when present. */
+static void add_tracks_ext(AppWin *w, GList *paths,
                        gboolean play_first,
-                       gboolean announce_dupes /* silent while restoring */
-                       ) {
+                       gboolean announce_dupes /* silent while restoring */,
+                       GHashTable *extinf) {
   /* Paths already in the playlist; rows hold canonical keys, so a plain
    * string set is enough for the lookup side. */
   GHashTable *have = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -472,7 +478,9 @@ void add_tracks(AppWin *w, GList *paths ,
     /* Any field may come back NULL: the tag is simply not in the file. */
     MetaTags tags;
     meta_read_tags(p, &tags);
-    t->title = g_strdup(tags.title ? tags.title : "");
+    M3uEntry *ov = extinf ? g_hash_table_lookup(extinf, p) : NULL;
+    t->title = g_strdup(tags.title ? tags.title
+                                   : (ov && ov->title) ? ov->title : "");
     t->artist = g_strdup(tags.artist ? tags.artist : "");
     t->album = g_strdup(tags.album ? tags.album : "");
     t->album_artist = g_strdup(tags.album_artist ? tags.album_artist : "");
@@ -481,6 +489,8 @@ void add_tracks(AppWin *w, GList *paths ,
     t->disc = tags.disc;
     meta_tags_free(&tags);
     t->duration = meta_duration_seconds(p);
+    if (t->duration < 0 && ov && ov->duration >= 0)
+      t->duration = ov->duration;
     w->tracks = g_list_append(w->tracks, t);
   }
   g_list_free(fresh);
@@ -500,6 +510,77 @@ void add_tracks(AppWin *w, GList *paths ,
    * restore this write is suppressed — the restored state must not reach
    * the file until something actually changes (see session_saving_paused). */
   save_session(w);
+}
+
+void add_tracks(AppWin *w, GList *paths ,
+                       gboolean play_first,
+                       gboolean announce_dupes /* silent while restoring */
+                       ) {
+  add_tracks_ext(w, paths, play_first, announce_dupes, NULL);
+}
+
+static gboolean is_m3u_filename(const char *p) {
+  char *lower = g_ascii_strdown(p, -1);
+  gboolean r = g_str_has_suffix(lower, ".m3u") ||
+               g_str_has_suffix(lower, ".m3u8");
+  g_free(lower);
+  return r;
+}
+
+/* Route a mixed batch of paths (drag-and-drop, GApplication ::open, the
+ * add dialog): .m3u/.m3u8 files are parsed and their entries added
+ * alongside regular files and folders, in the order given
+ * (RELEASE_GOALS 0.2.0 §1 "M3U import"). Duplicate handling, metadata,
+ * session persistence and row rebuilding all happen inside one
+ * add_tracks call, exactly as for a manual add. */
+void add_paths_or_playlists(AppWin *w, GList *paths, gboolean play_first,
+                            gboolean announce_dupes) {
+  GList *audio = NULL;        /* files and folders -> add_tracks */
+  GHashTable *extinf = NULL;  /* path_key -> M3uEntry* (owned) */
+  guint n_missing = 0;
+
+  for (GList *l = paths; l; l = l->next) {
+    char *p = l->data;
+    if (!is_m3u_filename(p)) {
+      audio = g_list_append(audio, p);
+      continue;
+    }
+    guint miss = 0;
+    GError *e = NULL;
+    GList *entries = m3u_parse(p, &miss, &e);
+    if (!entries) {
+      show_alert(w, e ? "Playlist import failed" : "No tracks found",
+                 e ? g_strdup(e->message)
+                   : g_path_get_basename(p));
+      if (e)
+        g_error_free(e);
+      g_free(p);
+      continue;
+    }
+    if (!extinf)
+      extinf = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                     (GDestroyNotify)m3u_entry_free);
+    for (GList *m = entries; m; m = m->next) {
+      M3uEntry *e2 = m->data;
+      char *k = path_key(e2->path);
+      g_hash_table_replace(extinf, k, e2); /* entries now owned by the hash */
+      audio = g_list_append(audio, g_strdup(e2->path));
+    }
+    /* Only the list nodes go here; the entries moved into the hash. */
+    g_list_free(entries);
+    n_missing += miss;
+    g_free(p);
+  }
+
+  if (audio)
+    add_tracks_ext(w, audio, play_first, announce_dupes, extinf);
+  if (extinf)
+    g_hash_table_destroy(extinf);
+
+  if (n_missing)
+    show_alert(w, "Imported with skips",
+               g_strdup_printf("%u %s skipped: file not found.", n_missing,
+                               n_missing == 1 ? "entry was" : "entries were"));
 }
 
 void gap_cancel(AppWin *w) {
@@ -1203,7 +1284,7 @@ void on_add_opened(GObject *obj, GAsyncResult *res, gpointer user_data) {
     }
   }
   g_object_unref(lm);
-  if (paths) add_tracks(w, g_list_reverse(paths), TRUE, TRUE);
+  if (paths) add_paths_or_playlists(w, g_list_reverse(paths), TRUE, TRUE);
 }
 
 void on_add_clicked(GtkButton *b, gpointer user_data) {
@@ -1215,7 +1296,14 @@ void on_add_clicked(GtkButton *b, gpointer user_data) {
   gtk_file_dialog_set_accept_label(dlg, "Add");
 
   GtkFileFilter *filter = gtk_file_filter_new();
-  gtk_file_filter_set_name(filter, "Audio files");
+  /* M3U/M3U8 files ride along: the dialog's selection is routed through
+   * add_paths_or_playlists, which imports playlists instead of treating
+   * them as audio (RELEASE_GOALS 0.2.0 §1). */
+  gtk_file_filter_set_name(filter, "Audio files and M3U playlists");
+  gtk_file_filter_add_pattern(filter, "*.m3u");
+  gtk_file_filter_add_pattern(filter, "*.m3u8");
+  gtk_file_filter_add_pattern(filter, "*.M3U");
+  gtk_file_filter_add_pattern(filter, "*.M3U8");
   /* One shared list with the folder scan (AUDIO_EXTS); patterns are
    * case-sensitive, so each extension gets a lower- and an upper-case
    * pattern. */
@@ -1342,7 +1430,7 @@ gboolean on_drop(GtkDropTarget *target, GValue *value,
   }
 
   if (paths)
-    add_tracks(w, g_list_reverse(paths), TRUE, TRUE);
+    add_paths_or_playlists(w, g_list_reverse(paths), TRUE, TRUE);
   return TRUE;
 }
 

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- M3U/M3U8 playlist import and export (RELEASE_GOALS 0.2.0 §1): dropping,
+  opening, or passing a .m3u/.m3u8 file (drag-and-drop, the add dialog, the
+  command line, or a single-instance handoff) parses it — `#EXTINF` titles
+  and durations apply where the file has no tags of its own, `file://` URIs
+  are decoded, relative paths resolve against the playlist directory, a
+  leading UTF-8 BOM and CRLF line endings are tolerated, and Windows-style
+  absolute paths are skipped with a warning. The Playlists picker gains
+  "Export as M3U…", writing the current list as UTF-8 M3U8. New pure-GLib
+  module `src/m3u.c` with a fourth CTest suite over a committed fixture and
+  generated round-trip files.
+
 ### Fixed
 
 - MPRIS D-Bus interface: every method-call argument is now type-checked

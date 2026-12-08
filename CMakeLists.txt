@@ -21,6 +21,7 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 pkg_check_modules(X11 IMPORTED_TARGET x11)
 # metadata.cpp pulls in glib (GString helpers); the test harnesses link it too.
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
+pkg_check_modules(GIO2 REQUIRED IMPORTED_TARGET gio-2.0)
 
 # Optional runtime decoders (RELEASE_GOALS §6 "Optional dependencies"): the
 # .desktop entry claims M4A/AAC/WMA, but decoding those needs a libav-based
@@ -71,6 +72,7 @@ add_executable(cascara
   src/playlist.c
   src/ui.c
   src/mpris.c
+  src/m3u.c
   src/metadata.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
 )
@@ -111,3 +113,12 @@ foreach(suite album cover wave)
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
            COMMAND test_${suite})
 endforeach()
+
+# M3U import/export (RELEASE_GOALS 0.2.0 §1): pure-GLib module, standalone
+# test over a committed fixture plus generated round-trip files.
+add_executable(test_m3u testaudio/test_m3u.c src/m3u.c)
+target_include_directories(test_m3u PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_m3u PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+add_test(NAME m3u
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_m3u)

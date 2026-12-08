@@ -1,0 +1,10 @@
+#EXTM3U
+# Cascara test fixture (RELEASE_GOALS 0.2.0 §1 "M3U import").
+#EXTINF:4,First fixture tone
+alpha.wav
+#EXTINF:6
+beta.wav
+#EXTINF:123,Title, with, commas
+alb_flac.flac
+missing_file.wav
+C:\Music\not-here.mp3

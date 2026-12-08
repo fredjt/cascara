@@ -371,6 +371,13 @@ gboolean on_reorder_drop(GtkDropTarget *target, GValue *value, double x, double 
 void move_selected_track(AppWin *w, gboolean down);
 void update_now_playing(AppWin *w);
 void add_tracks(AppWin *w, GList *paths , gboolean play_first, gboolean announce_dupes  );
+
+/* Route a mixed batch of paths (drag-and-drop, GApplication ::open, the
+ * add dialog): .m3u/.m3u8 files are parsed and their entries added
+ * alongside regular files and folders, in the order given
+ * (RELEASE_GOALS 0.2.0 §1 "M3U import"). */
+void add_paths_or_playlists(AppWin *w, GList *paths, gboolean play_first,
+                            gboolean announce_dupes);
 void select_and_play(AppWin *w, guint index);
 void advance(AppWin *w, int delta);
 void auto_advance(AppWin *w);

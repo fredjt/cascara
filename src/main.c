@@ -284,7 +284,7 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
         w->playlist_name = NULL;
         settings_save(w);
       }
-      add_tracks(w, paths, TRUE, TRUE); /* steals `paths` */
+      add_paths_or_playlists(w, paths, TRUE, TRUE); /* steals `paths` */
     } else {
       /* Nothing usable on the command line: behave like a plain launch. */
       restore_session(w);
@@ -297,7 +297,7 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
 
   GList *paths = open_collect(files, n_files);
   if (paths)
-    add_tracks(w, paths, TRUE, TRUE); /* steals `paths` */
+    add_paths_or_playlists(w, paths, TRUE, TRUE); /* steals `paths` */
   gtk_window_present(GTK_WINDOW(w->window));
 }
 
