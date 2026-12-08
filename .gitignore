@@ -4,8 +4,9 @@ build-ninja/
 *.o
 *.a
 
-# Test fixtures (regenerate locally)
-testaudio/
+# Test fixtures and harnesses are committed (RELEASE_GOALS §5 "Test suite"):
+# CI runs ctest against them, so they must be in the tree. The make_*.py
+# scripts beside them remain the provenance record.
 
 # Debug screenshots
 shot*.png
