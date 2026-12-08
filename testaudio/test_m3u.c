@@ -52,7 +52,11 @@ static void test_roundtrip(void) {
   out = g_list_append(out, e3);
 
   GError *err = NULL;
-  assert(m3u_write(tmp, out, &err));
+  /* Never put a side-effecting call inside assert(): under NDEBUG the
+   * whole expression (and the write) would vanish and the parse below
+   * would see a file that was never created. */
+  gboolean wok = m3u_write(tmp, out, &err);
+  assert(wok);
   if (err) {
     fprintf(stderr, "m3u_write: %s\n", err->message);
     g_error_free(err);
@@ -87,7 +91,9 @@ static void test_bom_crlf(void) {
   char *alpha = g_build_filename(cwd, "testaudio/alpha.wav", NULL);
   char *uri = g_strdup_printf("#EXTM3U\r\n#EXTINF:2,Odd line endings\r\n%s\r\n", alpha);
   char *content = g_strconcat("\xEF\xBB\xBF", uri, NULL);
-  assert(g_file_set_contents(tmp, content, (gssize)strlen(content), NULL));
+  gboolean wok = g_file_set_contents(tmp, content, (gssize)strlen(content),
+                                      NULL);
+  assert(wok);
 
   GList *one = m3u_parse(tmp, NULL, NULL);
   assert(one);
@@ -110,7 +116,9 @@ static void test_file_uri(void) {
   GFile *gf = g_file_new_for_path(alpha);
   char *uri = g_file_get_uri(gf); /* percent-encoded, round-trips spaces */
   char *content = g_strdup_printf("#EXTM3U\n%s\n", uri);
-  assert(g_file_set_contents(tmp, content, (gssize)strlen(content), NULL));
+  gboolean wok = g_file_set_contents(tmp, content, (gssize)strlen(content),
+                                      NULL);
+  assert(wok);
 
   GList *one = m3u_parse(tmp, NULL, NULL);
   assert(one);
