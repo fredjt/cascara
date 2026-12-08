@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: cascara
-Upstream-Contact: fredjt <fredjt@users.noreply.github.com>
+Upstream-Contact: Trent Tanchin <fredjt@users.noreply.github.com>
 Source: https://github.com/fredjt/cascara
 
 Files: *
