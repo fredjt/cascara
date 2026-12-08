@@ -61,7 +61,12 @@ full session restore — built on a lean GTK 4 + GStreamer base.
 | `cmake gcc g++ pkg-config` | `cmake gcc-c++ pkgconf-pkg-config` |
 | `libgtk-4-dev` (GTK **4.10+**) | `gtk4-devel` (GTK **4.10+**) |
 | `libgstreamer1.0-dev` | `gstreamer1-devel` |
-| `gstreamer1.0-plugins-base good bad gstreamer1.0-libav` | `gstreamer1-plugins-{base,good,bad} gstreamer1-libav` |
+| `gstreamer1.0-plugins-base good bad` | `gstreamer1-plugins-{base,good,bad}` |
+
+Optional at runtime: `gstreamer1.0-libav` (Fedora: `gstreamer1-libav`) adds
+M4A/AAC/WMA decoding — `decodebin` picks it up when installed, the build
+never links it, and the CMake configure step warns when it is missing. The
+`.deb` carries it as a `Recommends`.
 
 ### Build & run
 

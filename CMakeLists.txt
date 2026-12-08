@@ -10,12 +10,46 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTKMM REQUIRED IMPORTED_TARGET gtkmm-4.0)
+# GStreamer core is the only hard audio dependency: the pipeline is
+# filesrc → decodebin → audioconvert → [rgvolume !] volume → autoaudiosink,
+# and decodebin resolves decoders from whatever plugins are installed at
+# *runtime*. Nothing here links libav, so the build works on minimal
+# systems; the optional-plugin check below only warns.
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 # Direct Xlib calls for window geometry (RELEASE_GOALS §2); GTK4's own X11
 # backend does not re-export libX11 on the link line.
 pkg_check_modules(X11 IMPORTED_TARGET x11)
 # metadata.cpp pulls in glib (GString helpers); the test harnesses link it too.
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
+
+# Optional runtime decoders (RELEASE_GOALS §6 "Optional dependencies"): the
+# .desktop entry claims M4A/AAC/WMA, but decoding those needs a libav-based
+# plugin (gstreamer1.0-libav on Debian/Ubuntu, gstreamer1-libav on Fedora).
+# MP3/OGG/FLAC/WAV come from plugins-base/good and are unaffected. Probe
+# with gst-inspect when it exists and warn — never fail — so a minimal
+# system builds and runs with a visible note about the formats it lacks.
+# The check reflects the *build* machine's plugins; on a desktop app that
+# is the machine that runs it.
+find_program(GST_INSPECT NAMES gst-inspect-1.0)
+if(GST_INSPECT)
+  set(CASCARA_MISSING_DECODERS "")
+  foreach(_plugin avdec_aac avdec_wmav2)
+    execute_process(COMMAND ${GST_INSPECT} ${_plugin}
+                    RESULT_VARIABLE _probe OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _probe EQUAL 0)
+      list(APPEND CASCARA_MISSING_DECODERS ${_plugin})
+    endif()
+  endforeach()
+  if(CASCARA_MISSING_DECODERS)
+    message(WARNING
+      "Optional GStreamer libav decoders not found: ${CASCARA_MISSING_DECODERS}. "
+      "M4A/AAC/WMA files will not play; MP3/OGG/FLAC/WAV are unaffected. "
+      "Install gstreamer1.0-libav (Debian/Ubuntu) or gstreamer1-libav "
+      "(Fedora) for full format support. The build continues without them.")
+  endif()
+else()
+  message(STATUS "gst-inspect-1.0 not found; skipping optional-plugin check")
+endif()
 
 # App icon set (RELEASE_GOALS §2): compiled into the binary as a GResource so
 # the icon resolves from the executable itself, dev build or installed.
