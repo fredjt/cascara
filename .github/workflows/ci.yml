@@ -28,3 +28,49 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  # ASan + UBSan job (RELEASE_GOALS §5 "Sanitizers in CI"): the whole tree is
+  # built with both sanitizers; the metadata suite runs under them with leaks
+  # on, and the app gets a headless Xvfb smoke run with leak detection off
+  # (GTK/GStreamer leak on their own; the app's own paths are what we watch).
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config xvfb \
+            libgtkmm-4.0-dev \
+            libgstreamer1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+
+      - name: Configure (ASan + UBSan)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test under sanitizers
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Headless app smoke run
+        env:
+          DISPLAY: ":99"
+          GDK_BACKEND: x11
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
+          sleep 1
+          # 124 = timeout killed a healthy app; anything else (incl. a
+          # sanitizer abort, 134) fails the step.
+          timeout 8 ./build/cascara || [ $? -eq 124 ]
