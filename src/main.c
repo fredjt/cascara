@@ -260,6 +260,9 @@ typedef struct {
   gboolean saved_set;      /* a position was actually loaded from settings */
   int rest_x, rest_y;      /* where the window sat ~1.2s after map */
   gboolean rest_set;       /* rest_x/rest_y captured (drift guard below) */
+  GtkWidget *toast_revealer; /* bottom-overlay error toast (RELEASE_GOALS section 5) */
+  GtkWidget *toast_label;
+  guint toast_hide_timer;    /* pending auto-dismiss; 0 = none */
   GtkWidget *cover_area;      /* album-art tile next to the now-playing labels */
   GdkPixbuf *cover_pixbuf;    /* owned; NULL -> initial-letter fallback tile */
   char *cover_for_path;       /* path cover_pixbuf was loaded for (change cache) */
@@ -427,6 +430,30 @@ static void show_alert(AppWin *w, const char *message, char *detail /* may be NU
   show_alert_on(w->window, message, detail);
 }
 
+/* Error toast (RELEASE_GOALS section 5, "Error surfacing"): a non-modal banner
+ * pinned above the playlist. A modal alert on the playback-error path both
+ * interrupted the music and, on this GTK build, tripped GTK_IS_WINDOW
+ * assertions inside GtkAlertDialog -- the toast sidesteps both. */
+static gboolean toast_hide(gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->toast_revealer)
+    gtk_revealer_set_reveal_child(GTK_REVEALER(w->toast_revealer), FALSE);
+  w->toast_hide_timer = 0;
+  return G_SOURCE_REMOVE;
+}
+
+static void show_toast(AppWin *w, const char *message) {
+  if (!w->toast_label)
+    return;
+  gtk_label_set_text(GTK_LABEL(w->toast_label), message);
+  if (w->toast_hide_timer) {
+    g_source_remove(w->toast_hide_timer);
+    w->toast_hide_timer = 0;
+  }
+  gtk_revealer_set_reveal_child(GTK_REVEALER(w->toast_revealer), TRUE);
+  w->toast_hide_timer = g_timeout_add_seconds(6, toast_hide, w);
+}
+
 /* ------------------------------------------------------------------ */
 /* Player glue                                                         */
 /* ------------------------------------------------------------------ */
@@ -455,8 +482,12 @@ static gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data)
     case GST_MESSAGE_ERROR: {
       GError *err = NULL; gchar *dbg = NULL;
       gst_message_parse_error(msg, &err, &dbg);
-      show_alert(w, "Playback error",
-                 err ? g_strdup(err->message) : g_strdup("unknown error"));
+      /* Surface, don't block: the toast carries the underlying GError
+       * while the pipeline tears itself down around it. */
+      char *toast_msg = g_strdup_printf("Playback error: %s",
+                                        err ? err->message : "unknown error");
+      show_toast(w, toast_msg);
+      g_free(toast_msg);
       if (err) g_error_free(err);
       g_free(dbg);
       break;
@@ -4601,7 +4632,23 @@ static void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(main_box), col_headers);
   gtk_box_append(GTK_BOX(main_box), scroll);
 
-  gtk_window_set_child(GTK_WINDOW(w->window), main_box);
+  /* Error toast (RELEASE_GOALS section 5, "Error surfacing"): the main box
+   * lives inside an overlay so the revealer can pin itself to the bottom
+   * without displacing anything. */
+  GtkOverlay *overlay = GTK_OVERLAY(gtk_overlay_new());
+  gtk_overlay_set_child(overlay, main_box);
+  w->toast_revealer = gtk_revealer_new();
+  gtk_revealer_set_transition_duration(GTK_REVEALER(w->toast_revealer), 180);
+  w->toast_label = gtk_label_new(NULL);
+  gtk_widget_add_css_class(w->toast_label, "toast");
+  gtk_label_set_wrap(GTK_LABEL(w->toast_label), TRUE);
+  gtk_widget_set_size_request(w->toast_label, 480, -1);
+  gtk_revealer_set_child(GTK_REVEALER(w->toast_revealer), w->toast_label);
+  gtk_widget_set_halign(w->toast_revealer, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(w->toast_revealer, GTK_ALIGN_END);
+  gtk_widget_set_margin_bottom(w->toast_revealer, 28);
+  gtk_overlay_add_overlay(overlay, w->toast_revealer);
+  gtk_window_set_child(GTK_WINDOW(w->window), GTK_WIDGET(overlay));
 
   /* Drag & drop */
   GType file_list_type = g_type_from_name("GdkFileList");

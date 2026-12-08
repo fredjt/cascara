@@ -264,3 +264,14 @@ button.suggested-action {
   border-color: #4f9cf7;
   color: #14161c;
 }
+
+
+/* Error toast (RELEASE_GOALS section 5): red-tinted banner over the playlist. */
+.toast {
+  background-color: alpha(#3a1418, 0.94);
+  color: #ffd7d2;
+  border: 1px solid alpha(#e5484d, 0.55);
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-weight: 600;
+}
