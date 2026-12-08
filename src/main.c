@@ -10,6 +10,12 @@
 #include <gio/gio.h>
 #include <gst/gst.h>
 
+/* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
+ * inert on Wayland-only builds, where client-set positions are impossible. */
+#if defined(GDK_WINDOWING_X11)
+#include <gdk/x11/gdkx.h>
+#endif
+
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -249,6 +255,11 @@ typedef struct {
   guint current;              /* index into tracks, or G_MAXUINT */
 
   GtkWidget *window;
+  int saved_w, saved_h;    /* restored window size (RELEASE_GOALS §2), 0 = unset */
+  int saved_x, saved_y;    /* restored window position (X11), 0,0 = unset */
+  gboolean saved_set;      /* a position was actually loaded from settings */
+  int rest_x, rest_y;      /* where the window sat ~1.2s after map */
+  gboolean rest_set;       /* rest_x/rest_y captured (drift guard below) */
   GtkWidget *cover_area;      /* album-art tile next to the now-playing labels */
   GdkPixbuf *cover_pixbuf;    /* owned; NULL -> initial-letter fallback tile */
   char *cover_for_path;       /* path cover_pixbuf was loaded for (change cache) */
@@ -2264,6 +2275,64 @@ static char *settings_path(void) {
   return g_build_filename(g_get_user_config_dir(), "cascara", "settings.ini", NULL);
 }
 
+/* ------------------------------------------------------------------ */
+/* Window geometry (RELEASE_GOALS §2 "Window remembers size/position")  */
+/* ------------------------------------------------------------------ */
+/* Size survives as a plain widget allocation; position needs X11 directly,
+ * because GTK4 removed gtk_window_move() and Wayland compositors refuse
+ * client-set positions altogether. On a Wayland session the position keys
+ * are simply never written and nothing moves on restore. */
+#if defined(GDK_WINDOWING_X11)
+static gboolean x11_available(void) {
+  const char *name = gdk_display_get_name(gdk_display_get_default());
+  return name != NULL && name[0] == ':';
+}
+
+static GdkSurface *x11_surface_of(GtkWidget *win) {
+  /* GtkWindow implements GtkNative; the header ships no cast macro. */
+  return x11_available() ? gtk_native_get_surface((GtkNative *)win) : NULL;
+}
+
+/* Position in root (screen) coordinates: a reparenting WM keeps the client
+ * inside a frame, so raw XGetWindowAttributes() coords would drift whenever
+ * the WM places the frame differently on the next launch. */
+static gboolean x11_window_position(GtkWidget *win, int *x, int *y) {
+  GdkSurface *s = x11_surface_of(win);
+  if (!s) return FALSE;
+  Display *dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+  Window child;
+  XTranslateCoordinates(dpy, gdk_x11_surface_get_xid(s),
+                        DefaultRootWindow(dpy), 0, 0, x, y, &child);
+  return TRUE;
+}
+
+static void x11_window_move_to(GtkWidget *win, int x, int y) {
+  GdkSurface *s = x11_surface_of(win);
+  if (!s) return;
+  Display *dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+  Window xid = gdk_x11_surface_get_xid(s);
+  Window root = DefaultRootWindow(dpy), parent = root, *children = NULL;
+  unsigned int nchildren = 0;
+  XQueryTree(dpy, xid, &root, &parent, &children, &nchildren);
+  XFree(children);
+  /* XMoveWindow() addresses the client inside its (possibly reparented)
+   * frame, so translate the root-space target into parent space first. */
+  Window child;
+  int cx = x, cy = y;
+  XTranslateCoordinates(dpy, root, parent, x, y, &cx, &cy, &child);
+  XMoveWindow(dpy, xid, cx, cy);
+  XFlush(dpy);
+}
+#else
+static gboolean x11_window_position(GtkWidget *win, int *x, int *y) {
+  (void)win; (void)x; (void)y;
+  return FALSE;
+}
+static void x11_window_move_to(GtkWidget *win, int x, int y) {
+  (void)win; (void)x; (void)y;
+}
+#endif
+
 static void settings_load(AppWin *w) {
   char *path = settings_path();
   GKeyFile *kf = g_key_file_new();
@@ -2298,6 +2367,14 @@ static void settings_load(AppWin *w) {
       w->playlist_name = act;
     else
       g_free(act);
+    /* Window geometry (RELEASE_GOALS §2): size always, position on X11 only.
+     * Missing keys read back as 0, which the callers treat as unset. */
+    w->saved_w = g_key_file_get_integer(kf, "window", "width", NULL);
+    w->saved_h = g_key_file_get_integer(kf, "window", "height", NULL);
+    w->saved_x = g_key_file_get_integer(kf, "window", "x", NULL);
+    w->saved_y = g_key_file_get_integer(kf, "window", "y", NULL);
+    w->saved_set = g_key_file_has_key(kf, "window", "x", NULL) ||
+                   g_key_file_has_key(kf, "window", "y", NULL);
     reorder_flag_trace(w, "settings_load");
   }
   /* missing or corrupt file: keep the defaults */
@@ -2328,6 +2405,34 @@ static void settings_save(AppWin *w) {
   if (w->volume_scale)
     g_key_file_set_double(kf, "playback", "volume",
                           gtk_range_get_value(GTK_RANGE(w->volume_scale)));
+  /* Window geometry (RELEASE_GOALS §2): the current allocation, captured
+   * whenever the rest of the settings are saved (toggles, close-request). */
+  if (w->window) {
+    int ww = gtk_widget_get_width(w->window);
+    int wh = gtk_widget_get_height(w->window);
+    if (ww > 0 && wh > 0) {
+      g_key_file_set_integer(kf, "window", "width", ww);
+      g_key_file_set_integer(kf, "window", "height", wh);
+    }
+    int wx, wy;
+    if (x11_window_position(w->window, &wx, &wy)) {
+      /* Drift guard: reparenting WMs shift client-side moves a little
+       * (xfwm4 by a few pixels), so the restored window can sit off the
+       * saved spot without anyone touching it. Keep the saved intent
+       * unless the user actually moved the window this session (rest_*
+       * is captured ~1.2s after map, before any manual move is likely).
+       * First-ever save has no intent yet: capture whatever is there. */
+      gboolean user_moved = w->rest_set &&
+                            (abs(wx - w->rest_x) > 4 || abs(wy - w->rest_y) > 4);
+      if (!w->saved_set || user_moved) {
+        g_key_file_set_integer(kf, "window", "x", wx);
+        g_key_file_set_integer(kf, "window", "y", wy);
+      } else {
+        g_key_file_set_integer(kf, "window", "x", w->saved_x);
+        g_key_file_set_integer(kf, "window", "y", w->saved_y);
+      }
+    }
+  }
   char *data = g_key_file_to_data(kf, NULL, NULL);
   if (data) {
     g_file_set_contents(path, data, -1, NULL); /* best effort */
@@ -4128,11 +4233,50 @@ static void on_prev_clicked(GtkButton *b, gpointer u) { (void)b; advance(u, -1);
 static void on_play_clicked(GtkButton *b, gpointer u) { (void)b; toggle_play_pause(u); }
 static void on_next_clicked(GtkButton *b, gpointer u) { (void)b; advance(u, 1); }
 
+/* Remembered position, applied once shortly after map (X11 only; see the
+ * geometry helpers above). Reparenting WMs apply a one-shot gravity
+ * adjustment to client-side moves (xfwm4 does, manual drags included), so
+ * the restored window can sit a few pixels off the saved spot; the drift
+ * guard in settings_save() keeps that offset from accumulating across
+ * restarts by preserving the saved intent unless the user moves the window. */
+static gboolean apply_saved_position(gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->window && (w->saved_x || w->saved_y))
+    x11_window_move_to(w->window, w->saved_x, w->saved_y);
+  return G_SOURCE_REMOVE;
+}
+
+/* ~1.2s after map, note where the window actually sits: settings_save()
+ * compares against this to tell "user moved it" from "WM gravity offset". */
+static gboolean record_resting_position(gpointer user_data) {
+  AppWin *w = user_data;
+  if (!w->window) return G_SOURCE_REMOVE;
+  int cx, cy;
+  if (x11_window_position(w->window, &cx, &cy)) {
+    w->rest_x = cx;
+    w->rest_y = cy;
+    w->rest_set = TRUE;
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void on_window_map(GtkWidget *win, gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->saved_x || w->saved_y)
+    g_timeout_add(200, apply_saved_position, w);
+  g_timeout_add(1200, record_resting_position, w);
+}
+
 static void build_window(AppWin *w) {
   w->window = gtk_application_window_new(w->app);
   g_signal_connect(w->window, "close-request", G_CALLBACK(on_window_close_request), w);
   gtk_window_set_title(GTK_WINDOW(w->window), "Cascara");
-  gtk_window_set_default_size(GTK_WINDOW(w->window), 820, 560);
+  /* Window geometry (RELEASE_GOALS §2): the remembered size wins when sane,
+   * otherwise the stock 820x560; the remembered position lands on map. */
+  int dw = w->saved_w, dh = w->saved_h;
+  if (dw < 400 || dh < 300) { dw = 820; dh = 560; }
+  gtk_window_set_default_size(GTK_WINDOW(w->window), dw, dh);
+  g_signal_connect(w->window, "map", G_CALLBACK(on_window_map), w);
 
   /* App icon (RELEASE_GOALS §2): the PNG set ships as a GResource; adding its
    * path to the default icon theme makes the name resolve from the binary. */
@@ -4488,6 +4632,7 @@ static gboolean on_window_close_request(GtkWidget *win, gpointer user_data) {
   /* The session's primary save trigger (RELEASE_GOALS §3): paths, order,
    * current track and live position all survive the close. */
   if (gap_debug()) g_printerr("[session] close-request: saving session\n");
+  settings_save(w); /* geometry rides along with the close (RELEASE_GOALS §2) */
   save_session(w);
   if (gap_debug()) g_printerr("[session] close-request: saved, quitting\n");
   g_application_quit(G_APPLICATION(w->app));

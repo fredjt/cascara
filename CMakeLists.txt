@@ -11,6 +11,9 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTKMM REQUIRED IMPORTED_TARGET gtkmm-4.0)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
+# Direct Xlib calls for window geometry (RELEASE_GOALS §2); GTK4's own X11
+# backend does not re-export libX11 on the link line.
+pkg_check_modules(X11 IMPORTED_TARGET x11)
 
 # App icon set (RELEASE_GOALS §2): compiled into the binary as a GResource so
 # the icon resolves from the executable itself, dev build or installed.
@@ -37,6 +40,9 @@ target_link_libraries(cascara PRIVATE
   PkgConfig::GTKMM
   PkgConfig::GSTREAMER
 )
+if(X11_FOUND)
+  target_link_libraries(cascara PRIVATE PkgConfig::X11)
+endif()
 target_include_directories(cascara PRIVATE src)
 
 # Ship the stylesheet next to the binary.
