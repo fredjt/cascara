@@ -239,6 +239,8 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   }
   build_window(w);
   gtk_window_present(GTK_WINDOW(w->window));
+  /* Favorites first: the restored rows are built with their star state. */
+  favorites_init(w);
   restore_session(w);
   /* Named playlists: validate the persisted binding, sync header/picker. */
   init_named_playlists(w);
@@ -277,6 +279,7 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
   if (!w->window) {
     /* First launch arrived through ::open — build everything here. */
     build_window(w);
+    favorites_init(w); /* before the first rows: they carry their stars */
     GList *paths = open_collect(files, n_files);
     if (paths) {
       if (w->playlist_name) {
@@ -404,6 +407,8 @@ int main(int argc, char **argv) {
   g_free(w->cover_for_path);
   g_free(w->filter);
   g_free(w->playlist_name);
+  if (w->favorites)
+    g_hash_table_destroy(w->favorites);
   g_clear_object(&w->app);
   g_free(w);
   return status;

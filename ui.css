@@ -190,6 +190,28 @@ button.column-header.sorted {
   font-variant-numeric: tabular-nums;
 }
 
+/* Row favorite star (RELEASE_GOALS 0.2.0 §1 "Favorites"): a quiet glyph
+ * that lights up on hover; gold once the track is starred. Fixed min-width
+ * so starred and unstarred rows keep the same column pitch. */
+button.row-star {
+  padding: 0 2px;
+  min-width: 18px;
+  min-height: 18px;
+  color: alpha(currentColor, 0.35);
+}
+
+button.row-star:hover {
+  color: alpha(currentColor, 0.75);
+}
+
+button.row-star.starred {
+  color: #e8b34b;
+}
+
+button.row-star.starred:hover {
+  color: #f5ca6d;
+}
+
 /* Album header rows of the grouped view (RELEASE_GOALS §2): a label, not an
  * entry — no selection or hover feedback, just a slightly raised band. */
 list row.album-header {

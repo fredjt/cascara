@@ -28,6 +28,7 @@
  * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
 #include "meta_c.h"
 #include "m3u.h"
+#include "favorites.h"
 #include "mpris.h"
 
 #ifndef G_FUNC
@@ -295,6 +296,126 @@ char *album_header_meta(const AlbumGroup *g, guint n_shown,
   return g_string_free(s, FALSE);
 }
 
+/* ------------------------------------------------------------------ */
+/* Favorites (RELEASE_GOALS 0.2.0 §1 "Favorites")                      */
+/* ------------------------------------------------------------------ */
+/* The star state itself lives in favorites.c (the pure store); this is the
+ * AppWin wiring: the row's star button, the F key's target, the targeted
+ * row refresh and — while the Favorites view is showing — the removal of
+ * un-starred tracks. favorites_show() and on_favorites_pick_clicked() sit
+ * further down, next to bind_playlist() they unbind through. */
+
+void favorites_init(AppWin *w) {
+  if (w->favorites)
+    return; /* already loaded; both launch paths are idempotent */
+  char *path = favorites_path();
+  w->favorites = favorites_load(path);
+  g_free(path);
+}
+
+gboolean favorites_is_starred(AppWin *w, const char *path) {
+  return favorites_has(w->favorites, path);
+}
+
+/* Re-draw one row's star button from the hash. Targeted instead of a full
+ * rebuild so scroll position, selection and the now-playing mark survive
+ * a star toggle. */
+static void favorites_update_row(AppWin *w, const char *path) {
+  guint n = g_list_length(w->tracks);
+  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (!r || r->header || !r->star || r->track >= n)
+      continue;
+    Track *t = g_list_nth_data(w->tracks, r->track);
+    if (!t || g_strcmp0(t->path, path) != 0)
+      continue;
+    gboolean starred = favorites_is_starred(w, path);
+    gtk_button_set_label(GTK_BUTTON(r->star),
+                         starred ? "\342\230\205" : "\342\230\206"); /* ★ / ☆ */
+    if (starred) {
+      gtk_widget_add_css_class(r->star, "starred");
+      gtk_widget_set_tooltip_text(r->star, "Remove from favorites (F)");
+    } else {
+      gtk_widget_remove_css_class(r->star, "starred");
+      gtk_widget_set_tooltip_text(r->star, "Add to favorites (F)");
+    }
+  }
+}
+
+/* The live half of the bullet: while the Favorites view is showing, a
+ * track that loses its star leaves the list. Mirrors on_remove_clicked's
+ * index bookkeeping for the removed track. */
+static void favorites_drop_from_view(AppWin *w, const char *path) {
+  guint idx = G_MAXUINT, i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++) {
+    if (g_strcmp0(((Track *)l->data)->path, path) == 0) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx == G_MAXUINT)
+    return;
+  Track *t = g_list_nth_data(w->tracks, idx);
+  gboolean was_current = (idx == w->current);
+  w->tracks = g_list_remove(w->tracks, t);
+  free_track(t);
+  if (was_current) {
+    seek_cancel(w);
+    player_destroy(&w->player);
+    if (w->current >= g_list_length(w->tracks))
+      w->current = g_list_length(w->tracks) ? w->current - 1 : G_MAXUINT;
+  } else if (idx < w->current) {
+    w->current--;
+  }
+  invalidate_queue(w);
+  rebuild_playlist_rows(w);
+  save_session(w);
+}
+
+void favorites_toggle_path(AppWin *w, const char *path) {
+  if (!path || !*path)
+    return;
+  if (!w->favorites)
+    favorites_init(w); /* defensive: the store is loaded before any rows */
+  gboolean starred = favorites_toggle(w->favorites, path);
+  char *fp = favorites_path();
+  favorites_store(fp, w->favorites);
+  g_free(fp);
+  favorites_update_row(w, path);
+  if (w->favorites_view && !starred)
+    favorites_drop_from_view(w, path);
+}
+
+/* F: toggle the star of the selected row's track, falling back to the
+ * now-playing one when nothing is selected (the two stay in step through
+ * on_row_selected, so the fallback is rarely a real choice). */
+void favorites_toggle_selected(AppWin *w) {
+  guint idx = G_MAXUINT;
+  GtkListBoxRow *sel =
+      gtk_list_box_get_selected_row(GTK_LIST_BOX(w->playlist_box));
+  RowRef *r = sel ? row_ref(GTK_WIDGET(sel)) : NULL;
+  if (r && !r->header)
+    idx = r->track;
+  if (idx == G_MAXUINT)
+    idx = w->current;
+  if (idx == G_MAXUINT || idx >= g_list_length(w->tracks))
+    return;
+  Track *t = g_list_nth_data(w->tracks, idx);
+  if (t)
+    favorites_toggle_path(w, t->path);
+}
+
+/* Star-button click: toggle the favorite of the row this button belongs
+ * to. The path rides on the button as data, so one handler serves every
+ * row without a lookup. */
+static void on_fav_toggle_clicked(GtkButton *btn, gpointer user_data) {
+  const char *path = g_object_get_data(G_OBJECT(btn), "cascara-fav-path");
+  if (path)
+    favorites_toggle_path((AppWin *)user_data, path);
+}
+
+
 GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
   GtkWidget *row = gtk_list_box_row_new();
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -354,12 +475,36 @@ GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
     gtk_label_set_text(GTK_LABEL(dur), buf);
   }
 
+  /* Star toggle (RELEASE_GOALS 0.2.0 §1 "Favorites"): trailing, after the
+   * length column, so the aligned Title/Artist/Album/Length columns keep
+   * their pitch in the flat view. Non-focusable: Tab stays on the rows,
+   * and F / the right-click menu cover keyboard and pointer users. */
+  gboolean starred = favorites_is_starred(w, t->path);
+  GtkWidget *star =
+      gtk_button_new_with_label(starred ? "\342\230\205" : "\342\230\206");
+  gtk_widget_add_css_class(star, "row-star");
+  if (starred)
+    gtk_widget_add_css_class(star, "starred");
+  gtk_widget_set_focusable(star, FALSE);
+  gtk_widget_set_valign(star, GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text(star, starred ? "Remove from favorites (F)"
+                                            : "Add to favorites (F)");
+  g_object_set_data_full(G_OBJECT(star), "cascara-fav-path", g_strdup(t->path),
+                         g_free);
+  g_signal_connect(star, "clicked", G_CALLBACK(on_fav_toggle_clicked), w);
+
   gtk_box_append(GTK_BOX(box), name);
   gtk_box_append(GTK_BOX(box), artist);
   gtk_box_append(GTK_BOX(box), album);
   gtk_box_append(GTK_BOX(box), dur);
+  gtk_box_append(GTK_BOX(box), star);
   gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
-  attach_row_ref(row, FALSE, track, group, artist, album);
+  /* The row itself carries the path too: the right-click menu reads it
+   * from wherever the press landed. */
+  g_object_set_data_full(G_OBJECT(row), "cascara-fav-path", g_strdup(t->path),
+                         g_free);
+  attach_row_ref(row, FALSE, track, group, artist, album, star);
+
   /* Draggable only while the flat, unsorted view is showing (RELEASE_GOALS
    * §3 "Move tracks"): attach_drag_source() is the whole drag side — see
    * that section for what a drop does to the canonical order. */
@@ -401,7 +546,7 @@ GtkWidget *make_header_row(const AlbumGroup *g, guint n_shown,
   gtk_box_append(GTK_BOX(box), title);
   gtk_box_append(GTK_BOX(box), meta_label);
   gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
-  attach_row_ref(row, TRUE, 0, group, NULL, NULL);
+  attach_row_ref(row, TRUE, 0, group, NULL, NULL, NULL);
   return row;
 }
 
@@ -1029,6 +1174,8 @@ void update_playlist_header(AppWin *w) {
   GString *s = g_string_new("Playlist");
   if (w->playlist_name && w->playlist_name[0])
     g_string_append_printf(s, " \342\200\224 %s", w->playlist_name); /* — */
+  if (w->favorites_view)
+    g_string_append(s, " \342\200\224 \342\230\205 Favorites"); /* — ★ Favorites */
   if (w->group_by_album)
     g_string_append(s, " \342\200\224 grouped by album");
   gtk_label_set_text(GTK_LABEL(w->playlist_header_label), s->str);
@@ -1041,6 +1188,46 @@ void bind_playlist(AppWin *w, const char *name ) {
   settings_save(w);
   update_playlist_header(w);
   refresh_playlist_menu(w);
+}
+
+/* ---- the Favorites view (RELEASE_GOALS 0.2.0 §1) ------------------- */
+
+/* Load the starred tracks into the live list as a scratch, unbound view —
+ * what the picker's pinned "★ Favorites" entry does. Unbinding first
+ * matters: a bound session dual-writes every save into the named playlist,
+ * and this view must never be poured into it. Paths that no longer exist
+ * are skipped, but their stars stay: bring the file back and the track
+ * returns with it (the documented by-path limitation cuts both ways). */
+void favorites_show(AppWin *w) {
+  if (!w->favorites)
+    favorites_init(w);
+  if (w->playlist_name && w->playlist_name[0])
+    bind_playlist(w, NULL);
+
+  GList *paths = NULL;
+  GHashTableIter it;
+  gpointer k, v;
+  g_hash_table_iter_init(&it, w->favorites);
+  while (g_hash_table_iter_next(&it, &k, &v)) {
+    if (g_file_test((const char *)k, G_FILE_TEST_IS_REGULAR))
+      paths = g_list_append(paths, g_strdup((const char *)k));
+  }
+
+  clear_live_playlist(w); /* also resets favorites_view */
+  w->favorites_view = TRUE;
+  if (paths) {
+    add_tracks(w, paths, FALSE, FALSE); /* steals `paths`; saves the session */
+  } else {
+    save_session(w); /* empty view: persist it, like Clear does */
+  }
+  update_playlist_header(w); /* "Playlist — ★ Favorites" */
+}
+
+void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  favorites_show(w);
 }
 
 void load_named_playlist(AppWin *w, const char *name) {
@@ -1170,6 +1357,16 @@ void on_name_prompt_ok(GtkButton *b, gpointer user_data) {
   if (!name) {
     show_alert_on(dlg, "Invalid playlist name", error);
     return; /* the prompt stays open to fix the name */
+  }
+  /* "Favorites" is the pinned built-in view (RELEASE_GOALS 0.2.0 §1): it
+   * cannot be renamed or deleted, and a saved playlist may not take the
+   * name either — otherwise the picker would show two "Favorites". */
+  if (!g_ascii_strcasecmp(name, "Favorites")) {
+    show_alert_on(dlg, "Name reserved",
+                  g_strdup("\342\200\234Favorites\342\200\235 is the built-in "
+                          "favorites view; a playlist cannot use that name."));
+    g_free(name);
+    return;
   }
   GKeyFile *kf = playlists_load();
   gboolean exists = kf && g_key_file_has_group(kf, name);
@@ -1444,6 +1641,39 @@ void refresh_playlist_menu(AppWin *w) {
    * list to a sliver and clipped rows. A minimum height keeps the list and
    * the action buttons at natural sizes; an over-tall popover simply overflows
    * the window edge, which it is free to draw over. */
+
+  /* Pinned Favorites entry (RELEASE_GOALS 0.2.0 §1): always the first row
+   * — even with no saved playlists — with a live count, and never
+   * renamable/deletable (Rename/Delete act on the bound playlist only, and
+   * "Favorites" is a reserved name, see on_name_prompt_ok). */
+  guint n_fav = w->favorites ? g_hash_table_size(w->favorites) : 0;
+  char *fav_label = n_fav
+                        ? g_strdup_printf("\342\230\205 Favorites (%u)", n_fav) /* ★ */
+                        : g_strdup("\342\230\205 Favorites");
+  GtkWidget *fav_btn = gtk_button_new_with_label(fav_label);
+  g_free(fav_label);
+  gtk_widget_add_css_class(fav_btn, "flat");
+  gtk_widget_add_css_class(fav_btn, "playlist-pick");
+  GtkWidget *fav_lbl = gtk_button_get_child(GTK_BUTTON(fav_btn));
+  if (GTK_IS_LABEL(fav_lbl)) {
+    gtk_label_set_xalign(GTK_LABEL(fav_lbl), 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(fav_lbl), PANGO_ELLIPSIZE_END);
+  }
+  if (w->favorites_view)
+    gtk_widget_add_css_class(fav_btn, "mode-active");
+  char *fav_tip = n_fav
+                      ? g_strdup_printf("Show the %u starred track%s — the "
+                                        "list follows the stars live",
+                                        n_fav, n_fav == 1 ? "" : "s")
+                      : g_strdup("No starred tracks yet — star a row with "
+                                 "its ☆ button or F");
+  gtk_widget_set_tooltip_text(fav_btn, fav_tip);
+  g_free(fav_tip);
+  g_signal_connect(fav_btn, "clicked",
+                   G_CALLBACK(on_favorites_pick_clicked), w);
+  gtk_box_append(GTK_BOX(box), fav_btn);
+  gtk_box_append(GTK_BOX(box),
+                 gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
   GKeyFile *kf = playlists_load();
   GSList *names = playlist_names(kf);

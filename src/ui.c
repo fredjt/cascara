@@ -151,13 +151,15 @@ RowRef *row_ref(GtkWidget *row) {
 }
 
 void attach_row_ref(GtkWidget *row, gboolean header, guint track,
-                           guint group, GtkWidget *artist, GtkWidget *album) {
+                           guint group, GtkWidget *artist, GtkWidget *album,
+                           GtkWidget *star) {
   RowRef *r = g_new(RowRef, 1);
   r->header = header;
   r->track = track;
   r->group = group;
   r->artist = artist;
   r->album = album;
+  r->star = star; /* borrowed; the row owns the widget tree */
   g_object_set_data_full(G_OBJECT(row), ROW_REF_KEY, r, g_free);
 }
 
@@ -1171,6 +1173,9 @@ void clear_live_playlist(AppWin *w) {
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
   w->current = G_MAXUINT;
+  /* Leaving whatever list was showing, the Favorites view goes with it
+   * (favorites_show() re-arms the flag right after its own clear). */
+  w->favorites_view = FALSE;
   invalidate_queue(w);
   rebuild_playlist_rows(w); /* empties the listbox, drops the album groups */
   gtk_adjustment_set_value(w->pos_adj, 0);
@@ -1468,8 +1473,15 @@ gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
       }
       return FALSE;
     case GDK_KEY_f:
+    case GDK_KEY_F:
       if (state & GDK_CONTROL_MASK) {
         gtk_widget_grab_focus(w->search_entry);
+        return TRUE;
+      }
+      /* Plain F: star the selected (else now-playing) track
+       * (RELEASE_GOALS 0.2.0 §1 "Favorites"). */
+      if (!(state & (GDK_ALT_MASK | GDK_SUPER_MASK))) {
+        favorites_toggle_selected(w);
         return TRUE;
       }
       return FALSE;

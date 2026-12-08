@@ -166,6 +166,15 @@ typedef struct {
   GtkWidget *playlist_menu_button; /* "Playlists" picker on the header row */
   GtkWidget *playlist_popover;     /* dialog window, rebuilt by refresh_playlist_menu() */
 
+  /* Favorites (RELEASE_GOALS 0.2.0 §1): per-path star state loaded from
+   * favorites.kf at launch and written back on every toggle. Keys are the
+   * canonical (realpath) Track paths — the same spelling add_tracks stores
+   * and the session writes. favorites_view is TRUE while the live list is
+   * the Favorites view: a scratch, unbound list of the starred tracks that
+   * follows the stars live (un-starring a row removes it). */
+  GHashTable *favorites;    /* path -> GINT_TO_POINTER(1); owned, never NULL after favorites_init */
+  gboolean favorites_view;
+
   /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the row currently
    * showing the insertion line, and which side the dragged track would
    * land on. Cleared on drag leave, drop, drag-end and drag-cancel. */
@@ -247,6 +256,8 @@ typedef struct {
   guint group;      /* index into w->groups */
   GtkWidget *artist; /* the row's artist label; hidden while the view is grouped */
   GtkWidget *album; /* the row's album label; hidden while the view is grouped */
+  GtkWidget *star;  /* the row's favorite star button (RELEASE_GOALS 0.2.0 §1);
+                     * NULL on header rows */
 } RowRef;
 
 typedef struct {
@@ -315,6 +326,19 @@ void clear_live_playlist(AppWin *w);
 void update_playlist_header(AppWin *w);
 void refresh_playlist_menu(AppWin *w);
 GKeyFile *playlists_load(void);
+
+/* Favorites (RELEASE_GOALS 0.2.0 §1): star wiring over the pure store in
+ * favorites.c. favorites_init loads the hash (idempotent; must run before
+ * the first rows are built); favorites_toggle_path flips one track's star,
+ * persists it, re-draws the row and — while the Favorites view is showing —
+ * removes an un-starred track from the live list; favorites_show loads the
+ * starred tracks into the list as a scratch, unbound view. */
+void favorites_init(AppWin *w);
+gboolean favorites_is_starred(AppWin *w, const char *path);
+void favorites_toggle_path(AppWin *w, const char *path);
+void favorites_toggle_selected(AppWin *w);
+void favorites_show(AppWin *w);
+void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data);
 void playlists_store(GKeyFile *kf);
 void player_watch_bus(gpointer w, Player *p);
 int pick_next(AppWin *w);
@@ -354,7 +378,7 @@ void seek_cancel(AppWin *w);
 void seek_begin(AppWin *w, double target);
 void seek_poll(AppWin *w);
 RowRef *row_ref(GtkWidget *row);
-void attach_row_ref(GtkWidget *row, gboolean header, guint track, guint group, GtkWidget *artist, GtkWidget *album);
+void attach_row_ref(GtkWidget *row, gboolean header, guint track, guint group, GtkWidget *artist, GtkWidget *album, GtkWidget *star);
 void select_current_row(AppWin *w);
 gboolean track_matches_filter(const Track *t, const char *needle_lc);
 void update_search_count(AppWin *w);

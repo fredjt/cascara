@@ -73,6 +73,7 @@ add_executable(cascara
   src/ui.c
   src/mpris.c
   src/m3u.c
+  src/favorites.c
   src/metadata.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
 )
@@ -122,3 +123,13 @@ target_link_libraries(test_m3u PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
 add_test(NAME m3u
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_m3u)
+
+# Favorites store (RELEASE_GOALS 0.2.0 §1): pure-GLib/GIO module over
+# favorites.kf; standalone CTest suite (the AppWin wiring in playlist.c is
+# not part of this harness, exactly like m3u.c vs. its UI callers).
+add_executable(test_favorites testaudio/test_favorites.c src/favorites.c)
+target_include_directories(test_favorites PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_favorites PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+add_test(NAME favorites
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_favorites)
