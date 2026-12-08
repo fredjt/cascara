@@ -3818,9 +3818,13 @@ static void on_remove_clicked(GtkButton *b, gpointer user_data) {
   /* Remove the track from the model. */
   Track *t = g_list_nth_data(w->tracks, idx);
   if (t) {
-    g_free(t->path); g_free(t->title); g_free(t->artist);
-    g_free(t->album); g_free(t->album_artist); g_free(t->date);
+    /* Unlink first, then release the whole Track: free_track frees the six
+     * strings AND the struct. The old inline block freed the strings only
+     * and leaked every removed Track (memory-audit item, RELEASE_GOALS 5).
+     * Unlinking before the free keeps g_list_remove's pointer comparison
+     * off freed memory. */
     w->tracks = g_list_remove(w->tracks, t);
+    free_track(t);
   }
 
   /* Keep the current index consistent. */
@@ -4679,6 +4683,14 @@ static gboolean on_window_close_request(GtkWidget *win, gpointer user_data) {
   /* The session's primary save trigger (RELEASE_GOALS §3): paths, order,
    * current track and live position all survive the close. */
   if (gap_debug()) g_printerr("[session] close-request: saving session\n");
+  /* Stop the UI tick BEFORE the window goes: a tick firing after destroy
+   * touched freed row/label widgets (Gtk-CRITICAL gtk_label_set_text on a
+   * dead label, and on WM-less displays a fatal BadDrawable during
+   * teardown). Memory-audit item, RELEASE_GOALS 5. */
+  if (w->tick_id) {
+    g_source_remove(w->tick_id);
+    w->tick_id = 0;
+  }
   settings_save(w); /* geometry rides along with the close (RELEASE_GOALS §2) */
   save_session(w);
   if (gap_debug()) g_printerr("[session] close-request: saved, quitting\n");
