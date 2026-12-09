@@ -1,0 +1,94 @@
+name: Fuzz
+
+# Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): the bounded fuzz
+# job, under the same ASan+UBSan configuration as the sanitizers job. Two
+# stages:
+#   1. tests/fuzz_driver.c — in-process mutation fuzz of the pure parser
+#      trio (metadata.cpp through its C ABI, m3u.c, favorites.c) over the
+#      testaudio corpus. Minutes budget + deterministic seed (inputs or
+#      derived from the run id), so any red run replays exactly.
+#   2. tests/fuzz_config.sh — the config/session keyfile loaders behind
+#      playlist.c, fuzzed through the real binary: private XDG_CONFIG_HOME
+#      per launch, one malformed config file at a time, media mutants
+#      through ::open, sanitizer/critical log checks (the MPRIS-probe
+#      policy: a crash is a bug).
+# Runs on demand (workflow_dispatch) and weekly (cron). A failing stage
+# uploads its crasher inputs and logs as artifacts; findings get fixed and
+# linked from the changelog, like the MPRIS one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Parser-fuzz minutes budget (stage 1)"
+        required: false
+        default: "10"
+      seed:
+        description: "Base seed (blank = derived from the run id)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "23 6 * * 1" # weekly, Mondays 06:23 UTC
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config xvfb \
+            libgtkmm-4.0-dev \
+            libgstreamer1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+
+      - name: Configure (ASan + UBSan)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Parser fuzz (in-process, budgeted)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -o pipefail
+          SEED="${{ inputs.seed }}"
+          [ -n "$SEED" ] || SEED=$((1000000000 + ${GITHUB_RUN_ID:-1} % 900000000))
+          MIN="${{ inputs.minutes }}"
+          MIN="${MIN:-10}"
+          echo "parser fuzz: ${MIN} min, base seed $SEED"
+          # Crashers land in the repo dir so the artifact step can grab them;
+          # the driver records the exact mutant + target before every call.
+          FUZZ_TMP="$PWD/fuzz-crash" FUZZ_SECONDS=$((MIN * 60)) \
+            ./build/test_fuzz 500 "$SEED" 2>&1 | tee fuzz-parser.log
+          if grep -q "GLib-CRITICAL" fuzz-parser.log; then
+            echo "GLib-CRITICAL emitted during the run:"
+            grep -m5 "GLib-CRITICAL" fuzz-parser.log
+            exit 1
+          fi
+
+      - name: Config/session fuzz (app level)
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          FUZZ_BUILD=build FUZZ_TIMEOUT=10 FUZZ_ARTIFACT_DIR="$PWD/fuzz-crash" \
+            bash tests/fuzz_config.sh
+
+      - name: Upload crashers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashers
+          path: |
+            fuzz-parser.log
+            fuzz-crash/
+          if-no-files-found: ignore

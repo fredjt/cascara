@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): bounded fuzz
+  coverage for the untrusted-input surfaces. `tests/fuzz_driver.c` mutates
+  the committed testaudio corpus (bit flips, truncations, splices, line
+  surgery, header-size corruption) and feeds the mutants to the metadata
+  readers, the M3U parser and the favorites store in-process — deterministic
+  per seed, and it records the exact mutant + target before every call, so a
+  crashing run leaves a reproducible input behind. `tests/fuzz_config.sh`
+  fuzzes the config/session keyfile loaders through the real binary (one
+  malformed file per launch — settings/playlists/favorites/session — plus
+  mutant media through `::open`). New `.github/workflows/fuzz.yml` runs both
+  on demand (`workflow_dispatch`: minutes + seed inputs) and weekly (cron);
+  CTest gains the driver as a smoke suite on every push. First campaign
+  (6 seeds × 86k mutants under ASan/UBSan/LSan + 39 app-level launches):
+  one real finding, fixed below; everything clean afterwards.
+
 - i18n groundwork (RELEASE_GOALS 0.2.0 §7): every user-visible string now
   goes through `_()`/`N_()` (new `src/i18n.h`) and the `pot` build target
   regenerates `po/cascara.pot` (130 msgids collected from `po/POTFILES.in`;
@@ -89,6 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated round-trip files.
 
 ### Fixed
+
+- `meta::duration_seconds`: a truncated "RIFF" + size stub (4–11 bytes) read
+  the "WAVE" FourCC out of bounds — a heap-buffer-overflow found by the new
+  fuzz driver on a mutant of a WAV fixture, the same untrusted-input shape
+  as the MPRIS crash. The RIFF branch now requires the full 12-byte header
+  before comparing; regression fixture `testaudio/trunc_riff.wav` plus a
+  `test_wave` case pin the behaviour.
 
 - MPRIS D-Bus interface: every method-call argument is now type-checked
   before extraction. `Properties.Set` carries its value inside a variant

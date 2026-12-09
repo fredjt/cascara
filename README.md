@@ -82,6 +82,27 @@ cmake --build build -j
 
 The stylesheet `ui.css` is copied next to the binary and loaded at startup.
 
+### Tests & fuzzing
+
+```sh
+ctest --test-dir build --output-on-failure   # metadata, m3u, favorites, notifications, fuzz smoke
+```
+
+The fuzz suite (`tests/fuzz_driver.c`) mutates the committed `testaudio/`
+corpus and feeds the mutants to the metadata readers, the M3U parser and the
+favorites store in-process; `tests/fuzz_config.sh` fuzzes the config/session
+keyfile loaders through the real binary. Longer, budgeted runs live in the
+Fuzz CI workflow (`.github/workflows/fuzz.yml`, also weekly via cron):
+
+```sh
+FUZZ_SECONDS=600 ./build/test_fuzz 500   # in-process parser fuzz, time-budgeted
+bash tests/fuzz_config.sh                # app-level config/session fuzz
+```
+
+Both are meant to run under ASan/UBSan; on a crash they leave the exact
+mutant behind (`$FUZZ_TMP/fuzz_slot.bin` + `fuzz_last.txt` pointer) for a
+reproducible bug report.
+
 ### Translation
 
 User-visible strings go through `_()` (see `src/i18n.h`) and are collected

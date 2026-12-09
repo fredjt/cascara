@@ -688,7 +688,11 @@ double duration_seconds(const std::string& path) {
     }
   }
   // WAV: RIFF....WAVE, find fmt + data chunks.
-  if (std::memcmp(d.data(), "RIFF", 4) == 0 && std::memcmp(d.data() + 8, "WAVE", 4) == 0) {
+  // d.size() >= 12: the "WAVE" check reads bytes 8..11 — a truncated
+  // "RIFF...." stub is 8 bytes (fuzz finding 2026-12-09, ASan
+  // heap-buffer-overflow on a RIFF header mutant of alpha60.wav).
+  if (d.size() >= 12 && std::memcmp(d.data(), "RIFF", 4) == 0 &&
+      std::memcmp(d.data() + 8, "WAVE", 4) == 0) {
     size_t off = 12;
     long long sr = 0, bytes = 0, blockalign = 0;
     while (off + 8 <= d.size()) {

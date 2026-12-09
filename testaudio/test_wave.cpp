@@ -33,6 +33,12 @@ int main() {
   expect_dur("testaudio/gamma60.wav", 60.0);
   // Non-RIFF and missing files: the reader must say "unknown" rather than guess.
   check(meta::duration_seconds("testaudio/tiny.bmp") < 0, "tiny.bmp: duration < 0");
+  // Fuzz regression (2026-12-09): an 8-byte "RIFF" + size stub used to read
+  // the "WAVE" FourCC out of bounds (ASan heap-buffer-overflow in
+  // duration_seconds, found by tests/fuzz_driver.c); the RIFF branch now
+  // requires the full 12-byte header before comparing.
+  check(meta::duration_seconds("testaudio/trunc_riff.wav") < 0,
+        "trunc_riff.wav: duration < 0");
   check(meta::duration_seconds("testaudio/does_not_exist.wav") < 0,
         "missing file: duration < 0");
   std::printf(failures ? "\n%d FAILURE(S)\n" : "\nall passed\n", failures);

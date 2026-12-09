@@ -173,6 +173,26 @@ add_test(NAME favorites
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_favorites)
 
+# Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): in-process mutation
+# fuzzer over the three pure parser modules — metadata.cpp through its C
+# ABI, m3u.c and favorites.c — the untrusted-input surfaces reachable
+# without GTK. Under the sanitizers build any memory error aborts, and the
+# driver records the exact mutant + target before every call
+# ($FUZZ_TMP/fuzz_last.txt + fuzz_slot.bin), so a crashing run leaves a
+# reproducible input behind. The config/session loaders behind playlist.c
+# are fuzzed through the real binary by tests/fuzz_config.sh; the Fuzz
+# workflow (workflow_dispatch + weekly cron) runs both with a minutes
+# budget. CTest gets the same binary as a smoke suite: a small iteration
+# count, seconds long, catching regressions on every push.
+add_executable(test_fuzz tests/fuzz_driver.c src/metadata.cpp src/m3u.c
+                                              src/favorites.c)
+target_include_directories(test_fuzz PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_fuzz PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+add_test(NAME fuzz
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_fuzz 60)
+
 # Track-change notifications (RELEASE_GOALS 0.2.0 §3): pure body assembly +
 # send safety over GIO; the live session-bus path is covered by the CI
 # notification E2E step (tests/notify_probe.c), like the MPRIS regression.
