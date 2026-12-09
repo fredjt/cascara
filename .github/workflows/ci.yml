@@ -76,7 +76,14 @@ jobs:
 
       - name: Configure (ASan + UBSan)
         run: |
+          # RelWithDebInfo's default flags carry -DNDEBUG, which compiles
+          # every assert() out of the test suites — two real bugs (a
+          # vacuous smart_eval on empty rules, a favorites fixture with a
+          # stray invalid-UTF-8 byte) hid behind it until assertions went
+          # live. Override the build-type flags: keep -O2 -g, drop NDEBUG.
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g" \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g"
 

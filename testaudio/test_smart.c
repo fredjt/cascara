@@ -122,7 +122,8 @@ static void test_keyfile_persistence(void) {
                              smart_rule_new(SMART_FIELD_LENGTH, SMART_OP_GREATER, "300"));
   GList *store = g_list_append(g_list_append(NULL, one), two);
   smart_store(kf, store);
-  g_list_free(store);
+  /* smart_store copies what it serializes; the test still owns one/two. */
+  g_list_free_full(store, (GDestroyNotify)smart_playlist_free);
 
   GList *loaded = smart_load(kf);
   assert(g_list_length(loaded) == 2); /* the "Road Trip" group stays out */

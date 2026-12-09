@@ -159,6 +159,10 @@ static gboolean rule_matches(const SmartRule *r, const Track *t) {
 gboolean smart_eval(const SmartPlaylist *p, const Track *t) {
   if (!p || !t)
     return FALSE;
+  /* An empty rule set matches nothing: a view bound to zero criteria shows
+   * no tracks rather than the whole library (the vacuous-AND reading). */
+  if (!p->rules)
+    return FALSE;
   for (GList *l = p->rules; l; l = l->next)
     if (!rule_matches(l->data, t))
       return FALSE;
