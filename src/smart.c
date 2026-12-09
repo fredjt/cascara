@@ -1,4 +1,4 @@
-#include "src/smart.h"
+#include "smart.h"
 
 #include <string.h>
 

@@ -78,6 +78,7 @@ add_executable(cascara
   src/mpris.c
   src/m3u.c
   src/favorites.c
+  src/smart.c
   src/notify.c
   src/metadata.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c

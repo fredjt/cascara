@@ -10,6 +10,7 @@
 #include <gio/gio.h>
 #include <gst/gst.h>
 #include "i18n.h"
+#include "smart.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -1135,7 +1136,10 @@ GSList *playlist_names(GKeyFile *kf) {
   gsize n = 0;
   gchar **groups = g_key_file_get_groups(kf, &n);
   for (gsize i = 0; i < n; i++)
-    names = g_slist_prepend(names, g_strdup(groups[i]));
+    /* The "rules" key marks a smart playlist (smart.h); it is not a named
+     * playlist and must not bind as one. */
+    if (!g_key_file_has_key(kf, groups[i], "rules", NULL))
+      names = g_slist_prepend(names, g_strdup(groups[i]));
   g_strfreev(groups);
   return g_slist_sort(names, cmp_playlist_name);
 }
@@ -1232,6 +1236,142 @@ void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data) {
   AppWin *w = user_data;
   gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
   favorites_show(w);
+}
+
+/* ---- Smart playlists (RELEASE_GOALS 0.2.0 §1) ------------------------- */
+
+static SmartPlaylist *smart_find(AppWin *w, const char *name) {
+  for (GList *l = w->smart; l; l = l->next)
+    if (g_strcmp0(((SmartPlaylist *)l->data)->name, name) == 0)
+      return l->data;
+  return NULL;
+}
+
+/* Load the saved rule sets at launch; a missing or broken playlists.ini
+ * simply leaves the picker without smart entries. */
+void smart_init(AppWin *w) {
+  GList *loaded = NULL;
+  GKeyFile *kf = playlists_load();
+  if (kf) {
+    loaded = smart_load(kf);
+    g_key_file_free(kf);
+  }
+  g_list_free_full(w->smart, (GDestroyNotify)smart_playlist_free);
+  w->smart = loaded;
+}
+
+static guint smart_count(AppWin *w, const SmartPlaylist *p) {
+  guint n = 0;
+  for (GList *l = w->tracks; l; l = l->next)
+    if (smart_eval(p, l->data))
+      n++;
+  return n;
+}
+
+/* Write the rule sets back, replacing every previous smart group: Delete
+ * must really delete, and a group for a removed name must not linger in the
+ * same file the named playlists live in. */
+void smart_persist(AppWin *w) {
+  GKeyFile *kf = g_key_file_new();
+  char *path = playlists_path();
+  if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+    g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL);
+  g_free(path);
+  gsize ng = 0;
+  gchar **groups = g_key_file_get_groups(kf, &ng);
+  for (gsize i = 0; i < ng; i++)
+    if (g_key_file_has_key(kf, groups[i], "rules", NULL))
+      g_key_file_remove_group(kf, groups[i], NULL);
+  g_strfreev(groups);
+  smart_store(kf, w->smart);
+  playlists_store(kf);
+  g_key_file_free(kf);
+}
+
+/* Bind a smart playlist as a live view, the way favorites_show() does for
+ * the stars: evaluate the current list, hand the matches to add_tracks(),
+ * and let later mutations keep the view honest (smart_filter_view on add). */
+void smart_show(AppWin *w, const char *name) {
+  SmartPlaylist *p = smart_find(w, name);
+  if (!p)
+    return;
+  if (w->playlist_name && w->playlist_name[0])
+    bind_playlist(w, NULL);
+
+  GList *paths = NULL;
+  for (GList *l = w->tracks; l; l = l->next)
+    if (smart_eval(p, l->data))
+      paths = g_list_append(paths, g_strdup(((Track *)l->data)->path));
+
+  clear_live_playlist(w); /* resets favorites_view; smart flags follow */
+  w->favorites_view = FALSE;
+  w->smart_view = TRUE;
+  g_free(w->smart_bound);
+  w->smart_bound = g_strdup(name);
+  if (paths)
+    add_tracks(w, paths, FALSE, FALSE); /* steals `paths` */
+  else
+    save_session(w); /* empty view: persist it, like Clear does */
+  update_playlist_header(w);
+  refresh_playlist_menu(w);
+}
+
+/* The live half of "updates as tracks are added": called from add_tracks()
+ * while a smart view is bound, so a track that fails the rules never lands
+ * in the list. Removals need no hook — the row is already gone from
+ * w->tracks. */
+void smart_filter_view(AppWin *w) {
+  if (!w->smart_view || !w->smart_bound)
+    return;
+  SmartPlaylist *p = smart_find(w, w->smart_bound);
+  if (!p)
+    return;
+  for (GList *l = w->tracks; l;) {
+    GList *next = l->next;
+    if (!smart_eval(p, l->data)) {
+      w->tracks = g_list_delete_link(w->tracks, l);
+      free_track(l->data);
+    }
+    l = next;
+  }
+  guint len = g_list_length(w->tracks);
+  if (w->current != G_MAXUINT && w->current >= len)
+    w->current = len ? 0 : G_MAXUINT;
+}
+
+static void on_smart_pick_clicked(GtkButton *btn, gpointer user_data) {
+  AppWin *w = user_data;
+  const char *name =
+      (const char *)g_object_get_data(G_OBJECT(btn), "cascara-name");
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  smart_show(w, name);
+}
+
+static void on_smart_delete_clicked(GtkButton *btn, gpointer user_data) {
+  AppWin *w = user_data;
+  const char *name =
+      (const char *)g_object_get_data(G_OBJECT(btn), "cascara-name");
+  GList *prev = NULL;
+  for (GList *l = w->smart; l; l = l->next) {
+    if (g_strcmp0(((SmartPlaylist *)l->data)->name, name) == 0) {
+      SmartPlaylist *p = l->data;
+      if (prev)
+        prev->next = l->next;
+      else
+        w->smart = l->next;
+      g_list_free_1(l);
+      smart_playlist_free(p);
+      break;
+    }
+    prev = l;
+  }
+  if (w->smart_bound && g_strcmp0(w->smart_bound, name) == 0) {
+    w->smart_view = FALSE; /* the live rows stay; they are just unfiltered */
+    g_free(w->smart_bound);
+    w->smart_bound = NULL;
+  }
+  smart_persist(w);
+  refresh_playlist_menu(w);
 }
 
 void load_named_playlist(AppWin *w, const char *name) {
@@ -1676,13 +1816,47 @@ void refresh_playlist_menu(AppWin *w) {
   g_signal_connect(fav_btn, "clicked",
                    G_CALLBACK(on_favorites_pick_clicked), w);
   gtk_box_append(GTK_BOX(box), fav_btn);
+
+  /* Smart playlists sit right next to Favorites (RELEASE_GOALS 0.2.0 §1):
+   * the same live-view binding on the row, Delete here; editing the rules
+   * is the dialog's job. */
+  for (GList *sl = w->smart; sl; sl = sl->next) {
+    SmartPlaylist *p = sl->data;
+    guint n_match = smart_count(w, p);
+    char *label = g_strdup_printf("%s (%u)", p->name, n_match);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget *btn = gtk_button_new_with_label(label);
+    g_free(label);
+    gtk_widget_add_css_class(btn, "flat");
+    gtk_widget_add_css_class(btn, "playlist-pick");
+    gtk_widget_set_hexpand(btn, TRUE);
+    GtkWidget *lbl = gtk_button_get_child(GTK_BUTTON(btn));
+    if (GTK_IS_LABEL(lbl)) {
+      gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
+      gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    }
+    if (w->smart_bound && g_strcmp0(w->smart_bound, p->name) == 0)
+      gtk_widget_add_css_class(btn, "mode-active");
+    g_object_set_data_full(G_OBJECT(btn), "cascara-name", g_strdup(p->name),
+                           g_free);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_smart_pick_clicked), w);
+    GtkWidget *del = gtk_button_new_with_label(_("Delete"));
+    gtk_widget_add_css_class(del, "flat");
+    g_object_set_data_full(G_OBJECT(del), "cascara-name", g_strdup(p->name),
+                           g_free);
+    g_signal_connect(del, "clicked", G_CALLBACK(on_smart_delete_clicked), w);
+    gtk_box_append(GTK_BOX(row), btn);
+    gtk_box_append(GTK_BOX(row), del);
+    gtk_box_append(GTK_BOX(box), row);
+  }
+
   gtk_box_append(GTK_BOX(box),
                  gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
   GKeyFile *kf = playlists_load();
   GSList *names = playlist_names(kf);
 
-  if (!names) {
+  if (!names && !w->smart) {
     GtkWidget *hint = gtk_label_new(_("No saved playlists yet"));
     gtk_widget_add_css_class(hint, "search-count");
     gtk_widget_set_halign(hint, GTK_ALIGN_START);

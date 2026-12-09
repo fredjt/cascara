@@ -184,6 +184,12 @@ typedef struct {
    * follows the stars live (un-starring a row removes it). */
   GHashTable *favorites;    /* path -> GINT_TO_POINTER(1); owned, never NULL after favorites_init */
   gboolean favorites_view;
+  /* Smart playlists (RELEASE_GOALS 0.2.0 §1): saved rule sets (smart.h)
+   * evaluated into a live view the way the Favorites view follows the
+   * stars. smart_bound names the bound playlist while the view is live. */
+  gboolean smart_view;
+  char *smart_bound; /* owned; NULL when no smart view is bound */
+  GList *smart;      /* SmartPlaylist* from smart.h, loaded by smart_init */
 
   /* Drag-to-reorder (RELEASE_GOALS §3 "Move tracks"): the row currently
    * showing the insertion line, and which side the dragged track would
@@ -353,6 +359,10 @@ void favorites_toggle_path(AppWin *w, const char *path);
 void favorites_toggle_selected(AppWin *w);
 void favorites_show(AppWin *w);
 void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data);
+void smart_init(AppWin *w);
+void smart_show(AppWin *w, const char *name);
+void smart_filter_view(AppWin *w);
+void smart_persist(AppWin *w);
 void playlists_store(GKeyFile *kf);
 void player_watch_bus(gpointer w, Player *p);
 int pick_next(AppWin *w);

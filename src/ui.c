@@ -542,6 +542,10 @@ static void add_tracks_ext(AppWin *w, GList *paths,
   }
   g_list_free(fresh);
   g_hash_table_destroy(have);
+  /* Live smart view: a just-added track that fails the rules never belongs
+   * to the bound list (RELEASE_GOALS 0.2.0 §1). */
+  if (w->smart_view)
+    smart_filter_view(w);
   /* The rows are rebuilt as a whole (album groups may have moved) rather than
    * appended one by one, so a new track lands in the right album. */
   rebuild_playlist_rows(w);
