@@ -845,6 +845,7 @@ GdkSurface *x11_surface_of(GtkWidget *win) {
  * reparenting WM), they are guarded by x11_available() so they never run
  * on Wayland, and until GTK 5 there is no other way to do it — hence the
  * scoped pragma instead of rewritten code. */
+#ifdef CASCARA_HAVE_X11
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
@@ -877,6 +878,19 @@ void x11_window_move_to(GtkWidget *win, int x, int y) {
 }
 
 #pragma GCC diagnostic pop
+#else
+/* Built without libX11 (a Flatpak SDK may not ship libx11-dev, and the
+ * X11 symbols would otherwise fail the link): position handling degrades
+ * to size-only — exactly the Wayland behavior — instead of not building. */
+gboolean x11_window_position(GtkWidget *win, int *x, int *y) {
+  (void)win; (void)x; (void)y;
+  return FALSE;
+}
+
+void x11_window_move_to(GtkWidget *win, int x, int y) {
+  (void)win; (void)x; (void)y;
+}
+#endif
 
 
 

@@ -89,6 +89,10 @@ target_link_libraries(cascara PRIVATE
 )
 if(X11_FOUND)
   target_link_libraries(cascara PRIVATE PkgConfig::X11)
+  # ui.c compiles the Xlib geometry path only with libX11 present; without
+  # it the position code falls back to inert stubs (Wayland-like) so a SDK
+  # without libx11-dev — the Flatpak case — still links.
+  target_compile_definitions(cascara PRIVATE CASCARA_HAVE_X11)
 endif()
 target_include_directories(cascara PRIVATE src)
 

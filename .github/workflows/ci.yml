@@ -336,8 +336,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder xvfb pulseaudio
 
-      - name: Add flathub remote
-        run: sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Add flathub remote and install SDK
+        run: |
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          # flatpak-builder does not fetch the runtime/SDK itself: it fails
+          # with "Unable to find sdk" unless the branch is installed first.
+          # The branch comes from the manifest so the two cannot drift.
+          sdk=$(python3 -c 'import json; m = json.load(open("flatpak/io.github.fredjt.cascara.json")); print(m["sdk"] + "//" + m["runtime-version"])')
+          sudo flatpak install -y "$sdk"
 
       - name: Build bundle
         run: |
