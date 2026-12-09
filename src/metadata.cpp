@@ -3,7 +3,9 @@
 
 #include <glib.h>
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -128,6 +130,158 @@ int parse_track_number(const std::string& s) {
   return any ? static_cast<int>(v) : 0;
 }
 
+// ReplayGain (RELEASE_GOALS 0.2.0 §2). One gain/peak pair from whichever tag
+// source wrote it; peaks are linear (1.0 = full scale), gains in dB.
+struct RgSlot {
+  bool has_gain = false;
+  double gain_db = 0;
+  bool has_peak = false;
+  double peak = 0;
+};
+
+// All ReplayGain sources a file may carry. Sources do not mix across
+// containers (RVA2/TXXX are ID3v2; the REPLAYGAIN_* keys live in Vorbis
+// comments), so the order only matters within ID3v2.
+struct RgSources {
+  RgSlot rva2_track, rva2_album;     // RVA2 frame, master channel
+  RgSlot shibby;                     // TXXX:ReplayGain "<gain> dB / <peak>"
+  RgSlot legacy_track, legacy_album; // TXXX:replaygain_* / REPLAYGAIN_* keys
+};
+
+// Leading float of a ReplayGain value: "-6.40 dB" -> -6.4, "0.980000" -> 0.98.
+// False when the string starts with no number at all.
+bool rg_parse_double(const std::string& s, double* out) {
+  char* end = nullptr;
+  double v = std::strtod(s.c_str(), &end);
+  if (end == s.c_str()) return false;
+  *out = v;
+  return true;
+}
+
+// RVA2 ("Relative volume adjustment (2)", ID3v2.4): identification string
+// (NUL-terminated, no text-encoding byte), then per-channel entries
+//   type(1) | gain(2, signed BE, dB * 512) | peak_bits(1) | peak(ceil(bits/8), BE)
+// Only the master-volume channel (type 1) carries ReplayGain. Identifications
+// are matched with or without the "ReplayGain&" prefix foobar2000 writes;
+// peaks decode with the XMMS-era convention GStreamer documents (integer /
+// 2^(round_up_8(bits) - 1)); bits 0 or > 64 mean "no peak".
+void parse_rva2(const uint8_t* body, size_t blen, RgSources& s) {
+  size_t i = 0;
+  while (i < blen && body[i]) ++i;
+  if (i >= blen) return; // unterminated identification
+  std::string lid(reinterpret_cast<const char*>(body), i);
+  for (auto& c : lid)
+    c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+  const std::string pfx = "replaygain&";
+  if (lid.compare(0, pfx.size(), pfx) == 0) lid.erase(0, pfx.size());
+  RgSlot* slot = nullptr;
+  if (lid == "track") slot = &s.rva2_track;
+  else if (lid == "album") slot = &s.rva2_album;
+  if (!slot || slot->has_gain) return; // first frame per identification wins
+  size_t pos = i + 1; // skip the NUL
+  bool got = false;
+  while (pos + 4 <= blen) {
+    uint8_t chan = body[pos];
+    uint8_t bits = body[pos + 3];
+    size_t nbytes = (bits + 7) / 8;
+    size_t next = pos + 4 + nbytes;
+    if (next > blen) break; // truncated entry: stop here
+    if (chan == 1 && !got) {
+      int16_t raw = static_cast<int16_t>(
+          (static_cast<uint16_t>(body[pos + 1]) << 8) | body[pos + 2]);
+      got = true;
+      slot->has_gain = true;
+      slot->gain_db = raw / 512.0;
+      if (bits > 0 && bits <= 64) {
+        uint64_t v = 0;
+        for (size_t k = 0; k < nbytes; ++k) v = (v << 8) | body[pos + 4 + k];
+        unsigned exp = ((bits + 7) / 8) * 8 - 1;
+        slot->has_peak = true;
+        slot->peak = static_cast<double>(v) / static_cast<double>(1ULL << exp);
+      }
+    }
+    pos = next;
+  }
+}
+
+// TXXX frames carrying ReplayGain: the shibby-style single frame
+// (description "ReplayGain", value "<gain> dB / <peak>") and the v2.3-era
+// per-key frames ("replaygain_track_gain" and friends, what foobar2000
+// writes into ID3v2.3 tags).
+void parse_txxx_rg(const uint8_t* body, size_t blen, RgSources& s) {
+  if (blen < 2) return;
+  uint8_t enc = body[0];
+  size_t i = 1;
+  if (enc == 1 || enc == 2) { // UTF-16: description ends at a 0x0000 pair
+    while (i + 1 < blen && !(body[i] == 0 && body[i + 1] == 0)) i += 2;
+    if (i + 1 >= blen) return;
+    i += 2;
+  } else {
+    while (i < blen && body[i]) ++i;
+    if (i >= blen) return;
+    ++i;
+  }
+  std::string desc = decode_id3_text(enc, body + 1, i - 2);
+  std::string val = decode_id3_text(enc, body + i, blen - i);
+  std::string lid = desc;
+  for (auto& c : lid)
+    c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+  double gain = 0, peak = 0;
+  if (lid == "replaygain") {
+    if (!rg_parse_double(val, &gain)) return;
+    auto slash = val.find('/');
+    if (slash != std::string::npos) rg_parse_double(val.substr(slash + 1), &peak);
+    if (s.shibby.has_gain) return;
+    s.shibby.has_gain = true;
+    s.shibby.gain_db = gain;
+    if (peak > 0) {
+      s.shibby.has_peak = true;
+      s.shibby.peak = peak;
+    }
+    return;
+  }
+  RgSlot* slot = nullptr;
+  bool is_peak = false;
+  if (lid == "replaygain_track_gain") { slot = &s.legacy_track; is_peak = false; }
+  else if (lid == "replaygain_track_peak") { slot = &s.legacy_track; is_peak = true; }
+  else if (lid == "replaygain_album_gain") { slot = &s.legacy_album; is_peak = false; }
+  else if (lid == "replaygain_album_peak") { slot = &s.legacy_album; is_peak = true; }
+  else return;
+  double v = 0;
+  if (!rg_parse_double(val, &v)) return;
+  if (is_peak) {
+    if (slot->has_peak) return;
+    slot->has_peak = true;
+    slot->peak = v;
+  } else {
+    if (slot->has_gain) return;
+    slot->has_gain = true;
+    slot->gain_db = v;
+  }
+}
+
+// Pick the effective ReplayGain: track gain before album gain (0.1.0's
+// loudnorm fallback order), sources scanned in spec order: RVA2 frame, then
+// the shibby TXXX, then the legacy/vorbis keys. Positive gains are capped by
+// the peak-clipping guard, the same policy rgvolume and rglimiter apply
+// (0.1.0 §1): a boost may not push the declared peak past 0 dBFS, and with no
+// peak tag no boost is applied at all.
+void resolve_replaygain(const RgSources& s, Tags& t) {
+  const RgSlot* order[] = {&s.rva2_track, &s.shibby, &s.legacy_track,
+                           &s.rva2_album, &s.legacy_album};
+  for (const RgSlot* slot : order) {
+    if (!slot->has_gain) continue;
+    double gain = slot->gain_db;
+    double peak = slot->has_peak ? slot->peak : 0.0;
+    if (gain > 0)
+      gain = peak > 0 ? std::min(gain, -20.0 * std::log10(peak)) : 0.0;
+    t.rg_has_gain = true;
+    t.rg_gain_db = gain;
+    t.rg_peak = peak;
+    return;
+  }
+}
+
 // ID3v2 frame IDs are 4 chars from [A-Z0-9].
 bool valid_frame_id(const uint8_t* p) {
   for (int i = 0; i < 4; ++i)
@@ -165,7 +319,7 @@ void parse_apic(const uint8_t* body, size_t blen, Tags& t) {
   t.cover.data.assign(body + i, body + blen);
 }
 
-void read_id3v2(const std::vector<uint8_t>& d, Tags& t) {
+void read_id3v2(const std::vector<uint8_t>& d, Tags& t, RgSources& s) {
   if (d.size() < 10 || d[0] != 'I' || d[1] != 'D' || d[2] != '3') return;
   // Header: "ID3" ver(1) flags(1) size(4, sync-safe). Frames start at byte 10.
   uint8_t ver = d[3];
@@ -183,6 +337,12 @@ void read_id3v2(const std::vector<uint8_t>& d, Tags& t) {
       // parse_apic() consumes the text-encoding byte itself: hand it the
       // complete frame body.
       parse_apic(d.data() + off + 10, static_cast<size_t>(fsz), t);
+    } else if (std::strcmp(id, "RVA2") == 0) {
+      // ReplayGain frame (RELEASE_GOALS 0.2.0 §2): binary body, no
+      // text-encoding byte, so it must not fall into the text branch below.
+      parse_rva2(d.data() + off + 10, static_cast<size_t>(fsz), s);
+    } else if (std::strcmp(id, "TXXX") == 0) {
+      parse_txxx_rg(d.data() + off + 10, static_cast<size_t>(fsz), s);
     } else if (fsz >= 1) {
       // Text frames: the first body byte is the encoding selector; the text
       // starts one byte later. (Decoding from byte 0 would prepend a control
@@ -247,15 +407,15 @@ bool parse_flac_picture(const uint8_t* p, size_t n, Cover& c) {
   return true;
 }
 
-void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t);
+void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t, RgSources& s);
 
 // Parse an Ogg Vorbis comment header packet: 0x03 "vorbis" marker, then the
 // shared comment body (see parse_vorbis_comment_body).
-void parse_vorbis_comment(const std::vector<uint8_t>& p, Tags& t) {
+void parse_vorbis_comment(const std::vector<uint8_t>& p, Tags& t, RgSources& s) {
   if (p.size() < 11 || p[0] != 0x03 ||
       std::memcmp(p.data() + 1, "vorbis", 6) != 0)
     return;
-  parse_vorbis_comment_body(p.data() + 7, p.size() - 7, t);
+  parse_vorbis_comment_body(p.data() + 7, p.size() - 7, t, s);
 }
 
 // Parse the body of a Vorbis comment structure (all integers little-endian):
@@ -264,7 +424,7 @@ void parse_vorbis_comment(const std::vector<uint8_t>& p, Tags& t) {
 //           "KEY=VALUE" with a 4-byte LE length prefix, and finally a single
 //           0x01 terminator (Ogg packets) / nothing more (FLAC blocks).
 // `p` points at the vendor-length field; `size` is the remaining byte count.
-void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t) {
+void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t, RgSources& s) {
   size_t pos = 0;
   long long vlen = le_int_span(p, size, pos, 4); // vendor string length
   if (vlen < 0 || pos + 4 + static_cast<size_t>(vlen) > size) return;
@@ -296,6 +456,33 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t) {
         t.track = parse_track_number(v);
       else if ((k == "discnumber" || k == "disc") && t.disc == 0)
         t.disc = parse_track_number(v);
+      // ReplayGain keys (RELEASE_GOALS 0.2.0 §2): same four names the
+      // foobar2000 TXXX convention uses, values "<gain> dB" / "<peak>".
+      else if (k == "replaygain_track_gain" && !s.legacy_track.has_gain) {
+        double g2 = 0;
+        if (rg_parse_double(v, &g2)) {
+          s.legacy_track.has_gain = true;
+          s.legacy_track.gain_db = g2;
+        }
+      } else if (k == "replaygain_track_peak" && !s.legacy_track.has_peak) {
+        double p2 = 0;
+        if (rg_parse_double(v, &p2)) {
+          s.legacy_track.has_peak = true;
+          s.legacy_track.peak = p2;
+        }
+      } else if (k == "replaygain_album_gain" && !s.legacy_album.has_gain) {
+        double g2 = 0;
+        if (rg_parse_double(v, &g2)) {
+          s.legacy_album.has_gain = true;
+          s.legacy_album.gain_db = g2;
+        }
+      } else if (k == "replaygain_album_peak" && !s.legacy_album.has_peak) {
+        double p2 = 0;
+        if (rg_parse_double(v, &p2)) {
+          s.legacy_album.has_peak = true;
+          s.legacy_album.peak = p2;
+        }
+      }
       else if (k == "metadata_block_picture" && t.cover.empty()) {
         // Base64-encoded FLAC picture structure (see parse_flac_picture).
         // Some writers split the base64 over lines; keep only alphabet chars.
@@ -320,7 +507,7 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t) {
 // Walk FLAC metadata blocks ("fLaC" + header/size/type blocks), decoding
 // VORBIS_COMMENT (type 4) tags and the first PICTURE (type 6) block. Blocks
 // are walked to the end: writers may order PICTURE before VORBIS_COMMENT.
-void read_flac(const std::vector<uint8_t>& d, Tags& t) {
+void read_flac(const std::vector<uint8_t>& d, Tags& t, RgSources& s) {
   if (d.size() < 8 || std::memcmp(d.data(), "fLaC", 4) != 0) return;
   size_t off = 4;
   bool comment_parsed = false;
@@ -333,7 +520,7 @@ void read_flac(const std::vector<uint8_t>& d, Tags& t) {
     // would skip the block entirely and lose the album fields with it.
     if (btype == 4 && !comment_parsed) {
       comment_parsed = true;
-      parse_vorbis_comment_body(d.data() + off + 4, static_cast<size_t>(len), t);
+      parse_vorbis_comment_body(d.data() + off + 4, static_cast<size_t>(len), t, s);
     } else if (btype == 6 && t.cover.empty())
       parse_flac_picture(d.data() + off + 4, static_cast<size_t>(len), t.cover);
     off += 4 + static_cast<size_t>(len);
@@ -347,7 +534,7 @@ void read_flac(const std::vector<uint8_t>& d, Tags& t) {
 // first pages, but a large METADATA_BLOCK_PICTURE comment spans many pages
 // (each Ogg page carries at most ~64 KiB), so the cover-reading path allows
 // more pages than the cheap per-add tag read.
-void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t, int max_pages) {
+void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t, int max_pages, RgSources& s) {
   size_t off = 0;
   std::vector<uint8_t> pending; // packet carried across page boundaries
   for (int page = 0; page < max_pages && off + 27 <= d.size(); ++page) {
@@ -370,7 +557,7 @@ void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t, int max_pages)
       pending.insert(pending.end(), d.data() + data_off, d.data() + data_off + L);
       data_off += L;
       if (L < 255) { // end of packet
-        parse_vorbis_comment(pending, t);
+        parse_vorbis_comment(pending, t, s);
         new_packet = true;
       }
     }
@@ -399,12 +586,14 @@ constexpr int VORBIS_PAGES_COVER = 160; // ~10 MiB of pages worst case
 static Tags fill_tags(const std::vector<uint8_t>& d, int vorbis_pages) {
   Tags t;
   if (d.size() < 4) return t;
+  RgSources s;
   if (d[0] == 'I' && d[1] == 'D' && d[2] == '3')
-    read_id3v2(d, t);
+    read_id3v2(d, t, s);
   else if (std::memcmp(d.data(), "OggS", 4) == 0)
-    read_vorbis_comments(d, t, vorbis_pages);
+    read_vorbis_comments(d, t, vorbis_pages, s);
   else if (std::memcmp(d.data(), "fLaC", 4) == 0)
-    read_flac(d, t);
+    read_flac(d, t, s);
+  resolve_replaygain(s, t);
   return t;
 }
 
@@ -427,7 +616,7 @@ static char* dup_or_null(const std::string& s) {
 
 extern "C" void meta_read_tags(const char* path, MetaTags* out) {
   if (!out) return;
-  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0};
+  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
   Tags t = read_tags(path ? path : "");
   out->title = dup_or_null(t.title);
   out->artist = dup_or_null(t.artist);
@@ -436,6 +625,8 @@ extern "C" void meta_read_tags(const char* path, MetaTags* out) {
   out->date = dup_or_null(t.date);
   out->track = t.track;
   out->disc = t.disc;
+  out->rg_has_gain = t.rg_has_gain;
+  out->rg_gain_db = t.rg_gain_db;
 }
 
 extern "C" void meta_tags_free(MetaTags* t) {
@@ -445,7 +636,7 @@ extern "C" void meta_tags_free(MetaTags* t) {
   g_free(t->album);
   g_free(t->album_artist);
   g_free(t->date);
-  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0};
+  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
 }
 
 // Embedded cover art of `path`, or nothing (both out-params NULL) when the

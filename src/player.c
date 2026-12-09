@@ -1,8 +1,9 @@
 // Cascara — a feature-rich GTK4 music player for Linux.
 //
 // UI:      GTK 4 (C)
-// Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! [rgvolume !] volume ! autoaudiosink"
-//          (rgvolume = optional per-track loudness normalization, RELEASE_GOALS §1)
+// Audio:   GStreamer pipeline "filesrc ! decodebin ! audioconvert ! [rgain !][rgvolume !] volume ! autoaudiosink"
+//          (rgain = ReplayGain tag gain baked into a volume element, 0.2.0 §2;
+//          rgvolume = optional per-track loudness normalization, §1)
 // Tags:    built-in ID3v2 / Vorbis-comment readers + FLAC/WAV duration (metadata.cpp, C++)
 
 #include <gtk/gtk.h>
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <unistd.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -84,14 +86,25 @@ gboolean on_buf_trace(GstPad *pad, GstPadProbeInfo *info, gpointer u) {
   return GST_PAD_PROBE_OK;
 }
 
-GstElement *build_playback_pipeline(const char *path, gboolean loudnorm) {
+GstElement *build_playback_pipeline(const char *path, gboolean loudnorm,
+                                    double rg_gain_db) {
+  /* RELEASE_GOALS 0.2.0 §2: with a ReplayGain tag on the track the gain is
+   * baked into a dedicated volume element here — exact, dependency-free, and
+   * the peak-clipping guard already ran in the tag reader (metadata.cpp).
+   * Without one, the optional per-track rgvolume element rides along when
+   * loudness normalization is on (0.1.0 §1), so album-gain fallback keeps
+   * working for files that carry no tags of their own. */
+  gboolean tag_gain = loudnorm && rg_gain_db != 0.0;
   GError *err = NULL;
   GstElement *pipe = gst_parse_launch(
-      loudnorm
-          ? "filesrc name=src ! decodebin ! audioconvert ! rgvolume name=lnorm"
+      tag_gain
+          ? "filesrc name=src ! decodebin ! audioconvert ! volume name=rgain"
             " ! volume name=vol ! autoaudiosink"
-          : "filesrc name=src ! decodebin ! audioconvert ! volume name=vol"
-            " ! autoaudiosink",
+          : loudnorm
+              ? "filesrc name=src ! decodebin ! audioconvert !"
+                " rgvolume name=lnorm ! volume name=vol ! autoaudiosink"
+              : "filesrc name=src ! decodebin ! audioconvert ! volume name=vol"
+                " ! autoaudiosink",
       &err);
   if (!pipe) {
     if (err)
@@ -102,7 +115,14 @@ GstElement *build_playback_pipeline(const char *path, gboolean loudnorm) {
   GstElement *src = gst_bin_get_by_name(GST_BIN(pipe), "src");
   g_object_set(src, "location", path, NULL);
   g_object_unref(src);
-  if (loudnorm) {
+  if (tag_gain) {
+    GstElement *rg = gst_bin_get_by_name(GST_BIN(pipe), "rgain");
+    g_object_set(rg, "volume", pow(10.0, rg_gain_db / 20.0), NULL);
+    g_object_unref(rg);
+    if (gap_debug())
+      g_printerr("[gap] pipeline built with ReplayGain tag gain %.2f dB\n",
+                 rg_gain_db);
+  } else if (loudnorm) {
     GstElement *ln = gst_bin_get_by_name(GST_BIN(pipe), "lnorm");
     g_object_set(ln, "album-mode", FALSE, NULL); /* per-track gain, not album-preferring */
     g_object_unref(ln);
@@ -113,8 +133,8 @@ GstElement *build_playback_pipeline(const char *path, gboolean loudnorm) {
 }
 
 GstElement *build_paused_pipeline(const char *path, AudioTrace *trace,
-                                         gboolean loudnorm) {
-  GstElement *pipe = build_playback_pipeline(path, loudnorm);
+                                         gboolean loudnorm, double rg_gain_db) {
+  GstElement *pipe = build_playback_pipeline(path, loudnorm, rg_gain_db);
   if (!pipe)
     return NULL;
 
@@ -224,7 +244,8 @@ gpointer prewarm_worker(gpointer data) {
   AppWin *w = job->w;
   Player *p = &w->player;
 
-  GstElement *pipe = build_paused_pipeline(job->path, NULL, job->loudnorm);
+  GstElement *pipe =
+      build_paused_pipeline(job->path, NULL, job->loudnorm, job->rg_gain_db);
   if (pipe && atomic_load(&p->prewarm_gen) != job->gen) {
     /* Cancelled by a newer request or a player destroy while prerolling. */
     gst_element_set_state(pipe, GST_STATE_NULL);
@@ -261,6 +282,7 @@ void prewarm_start(AppWin *w) {
   job->path = g_strdup(t->path);
   job->gen = atomic_load(&p->prewarm_gen);
   job->loudnorm = w->loudnorm;
+  job->rg_gain_db = t->rg_gain_db;
   p->prewarm_index = (guint)next;
   atomic_store(&p->prewarm_start_us, g_get_monotonic_time());
   atomic_store(&p->prewarm_active, 1);
@@ -284,16 +306,19 @@ gboolean gap_prewarm_ready(AppWin *w) {
   return atomic_load(&w->player.prewarm_pipe) != NULL;
 }
 
-void player_load(AppWin *w, const char *path) {
+void player_load(AppWin *w, Track *t) {
+  const char *path = t ? t->path : NULL;
   player_destroy(&w->player);
 
   // Local files: filesrc -> decodebin. (uridecodebin is used by some players,
   // but on certain GStreamer builds it does not answer position queries; the
-  // explicit pipeline below works uniformly for local audio.) The optional
-  // per-track rgvolume element rides along when loudness normalization is on
-  // (RELEASE_GOALS §1) — same builder as the prewarm path, so every pipeline
-  // has one shape.
-  GstElement *pipe = build_playback_pipeline(path, w->loudnorm);
+  // explicit pipeline below works uniformly for local audio.) Normalization:
+  // a ReplayGain tag on the track is baked into a volume element here
+  // (0.2.0 §2); without one the optional per-track rgvolume element rides
+  // along when loudness normalization is on (§1) — same builder as the
+  // prewarm path, so every pipeline has one shape.
+  GstElement *pipe =
+      build_playback_pipeline(path, w->loudnorm, t ? t->rg_gain_db : 0.0);
   if (!pipe) {
     show_alert(w, "Could not create playback pipeline", g_strdup(path));
     return;

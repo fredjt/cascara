@@ -29,6 +29,14 @@ struct Tags {
   std::string date; // kept verbatim ("2019", "2019-04-05", ...)
   int disc = 0;
   int track = 0;
+  // ReplayGain (RELEASE_GOALS 0.2.0 §2): the effective gain in dB from the
+  // file's ReplayGain tags (RVA2 frame, TXXX:ReplayGain, TXXX:replaygain_* or
+  // Vorbis REPLAYGAIN_* keys; track gain preferred over album), already capped
+  // by the peak-clipping guard, plus the peak it was capped with (0 = unknown).
+  // rg_has_gain is false when the file carries no usable gain tag.
+  bool rg_has_gain = false;
+  double rg_gain_db = 0;
+  double rg_peak = 0;
   Cover cover;
 };
 

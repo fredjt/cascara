@@ -109,6 +109,9 @@ typedef struct {
   char *date;         /* owned, may be empty */
   int track;      /* track number, 0 when unknown */
   int disc;       /* disc number, 0 when unknown */
+  double rg_gain_db; /* ReplayGain gain to bake into the pipeline, dB; 0 = no
+                      * usable tag or the peak guard capped it to nothing
+                      * (RELEASE_GOALS 0.2.0 §2) */
   double duration;/* seconds, -1 if unknown */
 } Track;
 
@@ -247,7 +250,8 @@ typedef struct {
   AppWin *w;
   char *path;
   int gen;
-  gboolean loudnorm; /* snapshot of the toggle at request time */
+  gboolean loudnorm;    /* snapshot of the toggle at request time */
+  double rg_gain_db;    /* snapshot of the track's ReplayGain gain (0.2.0 §2) */
 } PrewarmJob;
 
 typedef struct {
@@ -368,7 +372,7 @@ void player_attach(AppWin *w, GstElement *pipe, AudioTrace *trace);
 void prewarm_start(AppWin *w);
 GstElement *gap_claim_prewarm(AppWin *w, guint index);
 gboolean gap_prewarm_ready(AppWin *w);
-void player_load(AppWin *w, const char *path);
+void player_load(AppWin *w, Track *t);
 void player_play(AppWin *w);
 void player_pause(AppWin *w);
 void player_seek(AppWin *w, double seconds);

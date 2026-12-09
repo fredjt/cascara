@@ -19,6 +19,9 @@ typedef struct {
   char *date;         /* TDRC / TYER / DATE, kept verbatim */
   int track;          /* 0 when unknown */
   int disc;           /* 0 when unknown */
+  int rg_has_gain;    /* 1 when the file carries a usable ReplayGain tag */
+  double rg_gain_db;  /* gain to apply in dB (track over album, peak-guarded);
+                       * 0.0 when rg_has_gain is 0 or the guard capped it */
 } MetaTags;
 
 /* Read the tags of `path` (MP3/ID3v2, OGG Vorbis, FLAC) into `out`, which is

@@ -489,6 +489,7 @@ static void add_tracks_ext(AppWin *w, GList *paths,
     t->date = g_strdup(tags.date ? tags.date : "");
     t->track = tags.track;
     t->disc = tags.disc;
+    t->rg_gain_db = tags.rg_gain_db; /* 0.2.0 §2: baked in at pipeline build */
     meta_tags_free(&tags);
     t->duration = meta_duration_seconds(p);
     if (t->duration < 0 && ov && ov->duration >= 0)
@@ -503,7 +504,7 @@ static void add_tracks_ext(AppWin *w, GList *paths,
   if (play_first && first_new < g_list_length(w->tracks)) {
     w->current = first_new;
     Track *t = g_list_nth_data(w->tracks, w->current);
-    player_load(w, t->path);
+    player_load(w, t);
     player_play(w);
     update_now_playing(w);
   }
@@ -635,7 +636,7 @@ void select_and_play(AppWin *w, guint index) {
     gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
 
   Track *t = g_list_nth_data(w->tracks, index);
-  player_load(w, t->path);
+  player_load(w, t);
   player_play(w);
   update_now_playing(w);
   save_session(w); /* track changed: keep the session's current fresh */
@@ -733,7 +734,7 @@ void auto_advance(AppWin *w) {
       silent_reflip_schedule(w); /* silent-start resume quirk, see above */
     } else {
       Track *t = g_list_nth_data(w->tracks, (guint)next);
-      player_load(w, t ? t->path : NULL);
+      player_load(w, t);
       player_play(w);
     }
     /* UI selection + labels follow the new track */

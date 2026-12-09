@@ -1062,7 +1062,7 @@ void activate_saved_group(AppWin *w, GKeyFile *kf,
       w->current = new_current;
       select_current_row(w);
       Track *t = g_list_nth_data(w->tracks, new_current);
-      player_load(w, t->path);
+      player_load(w, t);
       if (w->player.pipeline) {
         /* Load paused: the user resumes with Play. The position seek waits
          * for the first tick that can query one (on_tick's resume_pos gate). */
@@ -2043,7 +2043,7 @@ void update_loudnorm_button(AppWin *w) {
       !rgvolume_available
           ? "Loudness normalization: unavailable (rgvolume plugin missing)"
           : w->loudnorm
-              ? "Loudness normalization: on (L) — ReplayGain tags applied to newly loaded tracks"
+              ? "Loudness normalization: on (L) — ReplayGain/RVA2 tags applied, peak-guarded"
               : "Loudness normalization: off (L)";
   gtk_widget_set_tooltip_text(w->loudnorm_button, tip);
 }

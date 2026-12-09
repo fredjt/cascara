@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ReplayGain tag support (RELEASE_GOALS 0.2.0 §2): files carrying ReplayGain
+  tags now normalize through the tag path instead of being ignored or
+  runtime-analyzed. The readers gain the ID3v2 `RVA2` frame (both the
+  `ReplayGain&track/album` and bare identification forms, master-channel
+  entries, XMMS peak convention — the form GStreamer's id3demux and most
+  players miss entirely), the shibby-style `TXXX:ReplayGain` frame and the
+  `TXXX:replaygain_*` / Vorbis `REPLAYGAIN_*` keys. Track gain wins over
+  album gain, RVA2 over TXXX; positive boosts are capped so the declared
+  peak stays below 0 dBFS and get no boost at all without a peak tag — the
+  rgvolume/rglimiter policy, probed and mirrored. The effective gain is
+  baked into a dedicated `volume` element in the playback pipeline (and the
+  gapless prewarm), so RVA2-tagged files normalize for the first time; the
+  existing rgvolume path remains the fallback for untagged files, which are
+  untouched. New CTest suite `test_replaygain` over eleven committed
+  fixtures; verified by unit tests and a GStreamer pipeline probe
+  (-6.004 / -9.008 / +0.084 dB against the configured values).
+
 - M3U/M3U8 playlist import and export (RELEASE_GOALS 0.2.0 §1): dropping,
   opening, or passing a .m3u/.m3u8 file (drag-and-drop, the add dialog, the
   command line, or a single-instance handoff) parses it — `#EXTINF` titles
