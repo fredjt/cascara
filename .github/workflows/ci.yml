@@ -15,7 +15,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build pkg-config \
+            cmake ninja-build pkg-config xvfb \
             libgtkmm-4.0-dev \
             libgstreamer1.0-dev gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
@@ -28,6 +28,33 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+      # X11 side of the geometry probe (RELEASE_GOALS 0.2.0 §3 Wayland
+      # verification): seed a non-default window size; CASCARA_GEOM_PROBE=1
+      # makes the app report the allocation the server granted ~1.5 s after
+      # map and quit. The wayland-smoke job runs the same probe under a
+      # headless weston compositor. Bare-session noise (no portal daemon,
+      # no GPU) is allowlisted; any other Gdk-CRITICAL/WARNING fails.
+      - name: X11 geometry restore probe
+        env:
+          DISPLAY: ":99"
+          GDK_BACKEND: x11
+          CASCARA_GEOM_PROBE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/geomcfg/cascara"
+          printf '[window]\nwidth=900\nheight=640\n' > "$RUNNER_TEMP/geomcfg/cascara/settings.ini"
+          Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
+          sleep 1
+          XDG_CONFIG_HOME="$RUNNER_TEMP/geomcfg" timeout 20 ./build/cascara \
+            > /tmp/geom-x11.log 2>&1 && rc=0 || rc=$?
+          echo "--- app log ---"; cat /tmp/geom-x11.log
+          [ $rc -eq 0 ] || { echo "app exited $rc (probe quits itself: 0 expected)"; exit 1; }
+          grep -q "\[geom\] .* size=900x640" /tmp/geom-x11.log \
+            || { echo "size restore failed: seeded 900x640 not in probe line"; exit 1; }
+          bad=$(grep -E "Gdk-(CRITICAL|WARNING)" /tmp/geom-x11.log \
+                | grep -vEi "portal|vulkan|vkcreate|dri3|printbackend|g_io_module_load|Failed to load module" || true)
+          [ -z "$bad" ] || { echo "unexpected GDK diagnostics:"; echo "$bad"; exit 1; }
+          echo "x11 geometry probe: size restore OK (900x640), no unexpected GDK warnings"
 
   # ASan + UBSan job (RELEASE_GOALS §5 "Sanitizers in CI"): the whole tree is
   # built with both sanitizers; the metadata suite runs under them with leaks
@@ -143,6 +170,105 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pulseaudio
           bash tests/notify_e2e.sh
+
+  # Wayland verification (RELEASE_GOALS 0.2.0 §3): run the app under a
+  # headless weston compositor and prove geometry there too — size restore
+  # through the same CASCARA_GEOM_PROBE hook the X11 job uses, the
+  # settings-save path exercised on a non-X11 display, and no unexpected
+  # GDK diagnostics. If weston cannot be installed on the runner the job
+  # skips with a warning instead of failing (the X11 jobs keep covering
+  # the app).
+  wayland-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config \
+            libgtkmm-4.0-dev \
+            libgstreamer1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+
+      - name: Install weston (skip with warning if unavailable)
+        run: |
+          if sudo apt-get install -y weston; then
+            echo "WESTON=1" >> "$GITHUB_ENV"
+          else
+            echo "WESTON=0" >> "$GITHUB_ENV"
+            echo "::warning title=Wayland smoke skipped::weston is not installable on this runner — the X11 jobs still cover the app"
+          fi
+
+      - name: Configure
+        if: env.WESTON == '1'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        if: env.WESTON == '1'
+        run: cmake --build build
+
+      - name: Headless weston smoke (geometry probe)
+        if: env.WESTON == '1'
+        run: |
+          # weston needs a private XDG_RUNTIME_DIR with mode 0700.
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+
+          # Start weston headless, waiting for its socket. desktop-shell
+          # honours the client's initial surface size, which is what makes
+          # the geometry assertion meaningful; fullscreen-shell (fallback
+          # when the desktop-shell plugin is missing) maps surfaces
+          # fullscreen, so there the size check degrades to a clean-run
+          # check with a warning.
+          start_weston() {
+            weston --backend=headless --socket=wayland-smoke "$@" \
+              > /tmp/weston.log 2>&1 &
+            WESTON_PID=$!
+            for _ in $(seq 1 20); do
+              [ -S "$XDG_RUNTIME_DIR/wayland-smoke" ] \
+                && kill -0 "$WESTON_PID" 2>/dev/null && return 0
+              sleep 0.5
+            done
+            return 1
+          }
+          if start_weston --shell=desktop-shell.so; then
+            SHELL_MODE=desktop
+          elif start_weston --shell=fullscreen-shell.so; then
+            SHELL_MODE=fullscreen
+            echo "::warning::desktop-shell.so unavailable — size assertion degraded to a clean-run check"
+          else
+            echo "weston failed to start:"; cat /tmp/weston.log; exit 1
+          fi
+
+          # Seed a non-default window size; the probe prints the allocation
+          # the compositor granted ~1.5 s after map, then quits — which
+          # also exercises settings_save on a Wayland display.
+          mkdir -p "$RUNNER_TEMP/geomcfg/cascara"
+          printf '[window]\nwidth=900\nheight=640\n' > "$RUNNER_TEMP/geomcfg/cascara/settings.ini"
+
+          WAYLAND_DISPLAY=wayland-smoke GDK_BACKEND=wayland \
+          CASCARA_GEOM_PROBE=1 XDG_CONFIG_HOME="$RUNNER_TEMP/geomcfg" \
+            timeout 25 ./build/cascara > /tmp/geom-wayland.log 2>&1 && rc=0 || rc=$?
+          kill "$WESTON_PID" 2>/dev/null || true
+          echo "--- weston.log ---"; cat /tmp/weston.log
+          echo "--- app log ---"; cat /tmp/geom-wayland.log
+          [ $rc -eq 0 ] || { echo "app exited $rc (probe quits itself: 0 expected)"; exit 1; }
+          grep -q "\[geom\] backend=wayland" /tmp/geom-wayland.log \
+            || { echo "probe line missing or not a Wayland session"; exit 1; }
+          grep -q "^width=900" "$RUNNER_TEMP/geomcfg/cascara/settings.ini" \
+            || { echo "settings_save on Wayland did not persist the size"; exit 1; }
+          bad=$(grep -E "Gdk-(CRITICAL|WARNING)" /tmp/geom-wayland.log \
+                | grep -vEi "portal|vulkan|vkcreate|dri3|printbackend|g_io_module_load|Failed to load module" || true)
+          [ -z "$bad" ] || { echo "unexpected GDK diagnostics:"; echo "$bad"; exit 1; }
+          if [ "$SHELL_MODE" = desktop ]; then
+            grep -q "\[geom\] .* size=900x640 pos=-1,-1" /tmp/geom-wayland.log \
+              || { echo "size restore failed on Wayland — or the app queried a position it must leave to the compositor"; exit 1; }
+            echo "wayland smoke: size restore OK (900x640), position left to the compositor, no unexpected GDK warnings"
+          else
+            echo "wayland smoke: clean run under fullscreen-shell, no unexpected GDK warnings (size assertion skipped)"
+          fi
 
   # Packaging (RELEASE_GOALS 9): build the .deb with dpkg-buildpackage and
   # upload it as an artifact. The produced package is then installed and

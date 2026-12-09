@@ -1779,11 +1779,42 @@ gboolean record_resting_position(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+/* Geometry probe (RELEASE_GOALS 0.2.0 §3 Wayland verification): with
+ * CASCARA_GEOM_PROBE=1 report the initial allocation ~1.5 s after map and
+ * quit, so CI can assert size restoration on both backends from a seeded
+ * settings.ini (window width/height). The position is X11-only information:
+ * x11_window_position leaves it at -1,-1 on Wayland, where the compositor
+ * decides placement and the app deliberately does not fight it. */
+gboolean geom_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->window) {
+    int px = -1, py = -1;
+    x11_window_position(w->window, &px, &py);
+    const char *dn = gdk_display_get_name(gdk_display_get_default());
+    g_printerr("[geom] backend=%s size=%dx%d pos=%d,%d\n",
+               dn ? dn : "?",
+               gtk_widget_get_width(w->window),
+               gtk_widget_get_height(w->window), px, py);
+  }
+  if (w->app)
+    g_application_quit(G_APPLICATION(w->app));
+  return G_SOURCE_REMOVE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
-  if (w->saved_x || w->saved_y)
-    g_timeout_add(200, apply_saved_position, w);
-  g_timeout_add(1200, record_resting_position, w);
+  /* Position restore and the drift-guard capture are X11-only: on Wayland
+   * the position is compositor-controlled (a client cannot set it), so
+   * there is nothing to schedule there. Size restoration is backend-
+   * agnostic and already happened in build_window via
+   * gtk_window_set_default_size. */
+  if (x11_available()) {
+    if (w->saved_x || w->saved_y)
+      g_timeout_add(200, apply_saved_position, w);
+    g_timeout_add(1200, record_resting_position, w);
+  }
+  if (g_getenv("CASCARA_GEOM_PROBE"))
+    g_timeout_add(1500, geom_probe_cb, w);
 }
 
 void build_window(AppWin *w) {

@@ -11,12 +11,6 @@
 #include <gst/gst.h>
 #include "i18n.h"
 
-/* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
- * inert on Wayland-only builds, where client-set positions are impossible. */
-#if defined(GDK_WINDOWING_X11)
-#include <gdk/x11/gdkx.h>
-#endif
-
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>

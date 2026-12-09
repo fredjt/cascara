@@ -10,10 +10,6 @@
 #include <gio/gio.h>
 #include <gst/gst.h>
 
-#if defined(GDK_WINDOWING_X11)
-#include <gdk/x11/gdkx.h>
-#endif
-
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>

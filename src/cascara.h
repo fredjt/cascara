@@ -13,8 +13,14 @@
 #include <gio/gio.h>
 #include <gst/gst.h>
 
-/* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
- * inert on Wayland-only builds, where client-set positions are impossible. */
+/* X11 window geometry (RELEASE_GOALS §2; audited for 0.2.0 §3 Wayland
+ * verification): position save/restore lives in ui.c and is X11-only — on
+ * Wayland the position is compositor-controlled and deliberately not fought.
+ * Size restoration is backend-agnostic: build_window seeds
+ * gtk_window_set_default_size from the saved size on every backend. This is
+ * the only live gdkx.h include — the copies once kept in main.c,
+ * player.c and playlist.c were dead (no gtk included before their guards,
+ * so GDK_WINDOWING_X11 was never defined there) and were removed. */
 #if defined(GDK_WINDOWING_X11)
 #include <gdk/x11/gdkx.h>
 #endif

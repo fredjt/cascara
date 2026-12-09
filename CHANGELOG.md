@@ -106,6 +106,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module `src/m3u.c` with a fourth CTest suite over a committed fixture and
   generated round-trip files.
 
+- Wayland verification + geometry probe (RELEASE_GOALS 0.2.0 §3): a new
+  `CASCARA_GEOM_PROBE=1` hook reports the window's initial allocation
+  (`[geom] backend=… size=WxH pos=X,Y`) ~1.5 s after the first map and
+  quits, letting CI prove size restoration from a seeded settings file. A
+  new `wayland-smoke` CI job runs the app under a headless weston
+  compositor (desktop-shell, fullscreen-shell fallback) and asserts the
+  seeded 900x640 comes back, the settings-save path persists without X11,
+  and the position stays compositor-controlled, with no unexpected GDK
+  warnings; the `build` job gains the equivalent X11 probe step. Both jobs
+  allowlist bare-session noise (portal, Vulkan, DRI3); the Wayland job
+  skips with a warning when weston is not installable on the runner.
+
 ### Fixed
 
 - `meta::duration_seconds`: a truncated "RIFF" + size stub (4–11 bytes) read
@@ -125,6 +137,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session-bus client could trigger with one call. Malformed calls now
   get a clean `INVALID_ARGS` error. Covered by the CI step
   "MPRIS malformed-input regression" (`tests/mpris_raw_probe.c`).
+
+- Window-geometry audit (RELEASE_GOALS 0.2.0 §3): the `GDK_WINDOWING_X11`
+  include guards in main.c, player.c and playlist.c were dead — no gtk is
+  included before them, so the macro was never defined there — and are
+  removed; ui.c is the only X11 touchpoint (via cascara.h). Size
+  restoration is confirmed backend-agnostic (build_window seeds
+  `gtk_window_set_default_size` from the saved size on every backend, so
+  Wayland sessions now provably get the remembered size back), and the
+  position restore/drift-guard timers are no longer scheduled on non-X11
+  backends, where position is compositor-controlled by design.
 
 ## [0.1.0] - 2026-12-08
 
