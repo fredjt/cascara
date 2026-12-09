@@ -200,6 +200,16 @@ add_test(NAME favorites
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_favorites)
 
+add_executable(test_smart testaudio/test_smart.c src/smart.c)
+target_include_directories(test_smart PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# cascara.h (home of Track) pulls gtk/gtk.h and gst/gst.h, so the suite
+# needs those include dirs even though it never opens a window or a pipeline.
+target_link_libraries(test_smart PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2
+                      PkgConfig::GTK4 PkgConfig::GSTREAMER)
+add_test(NAME smart
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_smart)
+
 # Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): in-process mutation
 # fuzzer over the three pure parser modules — metadata.cpp through its C
 # ABI, m3u.c and favorites.c — the untrusted-input surfaces reachable
