@@ -30,3 +30,8 @@ RELEASE_GOALS-*.md
 unsloth-tmp/
 .DS_Store
 
+
+# Fuzz build tree and ReplayGain fixture intermediates (regenerated
+# by make_rg_fixtures.py; never committed).
+build-fuzz/
+testaudio/_rg_base.*
