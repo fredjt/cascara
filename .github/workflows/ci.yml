@@ -405,6 +405,12 @@ jobs:
           mkdir -p "$HOME/Music"
           cp testaudio/alb_v23.mp3 testaudio/alb_ogg.ogg testaudio/alb_flac.flac \
              testaudio/alpha.wav "$HOME/Music/"
+          # A real desktop has XDG user dirs configured; a fresh runner has
+          # no ~/.config/user-dirs.dirs at all, which is why flatpak found no
+          # music directory to mount for --filesystem=xdg-music. Give it one,
+          # like a desktop would, so the smoke exercises the real permission.
+          mkdir -p "$HOME/.config"
+          printf 'XDG_MUSIC_DIR="$HOME/Music"\n' > "$HOME/.config/user-dirs.dirs"
           # Belt and braces: the app's own data dir is always reachable from
           # the host side, so stage a copy there in case xdg-music does not
           # land where we expect.
@@ -442,8 +448,8 @@ jobs:
           # last-resort candidate.
           FP_MUSIC=$(flatpak run --env=HOST_MUSIC="$HOME/Music" \
             --command=bash io.github.fredjt.cascara -c '
-              for d in /app/share/cascara/test-fixtures \
-                       "$HOME/Music" "$XDG_MUSIC_DIR" \
+              for d in "$HOME/Music" /app/share/cascara/test-fixtures \
+                       "$XDG_MUSIC_DIR" \
                        "$HOME/.var/app/io.github.fredjt.cascara/data/ci-music" \
                        "$HOME/.var/app/io.github.fredjt.cascara/Music" \
                        "$HOST_MUSIC"; do
@@ -465,6 +471,9 @@ jobs:
                 grep -E "Music|var/app" /proc/self/mountinfo | head -12' || true
             exit 1
           fi
+          case "$FP_MUSIC" in
+            /app/share/*) echo "::warning::xdg-music did not mount; played from the bundle's own fixtures" ;;
+          esac
           echo "sandbox-side fixture dir: $FP_MUSIC"
           dbus-run-session -- bash -s "$FP_MUSIC" <<'SMOKE'
           MUSIC="$1"
