@@ -127,7 +127,7 @@ package:
 
 ```sh
 sudo apt-get install devscripts debhelper fakeroot cmake ninja-build \
-  libgtkmm-4.0-dev libgstreamer1.0-dev libglib2.0-dev libx11-dev
+  libgtk-4-dev libgstreamer1.0-dev libglib2.0-dev libx11-dev
 dpkg-buildpackage -us -uc -b     # .deb lands in the parent directory
 sudo apt-get install ../cascara_*_amd64.deb
 ```

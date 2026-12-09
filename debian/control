@@ -7,7 +7,7 @@ Build-Depends: build-essential,
                cmake,
                ninja-build,
                pkg-config,
-               libgtkmm-4.0-dev,
+               libgtk-4-dev,
                libgstreamer1.0-dev,
                libglib2.0-dev,
                libx11-dev

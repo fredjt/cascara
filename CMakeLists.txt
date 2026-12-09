@@ -9,7 +9,11 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(GTKMM REQUIRED IMPORTED_TARGET gtkmm-4.0)
+# The app speaks GTK4's C API directly (src/*.c are C; metadata.cpp is C++
+# over glib only). gtkmm-4.0 was a pkg-config proxy for gtk4 that also put
+# libgtkmm-4.0 on the link line for nothing; the plain gtk4 module is what
+# the Flatpak build needs too (the GNOME SDK ships GTK4 but not gtkmm).
+pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 # GStreamer core is the only hard audio dependency: the pipeline is
 # filesrc → decodebin → audioconvert → [rgvolume !] volume → autoaudiosink,
 # and decodebin resolves decoders from whatever plugins are installed at
@@ -80,7 +84,7 @@ add_executable(cascara
 )
 
 target_link_libraries(cascara PRIVATE
-  PkgConfig::GTKMM
+  PkgConfig::GTK4
   PkgConfig::GSTREAMER
 )
 if(X11_FOUND)

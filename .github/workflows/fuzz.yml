@@ -41,7 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             cmake ninja-build pkg-config xvfb \
-            libgtkmm-4.0-dev \
+            libgtk-4-dev \
             libgstreamer1.0-dev gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 

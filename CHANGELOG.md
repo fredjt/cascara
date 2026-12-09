@@ -118,6 +118,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allowlist bare-session noise (portal, Vulkan, DRI3); the Wayland job
   skips with a warning when weston is not installable on the runner.
 
+### Changed
+
+- The build links `gtk4` directly instead of `gtkmm-4.0`. The app has
+  always spoken GTK4's C API (the C++ unit is `metadata.cpp` over glib
+  only); gtkmm was a pkg-config proxy that put `libgtkmm-4.0` on the link
+  line for nothing, and the Flatpak build (below) needs the plain module
+  because the GNOME SDK ships GTK4 but not gtkmm. The .deb's generated
+  `Depends` accordingly asks for `libgtk-4-1` rather than `libgtkmm-4.0-0`.
+
 ### Fixed
 
 - `meta::duration_seconds`: a truncated "RIFF" + size stub (4–11 bytes) read
