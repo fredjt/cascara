@@ -257,6 +257,11 @@ static char *open_file_path(GFile *file) {
   char *p = g_file_get_path(file);
   if (p && g_file_test(p, G_FILE_TEST_IS_REGULAR))
     return p;
+  /* Never drop a command-line path silently: a bad mount or a typo must
+   * name itself in the log instead of leaving the player mysteriously
+   * idle with an empty queue. */
+  g_warning("command-line path is not a readable regular file, skipping: %s",
+            p ? p : g_file_peek_path(file));
   g_free(p);
   return NULL;
 }

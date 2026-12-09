@@ -405,9 +405,13 @@ jobs:
           mkdir -p "$HOME/Music"
           cp testaudio/alb_v23.mp3 testaudio/alb_ogg.ogg testaudio/alb_flac.flac \
              testaudio/alpha.wav "$HOME/Music/"
-          # xdg-music maps the host ~/Music into the sandbox at
-          # ~/.var/app/<app-id>/Music, so hand the app sandbox-side paths.
-          SANDBOX_MUSIC="$HOME/.var/app/io.github.fredjt.cascara/Music"
+          # Belt and braces: the app's own data dir is always reachable from
+          # the host side, so stage a copy there in case xdg-music does not
+          # land where we expect.
+          APP_DATA="$HOME/.var/app/io.github.fredjt.cascara/data/ci-music"
+          mkdir -p "$APP_DATA"
+          cp testaudio/alb_v23.mp3 testaudio/alb_ogg.ogg testaudio/alb_flac.flac \
+             testaudio/alpha.wav "$APP_DATA/"
           # Print which core decoders the bundle actually carries, so a
           # "no stream" failure names the missing piece instead of guessing.
           if flatpak run --command=gst-inspect-1.0 io.github.fredjt.cascara \
@@ -424,7 +428,31 @@ jobs:
           else
             echo "--- decoders: gst-inspect-1.0 not in the runtime, probe skipped ---"
           fi
-          dbus-run-session -- bash -s "$SANDBOX_MUSIC" <<'SMOKE'
+          # Where do the fixtures live inside the sandbox? The xdg-music bind
+          # point has burned us once already, so ask the sandbox instead of
+          # assuming a path. HOST_MUSIC carries the host-side dir through as
+          # a last-resort candidate.
+          FP_MUSIC=$(flatpak run --env=HOST_MUSIC="$HOME/Music" \
+            --command=bash io.github.fredjt.cascara -c '
+              for d in "$HOME/Music" "$XDG_MUSIC_DIR" "$HOME/data/ci-music" "$HOST_MUSIC"; do
+                [ -n "$d" ] && [ -f "$d/alb_v23.mp3" ] && { printf "%s" "$d"; exit 0; }
+              done
+              exit 1' 2>/dev/null) || FP_MUSIC=""
+          if [ -z "$FP_MUSIC" ]; then
+            echo "fixtures are not visible inside the sandbox; what it sees:"
+            flatpak run --env=HOST_MUSIC="$HOME/Music" --command=bash \
+              io.github.fredjt.cascara -c '
+                echo "HOME=$HOME"
+                echo "XDG_MUSIC_DIR=${XDG_MUSIC_DIR:-<unset>}"
+                echo "HOST_MUSIC=$HOST_MUSIC"
+                for d in "$HOME" "$HOME/Music" "$HOME/data" "$HOST_MUSIC"; do
+                  echo "--- $d ---"; ls -la "$d" 2>&1 | head -8
+                done
+                find "$HOME" -maxdepth 5 -name "alb_*" 2>/dev/null | head -5' || true
+            exit 1
+          fi
+          echo "sandbox-side fixture dir: $FP_MUSIC"
+          dbus-run-session -- bash -s "$FP_MUSIC" <<'SMOKE'
           MUSIC="$1"
           timeout 120 flatpak run --env=GDK_BACKEND=x11 io.github.fredjt.cascara \
             "$MUSIC/alb_v23.mp3" "$MUSIC/alb_ogg.ogg" "$MUSIC/alb_flac.flac" \
