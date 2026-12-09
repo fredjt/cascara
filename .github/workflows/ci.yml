@@ -396,12 +396,34 @@ jobs:
           pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
             > /dev/null 2>&1 || true
           sleep 1
+          # Fail fast and loudly if the daemon never came up: without it the
+          # sink-input poll below would just spin and report "no stream".
+          pactl info > /dev/null 2>&1 || {
+            echo "pulseaudio daemon is not up; the smoke cannot see streams"
+            exit 1
+          }
           mkdir -p "$HOME/Music"
           cp testaudio/alb_v23.mp3 testaudio/alb_ogg.ogg testaudio/alb_flac.flac \
              testaudio/alpha.wav "$HOME/Music/"
           # xdg-music maps the host ~/Music into the sandbox at
           # ~/.var/app/<app-id>/Music, so hand the app sandbox-side paths.
           SANDBOX_MUSIC="$HOME/.var/app/io.github.fredjt.cascara/Music"
+          # Print which core decoders the bundle actually carries, so a
+          # "no stream" failure names the missing piece instead of guessing.
+          if flatpak run --command=gst-inspect-1.0 io.github.fredjt.cascara \
+               --version > /dev/null 2>&1; then
+            echo "--- decoders inside the sandbox ---"
+            for el in mpg123audiodec mad vorbisdec flacdec audioparse playbin; do
+              if flatpak run --command=gst-inspect-1.0 io.github.fredjt.cascara \
+                   "$el" > /dev/null 2>&1; then
+                echo "  $el: present"
+              else
+                echo "  $el: MISSING"
+              fi
+            done
+          else
+            echo "--- decoders: gst-inspect-1.0 not in the runtime, probe skipped ---"
+          fi
           dbus-run-session -- bash -s "$SANDBOX_MUSIC" <<'SMOKE'
           MUSIC="$1"
           timeout 120 flatpak run --env=GDK_BACKEND=x11 io.github.fredjt.cascara \
@@ -415,7 +437,13 @@ jobs:
             pactl list short sink-inputs | grep -q . && { heard=1; break; }
             sleep 0.5
           done
-          [ $heard -eq 1 ] || { echo "no audio stream appeared in the sandbox"; cat /tmp/fp-play.log; exit 1; }
+          [ $heard -eq 1 ] || {
+            echo "no audio stream appeared in the sandbox"
+            echo "--- sinks ---"; pactl list short sinks
+            echo "--- sink-inputs ---"; pactl list short sink-inputs
+            echo "--- app log ---"; cat /tmp/fp-play.log
+            exit 1
+          }
           echo "playback: audio stream live inside the sandbox"
           # Repeat defaults off: once the queue is exhausted the streams end
           # together. Teardown is observed best-effort (a stopped pipeline
