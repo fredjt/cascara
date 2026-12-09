@@ -128,6 +128,22 @@ jobs:
             echo "mpris-malformed: app survived all 11 cases, no criticals"
           '
 
+      # Track-change notifications (RELEASE_GOALS 0.2.0 §3): the announce
+      # path end to end against a fake notification daemon on a private
+      # session bus. See tests/notify_e2e.sh for what is asserted; EOS only
+      # fires when audio actually flows, and runners have no sound card, so
+      # each cycle starts PulseAudio with a null sink (CASCARA_E2E_PULSE=1).
+      - name: Track-change notification E2E
+        env:
+          GDK_BACKEND: x11
+          CASCARA_E2E_PULSE: "1"
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio
+          bash tests/notify_e2e.sh
+
   # Packaging (RELEASE_GOALS 9): build the .deb with dpkg-buildpackage and
   # upload it as an artifact. The produced package is then installed and
   # smoke-run headless, so a green job means the artifact works, not just

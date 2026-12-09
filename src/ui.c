@@ -29,6 +29,7 @@
 #include "meta_c.h"
 #include "m3u.h"
 #include "mpris.h"
+#include "notify.h"
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -418,6 +419,48 @@ void update_now_playing(AppWin *w) {
   refresh_playlist_marks(w);
 }
 
+/* Track-change notifications (RELEASE_GOALS 0.2.0 §3): title = track (tag
+ * title, else the file stem — the same fallback the now-playing label
+ * uses), body = artist — album. Silent unless the toggle is on. Called at
+ * every point where playback actually starts a track: select_and_play(),
+ * the EOS auto-advance, and the play-first-after-add path. Session restore
+ * is deliberately NOT one of them: it loads paused via player_load(). */
+void notify_track_changed(AppWin *w) {
+  if (!w->notify_tracks)
+    return;
+  if (w->current == G_MAXUINT || w->current >= g_list_length(w->tracks))
+    return; /* nothing playing to announce */
+  Track *t = g_list_nth_data(w->tracks, w->current);
+  if (!t)
+    return;
+  char *stem = t->title[0] ? NULL : file_stem(t->path);
+  char *body = notify_body(t->artist, t->album);
+  notify_send(stem ? stem : t->title, body);
+  g_free(stem);
+  g_free(body);
+}
+
+void update_notify_button(AppWin *w) {
+  if (w->notify_tracks)
+    gtk_widget_add_css_class(w->notify_button, "mode-active");
+  else
+    gtk_widget_remove_css_class(w->notify_button, "mode-active");
+  gtk_widget_set_tooltip_text(w->notify_button,
+      w->notify_tracks
+          ? "Track notifications: on — announces each track that starts"
+          : "Track notifications: off");
+}
+
+void toggle_notify(AppWin *w) {
+  w->notify_tracks = !w->notify_tracks;
+  settings_save(w);
+  update_notify_button(w);
+  /* Acknowledge the new state immediately when turning it on mid-track:
+   * the feature is otherwise invisible while nothing changes. */
+  if (w->notify_tracks && w->player.state == PL_PLAYING)
+    notify_track_changed(w);
+}
+
 char *path_key(const char *p) {
   char *r = realpath(p, NULL);
   return r ? r : g_strdup(p);
@@ -507,6 +550,7 @@ static void add_tracks_ext(AppWin *w, GList *paths,
     player_load(w, t);
     player_play(w);
     update_now_playing(w);
+    notify_track_changed(w); /* first track added starts playing (0.2.0 §3) */
   }
   invalidate_queue(w); /* the permutation no longer matches the list */
   /* The playlist changed: persist it (RELEASE_GOALS §3). During a session
@@ -626,6 +670,7 @@ void select_and_play(AppWin *w, guint index) {
     silent_reflip_schedule(w); /* silent-start resume quirk, see auto_advance */
     update_now_playing(w);
     save_session(w); /* track changed: keep the session's current fresh */
+    notify_track_changed(w); /* RELEASE_GOALS 0.2.0 §3 */
     return;
   }
 
@@ -640,6 +685,7 @@ void select_and_play(AppWin *w, guint index) {
   player_play(w);
   update_now_playing(w);
   save_session(w); /* track changed: keep the session's current fresh */
+  notify_track_changed(w); /* RELEASE_GOALS 0.2.0 §3 */
 }
 
 void advance(AppWin *w, int delta) {
@@ -741,6 +787,7 @@ void auto_advance(AppWin *w) {
     GtkWidget *row = row_for_track(w->playlist_box, w->current);
     if (row)
       gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+    notify_track_changed(w); /* EOS auto-advance (RELEASE_GOALS 0.2.0 §3) */
   } else {
     /* end of list, repeat off: stop, stay put */
     p->state = PL_STOPPED;
@@ -847,6 +894,16 @@ void settings_load(AppWin *w) {
     g_clear_error(&e);
     /* Off when the key is missing (get_boolean returns FALSE on error). */
     w->loudnorm = g_key_file_get_boolean(kf, "playback", "loudness-normalization", NULL);
+    /* Track-change notifications (RELEASE_GOALS 0.2.0 §3): ON by default —
+     * the opposite polarity from loudnorm, so a missing key must read back
+     * as TRUE. get_boolean reports the missing key through the error; keep
+     * the built-in default in that case. */
+    {
+      GError *ne = NULL;
+      gboolean nt = g_key_file_get_boolean(kf, "playback", "track-notifications", &ne);
+      w->notify_tracks = ne ? TRUE : nt;
+      g_clear_error(&ne);
+    }
     /* View settings live in their own group: they change what is shown, not
      * how it plays (RELEASE_GOALS §2 album grouping). */
     w->group_by_album = g_key_file_get_boolean(kf, "view", "group-by-album", NULL);
@@ -895,6 +952,7 @@ void settings_save(AppWin *w) {
   g_key_file_set_integer(kf, "playback", "repeat-mode", w->repeat_mode);
   g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
   g_key_file_set_boolean(kf, "playback", "loudness-normalization", w->loudnorm);
+  g_key_file_set_boolean(kf, "playback", "track-notifications", w->notify_tracks);
   g_key_file_set_boolean(kf, "view", "group-by-album", w->group_by_album);
   g_key_file_set_string(kf, "view", "sort-column", sort_column_ini(w->sort_col));
   g_key_file_set_boolean(kf, "view", "sort-descending", w->sort_desc);
@@ -1011,6 +1069,8 @@ void on_shuffle_clicked(GtkButton *b, gpointer u) { (void)b; toggle_shuffle(u); 
 void on_mute_clicked(GtkButton *b, gpointer u) { (void)b; toggle_mute(u); }
 
 void on_loudnorm_clicked(GtkButton *b, gpointer u) { (void)b; toggle_loudnorm(u); }
+
+void on_notify_clicked(GtkButton *b, gpointer u) { (void)b; toggle_notify(u); }
 
 void on_group_clicked(GtkButton *b, gpointer u) { (void)b; toggle_group_by_album(u); }
 
@@ -1703,6 +1763,14 @@ void build_window(AppWin *w) {
   gtk_widget_set_tooltip_text(w->loudnorm_button, "Loudness normalization (L)");
   g_signal_connect(w->loudnorm_button, "clicked", G_CALLBACK(on_loudnorm_clicked), w);
 
+  /* Track-change notifications (RELEASE_GOALS 0.2.0 §3): on/off toggle for
+   * the GNotification now-playing announce; on by default, persisted with
+   * the other playback settings. Same mode-active pattern as loudnorm. */
+  w->notify_button = gtk_button_new_with_label("Notify");
+  gtk_widget_add_css_class(w->notify_button, "transport");
+  gtk_widget_set_tooltip_text(w->notify_button, "Track notifications");
+  g_signal_connect(w->notify_button, "clicked", G_CALLBACK(on_notify_clicked), w);
+
   GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(transport), prev_btn);
@@ -1715,12 +1783,14 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(controls), w->repeat_button);
   gtk_box_append(GTK_BOX(controls), w->shuffle_button);
   gtk_box_append(GTK_BOX(controls), w->loudnorm_button);
+  gtk_box_append(GTK_BOX(controls), w->notify_button);
   gtk_box_append(GTK_BOX(controls), w->volume_scale);
   gtk_box_append(GTK_BOX(controls), w->mute_button);
 
   update_mode_buttons(w);
   update_mute_button(w);
   update_loudnorm_button(w);
+  update_notify_button(w);
   /* update_group_button() is *not* called here: the group button and the
    * playlist header label it writes to are created further down, and calling
    * it on the half-built window would assert on NULL widgets (and leave the

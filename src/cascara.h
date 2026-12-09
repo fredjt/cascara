@@ -147,6 +147,7 @@ typedef struct {
   GtkWidget *mute_button;
   GtkWidget *mute_icon;      /* image inside mute_button */
   GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */
+  GtkWidget *notify_button;   /* track-change notifications toggle (RELEASE_GOALS 0.2.0 §3) */
   GtkWidget *group_button;    /* "group by album" view toggle (RELEASE_GOALS §2) */
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
@@ -192,6 +193,9 @@ typedef struct {
   gboolean loudnorm;          /* loudness normalization (RELEASE_GOALS §1):
                                * optional per-track rgvolume in the pipeline;
                                * persisted, off by default */
+  gboolean notify_tracks;     /* track-change notifications (RELEASE_GOALS
+                               * 0.2.0 §3): GNotification now-playing announce;
+                               * persisted, ON by default */
   double volume;              /* user's volume level, persisted in settings */
   guint *queue;               /* play-order permutation of track indices (owned) */
   guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
@@ -430,6 +434,12 @@ void update_mute_button(AppWin *w);
 void toggle_mute(AppWin *w);
 void update_loudnorm_button(AppWin *w);
 void toggle_loudnorm(AppWin *w);
+
+/* Track-change notifications (RELEASE_GOALS 0.2.0 §3): announce each track
+ * that starts through GNotification; silent unless w->notify_tracks. */
+void notify_track_changed(AppWin *w);
+void update_notify_button(AppWin *w);
+void toggle_notify(AppWin *w);
 gboolean on_tick(gpointer user_data);
 void free_track(gpointer p);
 void clear_live_playlist(AppWin *w);

@@ -74,6 +74,7 @@ add_executable(cascara
   src/mpris.c
   src/m3u.c
   src/favorites.c
+  src/notify.c
   src/metadata.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
 )
@@ -133,3 +134,13 @@ target_link_libraries(test_favorites PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
 add_test(NAME favorites
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_favorites)
+
+# Track-change notifications (RELEASE_GOALS 0.2.0 §3): pure body assembly +
+# send safety over GIO; the live session-bus path is covered by the CI
+# notification E2E step (tests/notify_probe.c), like the MPRIS regression.
+add_executable(test_notify testaudio/test_notify.c src/notify.c)
+target_include_directories(test_notify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_notify PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+add_test(NAME notify
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_notify)

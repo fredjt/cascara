@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Track-change notifications (RELEASE_GOALS 0.2.0 §3): every point where
+  playback actually starts a track — manual next/previous, double-click,
+  first-play after add, end-of-stream auto-advance — now announces through
+  `GNotification`: title = track (tag title, else the file stem), body =
+  “artist — album”, app icon attached (best-effort: servers vary in what
+  they do with it). Consecutive announcements replace each other instead of
+  stacking in the notification centre. A new “Notify” control on the
+  transport row toggles the feature (on by default) and persists with the
+  other playback settings; turning it on mid-track acknowledges itself with
+  one announce. Session restore is deliberately silent (it loads paused).
+  New pure-GIO module `src/notify.c` with a CTest suite for the body
+  assembly, plus a headless E2E (`tests/notify_e2e.sh`, wired into CI) that
+  runs the app on a private session bus against a fake notification daemon
+  and asserts startup / MPRIS Next / EOS each announce exactly once with
+  the right title and body, that the toggle persists, and that a run seeded
+  with the toggle off stays silent.
+
+- Favorites (RELEASE_GOALS 0.2.0 §1): star tracks from the row star button
+  or `F`; stars persist per path in `favorites.kf`, and a pinned,
+  non-deletable “Favorites” entry at the top of the playlist picker shows
+  the starred tracks live. Starring is by path, so moving a file outside
+  the app loses its star.
+
 - ReplayGain tag support (RELEASE_GOALS 0.2.0 §2): files carrying ReplayGain
   tags now normalize through the tag path instead of being ignored or
   runtime-analyzed. The readers gain the ID3v2 `RVA2` frame (both the

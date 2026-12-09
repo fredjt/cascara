@@ -373,6 +373,7 @@ int main(int argc, char **argv) {
   w->repeat_mode = REPEAT_OFF;
   w->shuffle = FALSE;
   w->volume = 0.7; /* built-in default; settings_load may override */
+  w->notify_tracks = TRUE; /* built-in default (0.2.0 §3); settings_load may override */
   w->queue_dirty = TRUE;
   w->resume_pos = -1.0; /* no session resume until restore_session sets one */
 
