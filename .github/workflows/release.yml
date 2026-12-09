@@ -62,9 +62,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          # flatpak-builder needs the SDK pre-installed (it will not fetch it).
-          sdk=$(python3 -c 'import json; m = json.load(open("flatpak/io.github.fredjt.cascara.json")); print(m["sdk"] + "//" + m["runtime-version"])')
-          sudo flatpak install -y "$sdk"
+          # flatpak-builder needs the runtime and SDK pre-installed (it will
+          # not fetch either); the GNOME SDK is not a parent of the Platform
+          # runtime, so both refs must be installed. Taken from the manifest.
+          refs=$(python3 -c 'import json; m = json.load(open("flatpak/io.github.fredjt.cascara.json")); v = m["runtime-version"]; print(m["runtime"] + "//" + v, m["sdk"] + "//" + v)')
+          # shellcheck disable=SC2086
+          sudo flatpak install -y $refs
           flatpak-builder --repo=repo --force-clean build-flatpak \
             flatpak/io.github.fredjt.cascara.json
           flatpak build-bundle repo dist/cascara.flatpak io.github.fredjt.cascara

@@ -340,10 +340,14 @@ jobs:
         run: |
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           # flatpak-builder does not fetch the runtime/SDK itself: it fails
-          # with "Unable to find sdk" unless the branch is installed first.
-          # The branch comes from the manifest so the two cannot drift.
-          sdk=$(python3 -c 'import json; m = json.load(open("flatpak/io.github.fredjt.cascara.json")); print(m["sdk"] + "//" + m["runtime-version"])')
-          sudo flatpak install -y "$sdk"
+          # with "Unable to find sdk"/"Unable to find runtime" unless both
+          # branches are installed first (the GNOME SDK is a superset image,
+          # not a parent of the Platform runtime, so one install cannot pull
+          # in the other). The refs come from the manifest so they cannot
+          # drift from it.
+          refs=$(python3 -c 'import json; m = json.load(open("flatpak/io.github.fredjt.cascara.json")); v = m["runtime-version"]; print(m["runtime"] + "//" + v, m["sdk"] + "//" + v)')
+          # shellcheck disable=SC2086
+          sudo flatpak install -y $refs
 
       - name: Build bundle
         run: |
