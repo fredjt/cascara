@@ -101,6 +101,44 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/org.cascara.Player.desktop
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
 
+# i18n groundwork (RELEASE_GOALS 0.2.0 §7): user-visible strings go through
+# _()/N_() (src/i18n.h); the `pot` target regenerates the message template
+# from po/POTFILES.in (`cmake --build <dir> --target pot`). No catalogs ship
+# this release: ENABLE_NLS stays off, so _() is the identity and English is
+# byte-identical with no gettext call at runtime. A translation build flips
+# CASCARA_ENABLE_NLS; main() then binds the "cascara" domain at
+# CASCARA_LOCALEDIR (with no installed catalog, dgettext still returns the
+# msgid — English again).
+option(CASCARA_ENABLE_NLS
+       "Compile in gettext translation support (needs po/ catalogs to do anything)"
+       OFF)
+if(CASCARA_ENABLE_NLS)
+  target_compile_definitions(cascara PRIVATE ENABLE_NLS)
+endif()
+target_compile_definitions(cascara PRIVATE
+  CASCARA_LOCALEDIR="${CMAKE_INSTALL_FULL_LOCALEDIR}")
+
+find_program(XGETTEXT NAMES xgettext)
+if(XGETTEXT)
+  add_custom_target(pot
+    COMMAND ${XGETTEXT}
+            --language=C --from-code=UTF-8
+            --package-name=cascara
+            --package-version=${PROJECT_VERSION}
+            --copyright-holder="Trent Tanchin"
+            --msgid-bugs-address=https://github.com/fredjt/cascara/issues
+            --keyword=_ --keyword=N_
+            --add-location=file
+            --sort-by-file --no-git
+            --files-from=po/POTFILES.in
+            --output=po/cascara.pot
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    VERBATIM
+    COMMENT "Regenerating po/cascara.pot")
+else()
+  message(STATUS "xgettext not found: the pot target is unavailable")
+endif()
+
 # Unit tests (RELEASE_GOALS §5 "Test suite"): the metadata readers are plain
 # C++ over the fixtures in testaudio/ (ID3v2.3/.4, Vorbis comments, FLAC and
 # WAV duration). Each harness prints PASS/FAIL per assertion and exits with

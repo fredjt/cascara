@@ -41,6 +41,9 @@ full session restore — built on a lean GTK 4 + GStreamer base.
   `S` shuffle · `M` mute · `L` loudness normalization · `G` group by album ·
   `F` star · `/` or `Ctrl+F` search · `Esc` clear the filter · `Ctrl+?`
   shortcut help · media keys (XF86 Audio*)
+- **Translation-ready:** every user-visible string goes through gettext
+  (`_()`); translators can start from `po/cascara.pot` without touching
+  code — no catalogs ship yet (see [Translation](#translation))
 
 ## Layout
 
@@ -78,6 +81,22 @@ cmake --build build -j
 ```
 
 The stylesheet `ui.css` is copied next to the binary and loaded at startup.
+
+### Translation
+
+User-visible strings go through `_()` (see `src/i18n.h`) and are collected
+into the message template:
+
+```sh
+cmake --build build --target pot   # regenerate po/cascara.pot
+```
+
+No translations ship yet. To contribute one, copy `po/cascara.pot` to
+`po/<language>.po`, translate the `msgstr`s, and open a PR — no code change
+needed. `-DCASCARA_ENABLE_NLS=ON` compiles in the real gettext path
+(`main()` binds the `cascara` domain at the install LOCALEDIR); with no
+catalog installed the UI stays English. The default build (option off) keeps
+`_()` a compile-time identity: byte-identical English, no runtime cost.
 
 ### Package a .deb
 

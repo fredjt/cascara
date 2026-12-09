@@ -1,0 +1,557 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR "Trent Tanchin"
+# This file is distributed under the same license as the cascara package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: cascara 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/fredjt/cascara/issues\n"
+"POT-Creation-Date: 2026-12-09 00:53-0500\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: src/m3u.c
+#, c-format
+msgid "%s is too large to be a playlist (%s bytes)"
+msgstr ""
+
+#: src/player.c
+#, c-format
+msgid "Playback error: %s"
+msgstr ""
+
+#: src/player.c src/playlist.c
+msgid "unknown error"
+msgstr ""
+
+#: src/player.c
+msgid "Could not create playback pipeline"
+msgstr ""
+
+#: src/player.c
+msgid "seeking…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Album"
+msgstr ""
+
+#: src/playlist.c
+msgid "Artist"
+msgstr ""
+
+#: src/playlist.c
+msgid "Title"
+msgstr ""
+
+#: src/playlist.c
+msgid "Length"
+msgstr ""
+
+#: src/playlist.c
+msgid "Remove from favorites (F)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Add to favorites (F)"
+msgstr ""
+
+#: src/playlist.c
+msgid "(no album)"
+msgstr ""
+
+#: src/playlist.c
+msgid "The name is empty."
+msgstr ""
+
+#: src/playlist.c src/ui.c
+msgid "Playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "★ Favorites"
+msgstr ""
+
+#: src/playlist.c
+msgid "grouped by album"
+msgstr ""
+
+#: src/playlist.c
+msgid "Playlist not found"
+msgstr ""
+
+#: src/playlist.c
+msgid "Invalid playlist name"
+msgstr ""
+
+#: src/playlist.c
+msgid "Name reserved"
+msgstr ""
+
+#: src/playlist.c
+msgid "Playlist already exists"
+msgstr ""
+
+#: src/playlist.c
+msgid "Rename playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "Save playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "New playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "New name for the bound playlist:"
+msgstr ""
+
+#: src/playlist.c
+msgid "Name for the current list:"
+msgstr ""
+
+#: src/playlist.c
+msgid "Name for the new playlist:"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cancel"
+msgstr ""
+
+#: src/playlist.c
+msgid "Create"
+msgstr ""
+
+#: src/playlist.c
+msgid "Rename"
+msgstr ""
+
+#: src/playlist.c
+msgid "Save"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Load playlist “%s”?"
+msgstr ""
+
+#: src/playlist.c
+msgid "Load"
+msgstr ""
+
+#: src/playlist.c
+msgid "Delete playlist?"
+msgstr ""
+
+#: src/playlist.c
+msgid "Delete"
+msgstr ""
+
+#: src/playlist.c
+msgid "Start a new playlist?"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "★ Favorites (%u)"
+msgstr ""
+
+#: src/playlist.c
+msgid "No saved playlists yet"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "…and %d more"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Load “%s”"
+msgstr ""
+
+#: src/playlist.c
+msgid "Save current list…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Save changes"
+msgstr ""
+
+#: src/playlist.c
+msgid "Load or create a playlist first"
+msgstr ""
+
+#: src/playlist.c
+msgid "Export as M3U…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Rename…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Delete…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Rename the bound playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "New playlist…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Start bound to an empty, named playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "Export failed"
+msgstr ""
+
+#: src/playlist.c
+msgid "The chosen location is not a local file."
+msgstr ""
+
+#: src/playlist.c
+msgid "Playlist exported"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Exported %u track%s to %s"
+msgstr ""
+
+#: src/playlist.c
+msgid "Export playlist as M3U"
+msgstr ""
+
+#: src/playlist.c
+msgid "Export"
+msgstr ""
+
+#: src/playlist.c
+msgid "M3U playlists"
+msgstr ""
+
+#: src/playlist.c
+msgid "Repeat: all (R)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Repeat: one (R)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Repeat: off (R)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Shuffle: off (S)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Shuffle: on (S)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Group by album: on (G)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Group by album: off (G)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Mute (M)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Unmute (M)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Loudness normalization: unavailable (rgvolume plugin missing)"
+msgstr ""
+
+#: src/playlist.c
+msgid ""
+"Loudness normalization: on (L) — ReplayGain/RVA2 tags applied, peak-guarded"
+msgstr ""
+
+#: src/playlist.c
+msgid "Loudness normalization: off (L)"
+msgstr ""
+
+#: src/ui.c
+msgid "OK"
+msgstr ""
+
+#: src/ui.c
+msgid "no matches"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "%u of %u"
+msgstr ""
+
+#: src/ui.c
+msgid "No track loaded"
+msgstr ""
+
+#: src/ui.c
+msgid "Track notifications: on — announces each track that starts"
+msgstr ""
+
+#: src/ui.c
+msgid "Track notifications: off"
+msgstr ""
+
+#: src/ui.c
+msgid "Already in the playlist"
+msgstr ""
+
+#: src/ui.c
+msgid "Duplicate tracks skipped"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid ""
+"All %u track%s you added %s already in the playlist, so nothing was added."
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Added %u track%s; skipped %u %s already in the playlist."
+msgstr ""
+
+#: src/ui.c
+msgid "No tracks found"
+msgstr ""
+
+#: src/ui.c
+msgid "Playlist import failed"
+msgstr ""
+
+#: src/ui.c
+msgid "Imported with skips"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "%u %s skipped: file not found."
+msgstr ""
+
+#: src/ui.c
+msgid "Open music files"
+msgstr ""
+
+#: src/ui.c
+msgid "Add"
+msgstr ""
+
+#: src/ui.c
+msgid "Audio files and M3U playlists"
+msgstr ""
+
+#: src/ui.c
+msgid "Could not open folder"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid ""
+"Could not read the contents of\n"
+"%s"
+msgstr ""
+
+#: src/ui.c
+msgid "Could not scan folder"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid ""
+"No audio files (%s) were found under\n"
+"%s"
+msgstr ""
+
+#: src/ui.c
+msgid "Nothing to add"
+msgstr ""
+
+#: src/ui.c
+msgid "Add folder"
+msgstr ""
+
+#: src/ui.c
+msgid "Play / pause"
+msgstr ""
+
+#: src/ui.c
+msgid "Playback"
+msgstr ""
+
+#: src/ui.c
+msgid "Next track"
+msgstr ""
+
+#: src/ui.c
+msgid "Previous track"
+msgstr ""
+
+#: src/ui.c
+msgid "Repeat: off → all → one"
+msgstr ""
+
+#: src/ui.c
+msgid "Shuffle"
+msgstr ""
+
+#: src/ui.c
+msgid "Mute"
+msgstr ""
+
+#: src/ui.c
+msgid "Loudness normalization"
+msgstr ""
+
+#: src/ui.c
+msgid "Group by album"
+msgstr ""
+
+#: src/ui.c
+msgid "Library & view"
+msgstr ""
+
+#: src/ui.c
+msgid "Focus the search box"
+msgstr ""
+
+#: src/ui.c
+msgid "Star the selected (or now-playing) track"
+msgstr ""
+
+#: src/ui.c
+msgid "Clear the active filter"
+msgstr ""
+
+#: src/ui.c
+msgid "Move the selected track up"
+msgstr ""
+
+#: src/ui.c
+msgid "Move the selected track down"
+msgstr ""
+
+#: src/ui.c
+msgid "Show this dialog"
+msgstr ""
+
+#: src/ui.c
+msgid "Keyboard shortcuts"
+msgstr ""
+
+#: src/ui.c
+msgid "Double-click a row — play that track"
+msgstr ""
+
+#: src/ui.c
+msgid "Drag a row — reorder the playlist"
+msgstr ""
+
+#: src/ui.c
+msgid "Drop audio files or .m3u/.m3u8 on the window — add / import"
+msgstr ""
+
+#: src/ui.c
+msgid "Star button on a row — favorite it (F)"
+msgstr ""
+
+#: src/ui.c
+msgid "Drag the seekbar — scrub the current track"
+msgstr ""
+
+#: src/ui.c
+msgid "Mouse & drag"
+msgstr ""
+
+#: src/ui.c
+msgid "Close"
+msgstr ""
+
+#: src/ui.c
+msgid "Previous (P)"
+msgstr ""
+
+#: src/ui.c
+msgid "Play / Pause (Space)"
+msgstr ""
+
+#: src/ui.c
+msgid "Next (N)"
+msgstr ""
+
+#: src/ui.c
+msgid "Norm"
+msgstr ""
+
+#: src/ui.c
+msgid "Loudness normalization (L)"
+msgstr ""
+
+#: src/ui.c
+msgid "Notify"
+msgstr ""
+
+#: src/ui.c
+msgid "Track notifications"
+msgstr ""
+
+#: src/ui.c
+msgid "Playlists"
+msgstr ""
+
+#: src/ui.c
+msgid "Saved playlists: load, save, rename, delete"
+msgstr ""
+
+#: src/ui.c
+msgid "Search title, artist, album…"
+msgstr ""
+
+#: src/ui.c
+msgid "Clear filter"
+msgstr ""
+
+#: src/ui.c
+msgid "Filter the playlist (/ or Ctrl+F, Esc clears)"
+msgstr ""
+
+#: src/ui.c
+msgid "Add files…"
+msgstr ""
+
+#: src/ui.c
+msgid "Add folder…"
+msgstr ""
+
+#: src/ui.c
+msgid "Remove"
+msgstr ""
+
+#: src/ui.c
+msgid "Clear"
+msgstr ""

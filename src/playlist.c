@@ -9,6 +9,7 @@
 #include <glib.h>
 #include <gio/gio.h>
 #include <gst/gst.h>
+#include "i18n.h"
 
 /* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
  * inert on Wayland-only builds, where client-set positions are impossible. */
@@ -75,7 +76,11 @@
 /* Signals                                                             */
 
 const char *sort_column_name(SortColumn c) {
-  static const char *names[] = {"", "Title", "Artist", "Album", "Length"};
+  /* Display names: N_()-marked for xgettext (static initializer); the
+   * matching _() happens at display time (update_sort_headers, the column
+   * header bar in ui.c). Persistence uses sort_column_ini() — unaffected. */
+  static const char *names[] = {"", N_("Title"), N_("Artist"), N_("Album"),
+                                N_("Length")};
   return names[c];
 }
 
@@ -177,9 +182,9 @@ void update_sort_headers(AppWin *w) {
   for (SortColumn c = SORT_TITLE; c <= SORT_LENGTH; c++) {
     if (!w->sort_header_button[c]) continue; /* defensive: pre-window callers */
     gboolean active = (w->sort_col == c);
-    char *text = active ? g_strdup_printf("%s %s", sort_column_name(c),
+    char *text = active ? g_strdup_printf("%s %s", _(sort_column_name(c)),
                                           w->sort_desc ? down : up)
-                        : g_strdup(sort_column_name(c));
+                        : g_strdup(_(sort_column_name(c)));
     gtk_label_set_text(GTK_LABEL(w->sort_header_label[c]), text);
     g_free(text);
     if (active)
@@ -335,10 +340,10 @@ static void favorites_update_row(AppWin *w, const char *path) {
                          starred ? "\342\230\205" : "\342\230\206"); /* ★ / ☆ */
     if (starred) {
       gtk_widget_add_css_class(r->star, "starred");
-      gtk_widget_set_tooltip_text(r->star, "Remove from favorites (F)");
+      gtk_widget_set_tooltip_text(r->star, _("Remove from favorites (F)"));
     } else {
       gtk_widget_remove_css_class(r->star, "starred");
-      gtk_widget_set_tooltip_text(r->star, "Add to favorites (F)");
+      gtk_widget_set_tooltip_text(r->star, _("Add to favorites (F)"));
     }
   }
 }
@@ -487,8 +492,8 @@ GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
     gtk_widget_add_css_class(star, "starred");
   gtk_widget_set_focusable(star, FALSE);
   gtk_widget_set_valign(star, GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text(star, starred ? "Remove from favorites (F)"
-                                            : "Add to favorites (F)");
+  gtk_widget_set_tooltip_text(star, starred ? _("Remove from favorites (F)")
+                                            : _("Add to favorites (F)"));
   g_object_set_data_full(G_OBJECT(star), "cascara-fav-path", g_strdup(t->path),
                          g_free);
   g_signal_connect(star, "clicked", G_CALLBACK(on_fav_toggle_clicked), w);
@@ -531,7 +536,7 @@ GtkWidget *make_header_row(const AlbumGroup *g, guint n_shown,
   gtk_widget_set_margin_end(box, 12);
 
   GtkWidget *title =
-      gtk_label_new(g->album && g->album[0] ? g->album : "(no album)");
+      gtk_label_new(g->album && g->album[0] ? g->album : _("(no album)"));
   gtk_widget_set_hexpand(title, TRUE);
   gtk_widget_set_halign(title, GTK_ALIGN_START);
   gtk_label_set_xalign(GTK_LABEL(title), 0.0);
@@ -1144,12 +1149,12 @@ GSList *playlist_names(GKeyFile *kf) {
 char *playlist_name_normalize(const char *raw, char **error) {
   *error = NULL;
   if (!raw) {
-    *error = g_strdup("The name is empty.");
+    *error = g_strdup(_("The name is empty."));
     return NULL;
   }
   char *name = g_strstrip(g_strdup(raw));
   if (!name[0]) {
-    *error = g_strdup("The name is empty.");
+    *error = g_strdup(_("The name is empty."));
     g_free(name);
     return NULL;
   }
@@ -1159,8 +1164,8 @@ char *playlist_name_normalize(const char *raw, char **error) {
      * line-based file, or invisible. UTF-8 continuation bytes are >= 0x80
      * and pass, so accented/CJK names are fine. */
     if (c < 0x20 || c == 0x7f || c == '=' || c == '[' || c == ']') {
-      *error = g_strdup("The name cannot contain '=', '[', ']' or "
-                        "control characters.");
+      *error = g_strdup(_(("The name cannot contain '=', '[', ']' or "
+                           "control characters.")));
       g_free(name);
       return NULL;
     }
@@ -1171,13 +1176,18 @@ char *playlist_name_normalize(const char *raw, char **error) {
 void update_playlist_header(AppWin *w) {
   if (!w->playlist_header_label)
     return; /* not built yet */
-  GString *s = g_string_new("Playlist");
+  /* " — " separators stay code-side (punctuation); the words translate. */
+  GString *s = g_string_new(_("Playlist"));
   if (w->playlist_name && w->playlist_name[0])
     g_string_append_printf(s, " \342\200\224 %s", w->playlist_name); /* — */
-  if (w->favorites_view)
-    g_string_append(s, " \342\200\224 \342\230\205 Favorites"); /* — ★ Favorites */
-  if (w->group_by_album)
-    g_string_append(s, " \342\200\224 grouped by album");
+  if (w->favorites_view) {
+    g_string_append(s, " \342\200\224 "); /* — */
+    g_string_append(s, _("\342\230\205 Favorites")); /* ★ Favorites */
+  }
+  if (w->group_by_album) {
+    g_string_append(s, " \342\200\224 "); /* — */
+    g_string_append(s, _("grouped by album"));
+  }
   gtk_label_set_text(GTK_LABEL(w->playlist_header_label), s->str);
   g_string_free(s, TRUE);
 }
@@ -1244,9 +1254,9 @@ void load_named_playlist(AppWin *w, const char *name) {
       update_playlist_header(w);
     }
     refresh_playlist_menu(w);
-    show_alert(w, "Playlist not found",
-               g_strdup_printf("\342\200\234%s\342\200\235 is no longer saved "
-                              "in playlists.ini.", name)); /* “ ” */
+    show_alert(w, _("Playlist not found"),
+               g_strdup_printf(_(("\342\200\234%s\342\200\235 is no longer saved "
+                                  "in playlists.ini.")), name)); /* “ ” */
     return;
   }
   activate_saved_group(w, kf, name, name);
@@ -1355,16 +1365,16 @@ void on_name_prompt_ok(GtkButton *b, gpointer user_data) {
   char *name = playlist_name_normalize(
       gtk_editable_get_text(GTK_EDITABLE(entry)), &error);
   if (!name) {
-    show_alert_on(dlg, "Invalid playlist name", error);
+    show_alert_on(dlg, _("Invalid playlist name"), error);
     return; /* the prompt stays open to fix the name */
   }
   /* "Favorites" is the pinned built-in view (RELEASE_GOALS 0.2.0 §1): it
    * cannot be renamed or deleted, and a saved playlist may not take the
    * name either — otherwise the picker would show two "Favorites". */
   if (!g_ascii_strcasecmp(name, "Favorites")) {
-    show_alert_on(dlg, "Name reserved",
-                  g_strdup("\342\200\234Favorites\342\200\235 is the built-in "
-                          "favorites view; a playlist cannot use that name."));
+    show_alert_on(dlg, _("Name reserved"),
+                  g_strdup(_(("\342\200\234Favorites\342\200\235 is the built-in "
+                              "favorites view; a playlist cannot use that name."))));
     g_free(name);
     return;
   }
@@ -1376,9 +1386,9 @@ void on_name_prompt_ok(GtkButton *b, gpointer user_data) {
    * is a no-op, for save-as/new it is exactly "overwrite it". */
   gboolean self = w->playlist_name && !g_strcmp0(name, w->playlist_name);
   if (exists && !self) {
-    show_alert_on(dlg, "Playlist already exists",
-                  g_strdup_printf("A playlist named \342\200\234%s\342\200\235 "
-                                 "already exists.", name));
+    show_alert_on(dlg, _("Playlist already exists"),
+                  g_strdup_printf(_(("A playlist named \342\200\234%s\342\200\235 "
+                                     "already exists.")), name));
     g_free(name);
     return;
   }
@@ -1401,9 +1411,9 @@ void prompt_playlist_name(AppWin *w, NamePromptMode mode,
                                  const char *initial) {
   GtkWidget *dlg = gtk_window_new();
   gtk_window_set_title(GTK_WINDOW(dlg),
-                       mode == PROMPT_RENAME  ? "Rename playlist"
-                       : mode == PROMPT_SAVE_AS ? "Save playlist"
-                                                : "New playlist");
+                       mode == PROMPT_RENAME  ? _("Rename playlist")
+                       : mode == PROMPT_SAVE_AS ? _("Save playlist")
+                                                : _("New playlist"));
   gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
   gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
   gtk_window_set_default_size(GTK_WINDOW(dlg), 380, -1);
@@ -1415,10 +1425,10 @@ void prompt_playlist_name(AppWin *w, NamePromptMode mode,
   gtk_widget_set_margin_end(box, 16);
 
   GtkWidget *hint = gtk_label_new(mode == PROMPT_RENAME
-                                      ? "New name for the bound playlist:"
+                                      ? _("New name for the bound playlist:")
                                   : mode == PROMPT_SAVE_AS
-                                      ? "Name for the current list:"
-                                      : "Name for the new playlist:");
+                                      ? _("Name for the current list:")
+                                      : _("Name for the new playlist:"));
   gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
   gtk_widget_set_halign(hint, GTK_ALIGN_START);
 
@@ -1429,11 +1439,11 @@ void prompt_playlist_name(AppWin *w, NamePromptMode mode,
   GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign(btns, GTK_ALIGN_END);
   gtk_widget_set_margin_top(btns, 4);
-  GtkWidget *cancel_btn = gtk_button_new_with_label("Cancel");
+  GtkWidget *cancel_btn = gtk_button_new_with_label(_("Cancel"));
   g_signal_connect_swapped(cancel_btn, "clicked",
                            G_CALLBACK(gtk_window_destroy), dlg);
   GtkWidget *ok_btn = gtk_button_new_with_label(
-      mode == PROMPT_RENAME ? "Rename" : mode == PROMPT_SAVE_AS ? "Save" : "Create");
+      mode == PROMPT_RENAME ? _("Rename") : mode == PROMPT_SAVE_AS ? _("Save") : _("Create"));
   gtk_widget_add_css_class(ok_btn, "suggested-action");
   g_signal_connect(ok_btn, "clicked", G_CALLBACK(on_name_prompt_ok), dlg);
   /* Enter in the entry is the same as clicking the action button. */
@@ -1495,11 +1505,11 @@ void on_playlist_pick_clicked(GtkButton *b, gpointer user_data) {
   if (!w->playlist_name && w->tracks) {
     /* Scratch list would be replaced: confirm first. */
     GtkAlertDialog *dlg =
-        gtk_alert_dialog_new("Load playlist \342\200\234%s\342\200\235?", name);
+        gtk_alert_dialog_new(_("Load playlist \342\200\234%s\342\200\235?"), name);
     gtk_alert_dialog_set_detail(
-        dlg, "The current list is not saved to a playlist and will be "
-             "replaced. Its files stay on disk.");
-    const char *buttons[] = { "Cancel", "Load", NULL };
+        dlg, _(("The current list is not saved to a playlist and will be "
+                "replaced. Its files stay on disk.")));
+    const char *buttons[] = { _("Cancel"), _("Load"), NULL };
     gtk_alert_dialog_set_buttons(dlg, buttons);
     PickJob *job = g_new0(PickJob, 1);
     job->w = w;
@@ -1568,12 +1578,12 @@ void on_playlist_delete_clicked(GtkButton *b, gpointer user_data) {
   DeleteJob *job = g_new0(DeleteJob, 1);
   job->w = w;
   job->name = g_strdup(w->playlist_name);
-  GtkAlertDialog *dlg = gtk_alert_dialog_new("Delete playlist?");
+  GtkAlertDialog *dlg = gtk_alert_dialog_new(_("Delete playlist?"));
   gtk_alert_dialog_set_detail(
-      dlg, g_strdup_printf("\342\200\234%s\342\200\235 will be removed from "
-                          "playlists.ini. The audio files on disk are not "
-                          "touched.", job->name));
-  const char *buttons[] = { "Cancel", "Delete", NULL };
+      dlg, g_strdup_printf(_(("\342\200\234%s\342\200\235 will be removed from "
+                              "playlists.ini. The audio files on disk are not "
+                              "touched.")), job->name));
+  const char *buttons[] = { _("Cancel"), _("Delete"), NULL };
   gtk_alert_dialog_set_buttons(dlg, buttons);
   gtk_alert_dialog_choose(dlg, GTK_WINDOW(w->window), NULL,
                           (GAsyncReadyCallback)on_playlist_delete_chosen, job);
@@ -1600,21 +1610,21 @@ void on_playlist_new_clicked(GtkButton *b, gpointer user_data) {
   gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
   if (w->tracks) {
     GtkAlertDialog *dlg =
-        gtk_alert_dialog_new("Start a new playlist?");
+        gtk_alert_dialog_new(_("Start a new playlist?"));
     char *detail = NULL;
     if (w->playlist_name)
       detail = g_strdup_printf(
-          "The current list will be cleared (its files stay on disk). "
-          "\342\200\234%s\342\200\235 keeps its saved copy on disk "
-          "until you change it.",
+          _(("The current list will be cleared (its files stay on disk). "
+             "\342\200\234%s\342\200\235 keeps its saved copy on disk "
+             "until you change it.")),
           w->playlist_name);
     else
       detail = g_strdup(
-          "The current list will be cleared (its files stay on disk). "
-          "It is not bound to a playlist, so nothing saved is lost.");
+          _(("The current list will be cleared (its files stay on disk). "
+             "It is not bound to a playlist, so nothing saved is lost.")));
     gtk_alert_dialog_set_detail(dlg, detail);
     g_free(detail);
-    const char *buttons[] = { "Cancel", "New playlist", NULL };
+    const char *buttons[] = { _("Cancel"), _("New playlist"), NULL };
     gtk_alert_dialog_set_buttons(dlg, buttons);
     gtk_alert_dialog_choose(dlg, GTK_WINDOW(w->window), NULL,
                             (GAsyncReadyCallback)on_new_playlist_chosen, w);
@@ -1648,8 +1658,8 @@ void refresh_playlist_menu(AppWin *w) {
    * "Favorites" is a reserved name, see on_name_prompt_ok). */
   guint n_fav = w->favorites ? g_hash_table_size(w->favorites) : 0;
   char *fav_label = n_fav
-                        ? g_strdup_printf("\342\230\205 Favorites (%u)", n_fav) /* ★ */
-                        : g_strdup("\342\230\205 Favorites");
+                        ? g_strdup_printf(_("\342\230\205 Favorites (%u)"), n_fav) /* ★ */
+                        : g_strdup(_("\342\230\205 Favorites"));
   GtkWidget *fav_btn = gtk_button_new_with_label(fav_label);
   g_free(fav_label);
   gtk_widget_add_css_class(fav_btn, "flat");
@@ -1662,11 +1672,11 @@ void refresh_playlist_menu(AppWin *w) {
   if (w->favorites_view)
     gtk_widget_add_css_class(fav_btn, "mode-active");
   char *fav_tip = n_fav
-                      ? g_strdup_printf("Show the %u starred track%s — the "
-                                        "list follows the stars live",
+                      ? g_strdup_printf(_(("Show the %u starred track%s — the "
+                                           "list follows the stars live")),
                                         n_fav, n_fav == 1 ? "" : "s")
-                      : g_strdup("No starred tracks yet — star a row with "
-                                 "its ☆ button or F");
+                      : g_strdup(_(("No starred tracks yet — star a row with "
+                                    "its ☆ button or F")));
   gtk_widget_set_tooltip_text(fav_btn, fav_tip);
   g_free(fav_tip);
   g_signal_connect(fav_btn, "clicked",
@@ -1679,7 +1689,7 @@ void refresh_playlist_menu(AppWin *w) {
   GSList *names = playlist_names(kf);
 
   if (!names) {
-    GtkWidget *hint = gtk_label_new("No saved playlists yet");
+    GtkWidget *hint = gtk_label_new(_("No saved playlists yet"));
     gtk_widget_add_css_class(hint, "search-count");
     gtk_widget_set_halign(hint, GTK_ALIGN_START);
     gtk_widget_set_margin_top(hint, 4);
@@ -1695,7 +1705,7 @@ void refresh_playlist_menu(AppWin *w) {
     for (GSList *l = names; l; l = l->next) {
       if (n_rows == PICK_MAX) {
         gint rest = g_slist_length(l) - 1;
-        char *more = g_strdup_printf("\342\200\246and %d more", rest);
+        char *more = g_strdup_printf(_("\342\200\246and %d more"), rest);
         GtkWidget *hint = gtk_label_new(more);
         gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
         gtk_widget_add_css_class(hint, "search-count");
@@ -1721,15 +1731,15 @@ void refresh_playlist_menu(AppWin *w) {
         if (dt) {
           char *when = g_date_time_format(dt, "%Y-%m-%d %H:%M");
           if (when) {
-            tip = g_strdup_printf("Load \342\200\234%s\342\200\235 "
-                                 "\342\200\224 saved %s", name, when); /* — */
+            tip = g_strdup_printf(_(("Load \342\200\234%s\342\200\235 "
+                                     "\342\200\224 saved %s")), name, when); /* — */
             g_free(when);
           }
           g_date_time_unref(dt);
         }
       }
       if (!tip)
-        tip = g_strdup_printf("Load \342\200\234%s\342\200\235", name);
+        tip = g_strdup_printf(_("Load \342\200\234%s\342\200\235"), name);
       gtk_widget_set_tooltip_text(btn, tip);
       g_free(tip);
       g_object_set_data_full(G_OBJECT(btn), "cascara-name", g_strdup(name),
@@ -1747,23 +1757,23 @@ void refresh_playlist_menu(AppWin *w) {
   gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
   GtkWidget *save_as_btn =
-      gtk_button_new_with_label("Save current list\342\200\246"); /* … */
+      gtk_button_new_with_label(_("Save current list\342\200\246")); /* … */
   gtk_widget_set_halign(save_as_btn, GTK_ALIGN_FILL);
   gtk_widget_set_tooltip_text(save_as_btn,
-                              "Save the current list under a name and bind "
-                              "the session to it");
+                              _(("Save the current list under a name and bind "
+                                 "the session to it")));
   g_signal_connect(save_as_btn, "clicked",
                    G_CALLBACK(on_playlist_save_as_clicked), w);
   gtk_box_append(GTK_BOX(box), save_as_btn);
 
-  GtkWidget *save_btn = gtk_button_new_with_label("Save changes");
+  GtkWidget *save_btn = gtk_button_new_with_label(_("Save changes"));
   gtk_widget_set_halign(save_btn, GTK_ALIGN_FILL);
   gtk_widget_set_sensitive(save_btn, w->playlist_name != NULL);
   char *save_tip = w->playlist_name
-                       ? g_strdup_printf("Write the current list into "
-                                         "\342\200\234%s\342\200\235 now",
+                       ? g_strdup_printf(_(("Write the current list into "
+                                            "\342\200\234%s\342\200\235 now")),
                                          w->playlist_name)
-                       : g_strdup("Load or create a playlist first");
+                       : g_strdup(_("Load or create a playlist first"));
   gtk_widget_set_tooltip_text(save_btn, save_tip);
   g_free(save_tip);
   g_signal_connect(save_btn, "clicked",
@@ -1771,27 +1781,27 @@ void refresh_playlist_menu(AppWin *w) {
   gtk_box_append(GTK_BOX(box), save_btn);
 
   GtkWidget *export_btn =
-      gtk_button_new_with_label("Export as M3U\342\200\246"); /* … */
+      gtk_button_new_with_label(_("Export as M3U\342\200\246")); /* … */
   gtk_widget_set_halign(export_btn, GTK_ALIGN_FILL);
   gtk_widget_set_tooltip_text(export_btn,
-                              "Write the current list as an M3U8 playlist "
-                              "other players can read");
+                              _(("Write the current list as an M3U8 playlist "
+                                 "other players can read")));
   gtk_widget_set_sensitive(export_btn, w->tracks != NULL);
   g_signal_connect(export_btn, "clicked",
                    G_CALLBACK(on_export_m3u_clicked), w);
   gtk_box_append(GTK_BOX(box), export_btn);
 
   GtkWidget *mgmt = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-  GtkWidget *rename_btn = gtk_button_new_with_label("Rename\342\200\246");
-  GtkWidget *delete_btn = gtk_button_new_with_label("Delete\342\200\246");
+  GtkWidget *rename_btn = gtk_button_new_with_label(_("Rename\342\200\246"));
+  GtkWidget *delete_btn = gtk_button_new_with_label(_("Delete\342\200\246"));
   gtk_widget_set_hexpand(rename_btn, TRUE);
   gtk_widget_set_hexpand(delete_btn, TRUE);
   gtk_widget_set_sensitive(rename_btn, w->playlist_name != NULL);
   gtk_widget_set_sensitive(delete_btn, w->playlist_name != NULL);
-  gtk_widget_set_tooltip_text(rename_btn, "Rename the bound playlist");
+  gtk_widget_set_tooltip_text(rename_btn, _("Rename the bound playlist"));
   gtk_widget_set_tooltip_text(delete_btn,
-                              "Remove the bound playlist from playlists.ini "
-                              "(the files stay on disk)");
+                              _(("Remove the bound playlist from playlists.ini "
+                                 "(the files stay on disk)")));
   g_signal_connect(rename_btn, "clicked",
                    G_CALLBACK(on_playlist_rename_clicked), w);
   g_signal_connect(delete_btn, "clicked",
@@ -1801,10 +1811,10 @@ void refresh_playlist_menu(AppWin *w) {
   gtk_box_append(GTK_BOX(box), mgmt);
 
   gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-  GtkWidget *new_btn = gtk_button_new_with_label("New playlist\342\200\246");
+  GtkWidget *new_btn = gtk_button_new_with_label(_("New playlist\342\200\246"));
   gtk_widget_set_halign(new_btn, GTK_ALIGN_FILL);
   gtk_widget_set_tooltip_text(new_btn,
-                              "Start bound to an empty, named playlist");
+                              _("Start bound to an empty, named playlist"));
   g_signal_connect(new_btn, "clicked",
                    G_CALLBACK(on_playlist_new_clicked), w);
   gtk_box_append(GTK_BOX(box), new_btn);
@@ -1830,8 +1840,8 @@ static void on_export_m3u_finished(GObject *obj, GAsyncResult *res,
     return; /* cancelled */
   char *path = g_file_get_path(file);
   if (!path) {
-    show_alert(w, "Export failed",
-               g_strdup("The chosen location is not a local file."));
+    show_alert(w, _("Export failed"),
+               g_strdup(_("The chosen location is not a local file.")));
     g_object_unref(file);
     return;
   }
@@ -1848,12 +1858,12 @@ static void on_export_m3u_finished(GObject *obj, GAsyncResult *res,
   GError *e = NULL;
   gboolean ok = m3u_write(path, entries, &e);
   if (ok)
-    show_alert(w, "Playlist exported",
-               g_strdup_printf("Exported %u track%s to %s", n,
+    show_alert(w, _("Playlist exported"),
+               g_strdup_printf(_("Exported %u track%s to %s"), n,
                                n == 1 ? "" : "s", path));
   else
-    show_alert(w, "Export failed",
-               g_strdup(e ? e->message : "unknown error"));
+    show_alert(w, _("Export failed"),
+               g_strdup(e ? e->message : _("unknown error")));
   if (e)
     g_error_free(e);
   m3u_entries_free(entries);
@@ -1865,10 +1875,10 @@ static void on_export_m3u_clicked(GtkButton *btn, gpointer user_data) {
   (void)btn;
   AppWin *w = user_data;
   GtkFileDialog *dlg = gtk_file_dialog_new();
-  gtk_file_dialog_set_title(dlg, "Export playlist as M3U");
-  gtk_file_dialog_set_accept_label(dlg, "Export");
+  gtk_file_dialog_set_title(dlg, _("Export playlist as M3U"));
+  gtk_file_dialog_set_accept_label(dlg, _("Export"));
   GtkFileFilter *filter = gtk_file_filter_new();
-  gtk_file_filter_set_name(filter, "M3U playlists");
+  gtk_file_filter_set_name(filter, _("M3U playlists"));
   gtk_file_filter_add_pattern(filter, "*.m3u");
   gtk_file_filter_add_pattern(filter, "*.m3u8");
   gtk_file_dialog_set_default_filter(dlg, filter);
@@ -1960,9 +1970,9 @@ void update_mode_buttons(AppWin *w) {
   }
   /* A NULL icon name leaves the image blank: an empty button means off. */
   gtk_image_set_from_icon_name(GTK_IMAGE(w->repeat_icon), icon);
-  const char *tip = w->repeat_mode == REPEAT_ALL ? "Repeat: all (R)"
-                  : w->repeat_mode == REPEAT_ONE ? "Repeat: one (R)"
-                                                 : "Repeat: off (R)";
+  const char *tip = w->repeat_mode == REPEAT_ALL ? _("Repeat: all (R)")
+                  : w->repeat_mode == REPEAT_ONE ? _("Repeat: one (R)")
+                                                 : _("Repeat: off (R)");
   gtk_widget_set_tooltip_text(w->repeat_button, tip);
 
   gtk_image_set_from_icon_name(GTK_IMAGE(w->shuffle_icon),
@@ -1972,7 +1982,7 @@ void update_mode_buttons(AppWin *w) {
   else
     gtk_widget_remove_css_class(w->shuffle_button, "mode-active");
   gtk_widget_set_tooltip_text(w->shuffle_button,
-                              w->shuffle ? "Shuffle: on (S)" : "Shuffle: off (S)");
+                              w->shuffle ? _("Shuffle: on (S)") : _("Shuffle: off (S)"));
 }
 
 void cycle_repeat(AppWin *w) {
@@ -1997,8 +2007,8 @@ void update_group_button(AppWin *w) {
     gtk_widget_remove_css_class(w->group_button, "mode-active");
   gtk_widget_set_tooltip_text(w->group_button,
                               w->group_by_album
-                                  ? "Group by album: on (G)"
-                                  : "Group by album: off (G)");
+                                  ? _("Group by album: on (G)")
+                                  : _("Group by album: off (G)"));
   update_playlist_header(w);
 }
 
@@ -2023,7 +2033,7 @@ void update_mute_button(AppWin *w) {
   }
   gtk_image_set_from_icon_name(GTK_IMAGE(w->mute_icon), icon);
   gtk_widget_set_tooltip_text(w->mute_button,
-                              w->muted ? "Unmute (M)" : "Mute (M)");
+                              w->muted ? _("Unmute (M)") : _("Mute (M)"));
 }
 
 void toggle_mute(AppWin *w) {
@@ -2041,10 +2051,10 @@ void update_loudnorm_button(AppWin *w) {
     gtk_widget_remove_css_class(w->loudnorm_button, "mode-active");
   const char *tip =
       !rgvolume_available
-          ? "Loudness normalization: unavailable (rgvolume plugin missing)"
+          ? _("Loudness normalization: unavailable (rgvolume plugin missing)")
           : w->loudnorm
-              ? "Loudness normalization: on (L) — ReplayGain/RVA2 tags applied, peak-guarded"
-              : "Loudness normalization: off (L)";
+              ? _("Loudness normalization: on (L) — ReplayGain/RVA2 tags applied, peak-guarded")
+              : _("Loudness normalization: off (L)");
   gtk_widget_set_tooltip_text(w->loudnorm_button, tip);
 }
 

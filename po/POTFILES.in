@@ -1,0 +1,11 @@
+# Sources whose string literals are user-visible (wrapped in _() / N_(),
+# see src/i18n.h). Paths are relative to the repo root; regenerate the
+# template with:  cmake --build <build-dir> --target pot
+#
+# Deliberately absent: src/main.c's MPRIS status strings (protocol values,
+# not UI prose), icon names, CSS classes, keyfile keys — and src/mpris.c,
+# src/favorites.c, src/notify.c, src/metadata.cpp (no user-visible prose).
+src/m3u.c
+src/player.c
+src/playlist.c
+src/ui.c

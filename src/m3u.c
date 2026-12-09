@@ -1,4 +1,5 @@
 #include "m3u.h"
+#include "i18n.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -35,9 +36,14 @@ GList *m3u_parse(const char *file, guint *n_missing, GError **error) {
   if (!g_file_get_contents(file, &content, &len, error))
     return NULL;
   if (len > M3U_MAX_BYTES) {
+    /* The byte count rides through %s: a G_GSIZE_FORMAT concatenation
+     * inside the _() literal splits the msgid at xgettext time (the tail
+     * fragment is dropped). Pre-formatting keeps the message text exactly
+     * as it was and the literal extractable. */
+    char size[32];
+    g_snprintf(size, sizeof size, "%" G_GSIZE_FORMAT, len);
     g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
-                "%s is too large to be a playlist (%" G_GSIZE_FORMAT " bytes)",
-                file, len);
+                _("%s is too large to be a playlist (%s bytes)"), file, size);
     g_free(content);
     return NULL;
   }

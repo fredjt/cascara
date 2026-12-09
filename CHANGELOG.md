@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- i18n groundwork (RELEASE_GOALS 0.2.0 §7): every user-visible string now
+  goes through `_()`/`N_()` (new `src/i18n.h`) and the `pot` build target
+  regenerates `po/cascara.pot` (130 msgids collected from `po/POTFILES.in`;
+  `--add-location=file` keeps regeneration diffs quiet). No translations
+  ship yet. The default build keeps `_()` a compile-time identity — English
+  output byte-identical with no gettext call at runtime (verified by a
+  `strings` diff against the previous binary: only the two intentional
+  refactors show — the m3u size-error pre-format, needed because a
+  `G_GSIZE_FORMAT` concatenation inside a `_()` literal splits the msgid at
+  extraction time, and the playlist-header separator split so " — " stays
+  code-side punctuation). `-DCASCARA_ENABLE_NLS=ON` compiles the real path:
+  `main()` binds the `cascara` domain at the install LOCALEDIR; proven
+  headless with a throwaway de_AT catalog (overlay title translated, and
+  the same build without the catalog — or the default build with a German
+  locale — stays English). MPRIS PlaybackStatus/LoopStatus values are
+  protocol literals and deliberately stay untranslated (noted in main.c).
+
 - Shortcut help overlay (RELEASE_GOALS 0.2.0 §4): `Ctrl+?` opens a transient
   modal dialog listing every bound key — Playback and Library & view
   sections, plus the mouse/drag interactions worth knowing (double-click to

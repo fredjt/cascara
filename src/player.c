@@ -10,6 +10,7 @@
 #include <glib.h>
 #include <gio/gio.h>
 #include <gst/gst.h>
+#include "i18n.h"
 
 /* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
  * inert on Wayland-only builds, where client-set positions are impossible. */
@@ -192,8 +193,8 @@ gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
       gst_message_parse_error(msg, &err, &dbg);
       /* Surface, don't block: the toast carries the underlying GError
        * while the pipeline tears itself down around it. */
-      char *toast_msg = g_strdup_printf("Playback error: %s",
-                                        err ? err->message : "unknown error");
+      char *toast_msg = g_strdup_printf(_("Playback error: %s"),
+                                        err ? err->message : _("unknown error"));
       show_toast(w, toast_msg);
       g_free(toast_msg);
       if (err) g_error_free(err);
@@ -320,7 +321,7 @@ void player_load(AppWin *w, Track *t) {
   GstElement *pipe =
       build_playback_pipeline(path, w->loudnorm, t ? t->rg_gain_db : 0.0);
   if (!pipe) {
-    show_alert(w, "Could not create playback pipeline", g_strdup(path));
+    show_alert(w, _("Could not create playback pipeline"), g_strdup(path));
     return;
   }
 
@@ -393,7 +394,7 @@ void seek_begin(AppWin *w, double target) {
   w->seeking.gen = w->seek_gen;
   gtk_widget_add_css_class(w->seekbar, "seeking");
   gtk_widget_add_css_class(w->time_label, "seeking");
-  gtk_label_set_text(GTK_LABEL(w->time_label), "seeking\xe2\x80\xa6"); /* seeking… */
+  gtk_label_set_text(GTK_LABEL(w->time_label), _("seeking\xe2\x80\xa6")); /* seeking… */
 }
 
 void seek_poll(AppWin *w) {

@@ -24,6 +24,7 @@
 
 #include "meta_c.h"
 #include "mpris.h"
+#include "i18n.h"
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -57,6 +58,8 @@
     mpris_notify(w->mpris);
 }
 
+/* MPRIS PlaybackStatus values: spec-mandated literals (see i18n.h) —
+ * deliberately NOT wrapped in _(); they are protocol, not UI prose. */
 static const char *mpris_playback_status(void *u) {
   AppWin *w = u;
   switch (w->player.state) {
@@ -109,6 +112,8 @@ static void mpris_metadata_fill(void *u, GVariantBuilder *b) {
 
 static gboolean mpris_shuffle_get(void *u) { return ((AppWin *)u)->shuffle; }
 
+/* MPRIS LoopStatus values: spec-mandated literals, not UI prose — see
+ * mpris_playback_status above. */
 static const char *mpris_loop_get(void *u) {
   switch (((AppWin *)u)->repeat_mode) {
     case REPEAT_ALL: return "Playlist";
@@ -365,6 +370,15 @@ static void on_startup(GApplication *app, gpointer user_data) {
 }
 
 int main(int argc, char **argv) {
+#ifdef ENABLE_NLS
+  /* i18n groundwork (RELEASE_GOALS 0.2.0 §7): bind the "cascara" catalog
+   * before any UI string is built. With no installed catalog dgettext
+   * returns the msgid — English even in a translation build. Without
+   * ENABLE_NLS (the default) _() is the identity and none of this exists. */
+  setlocale(LC_MESSAGES, "");
+  bindtextdomain("cascara", CASCARA_LOCALEDIR);
+  textdomain("cascara");
+#endif
   gst_init(&argc, &argv);
 
   AppWin *w = g_new0(AppWin, 1);
