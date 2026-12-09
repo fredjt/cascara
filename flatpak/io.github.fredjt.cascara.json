@@ -1,0 +1,32 @@
+{
+  "app-id": "io.github.fredjt.cascara",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "51",
+  "sdk": "org.gnome.Sdk",
+  "command": "cascara",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=fallback-x11",
+    "--socket=wayland",
+    "--socket=pulseaudio",
+    "--device=dri",
+    "--filesystem=xdg-music",
+    "--own-name=org.cascara.Player",
+    "--own-name=org.mpris.MediaPlayer2.cascara",
+    "--talk-name=org.freedesktop.Notifications"
+  ],
+  "modules": [
+    {
+      "name": "cascara",
+      "buildsystem": "cmake-ninja",
+      "config-opts": ["-DCMAKE_BUILD_TYPE=Release"],
+      "sources": [
+        { "type": "dir", "path": ".." }
+      ],
+      "post-install": [
+        "install -Dm644 /app/share/applications/org.cascara.Player.desktop /app/share/applications/io.github.fredjt.cascara.desktop",
+        "rm -f /app/share/applications/org.cascara.Player.desktop"
+      ]
+    }
+  ]
+}

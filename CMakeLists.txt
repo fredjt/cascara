@@ -104,6 +104,10 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/org.cascara.Player.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons)
+# AppStream metadata (Flatpak, RELEASE_GOALS 0.2.0 §3): installed for both
+# the .deb and the bundle; the id matches the Flatpak app-id.
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/io.github.fredjt.cascara.metainfo.xml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 
 # i18n groundwork (RELEASE_GOALS 0.2.0 §7): user-visible strings go through
 # _()/N_() (src/i18n.h); the `pot` target regenerates the message template

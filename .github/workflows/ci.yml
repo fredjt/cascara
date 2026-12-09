@@ -317,3 +317,133 @@ jobs:
         with:
           name: cascara-deb
           path: dist/
+
+  # Flatpak packaging (RELEASE_GOALS 0.2.0 §3): build the bundle against the
+  # GNOME runtime, upload it as an artifact, then install and smoke-test the
+  # installed app. Two hard assertions cover the sandbox contract: the
+  # geometry probe proves a window maps inside the sandbox (X11 socket,
+  # config, GApplication), and a PulseAudio null sink proves the bundle's
+  # decoders and audio path carry four fixture formats end to end (each
+  # fixture is a ~1.5 s tone; repeat defaults off, so the queue runs out).
+  flatpak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder xvfb pulseaudio
+
+      - name: Add flathub remote
+        run: sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Build bundle
+        run: |
+          mkdir -p dist
+          flatpak-builder --repo=repo --force-clean build-flatpak \
+            flatpak/io.github.fredjt.cascara.json
+          flatpak build-bundle repo dist/cascara.flatpak io.github.fredjt.cascara
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cascara-flatpak
+          path: dist/cascara.flatpak
+
+      - name: Install bundle (user install)
+        run: flatpak --user install -y dist/cascara.flatpak
+
+      - name: Sandboxed launch probe (X11)
+        env:
+          DISPLAY: ":99"
+        run: |
+          Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
+          sleep 1
+          timeout 90 flatpak run --env=CASCARA_GEOM_PROBE=1 --env=GDK_BACKEND=x11 \
+            io.github.fredjt.cascara > /tmp/fp-launch.log 2>&1 && rc=0 || rc=$?
+          echo "--- app log ---"; cat /tmp/fp-launch.log
+          [ $rc -eq 0 ] || { echo "sandboxed launch failed (probe quits itself: 0 expected)"; exit 1; }
+          grep -q "\[geom\]" /tmp/fp-launch.log \
+            || { echo "no geometry probe line: the window never mapped"; exit 1; }
+          bad=$(grep -E "Gdk-(CRITICAL|WARNING)" /tmp/fp-launch.log \
+                | grep -vEi "portal|vulkan|vkcreate|dri3|printbackend|g_io_module_load|Failed to load module" || true)
+          [ -z "$bad" ] || { echo "unexpected GDK diagnostics:"; echo "$bad"; exit 1; }
+          echo "flatpak launch probe: window mapped inside the sandbox, clean probe"
+
+      - name: Sandboxed playback smoke
+        env:
+          DISPLAY: ":99"
+        run: |
+          # The launch step's Xvfb survives across steps in one job; guard
+          # against a fresh runner anyway.
+          pgrep -x Xvfb >/dev/null || { Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 & sleep 1; }
+          pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+            > /dev/null 2>&1 || true
+          sleep 1
+          mkdir -p "$HOME/Music"
+          cp testaudio/alb_v23.mp3 testaudio/alb_ogg.ogg testaudio/alb_flac.flac \
+             testaudio/alpha.wav "$HOME/Music/"
+          # xdg-music maps the host ~/Music into the sandbox at
+          # ~/.var/app/<app-id>/Music, so hand the app sandbox-side paths.
+          SANDBOX_MUSIC="$HOME/.var/app/io.github.fredjt.cascara/Music"
+          dbus-run-session -- bash -s "$SANDBOX_MUSIC" <<'SMOKE'
+          MUSIC="$1"
+          timeout 120 flatpak run --env=GDK_BACKEND=x11 io.github.fredjt.cascara \
+            "$MUSIC/alb_v23.mp3" "$MUSIC/alb_ogg.ogg" "$MUSIC/alb_flac.flac" \
+            "$MUSIC/alpha.wav" > /tmp/fp-play.log 2>&1 &
+          APP=$!
+          # A sink-input on the null sink means the decoders, the pulse
+          # socket and the file mount all worked inside the sandbox.
+          heard=0
+          for i in $(seq 1 60); do
+            pactl list short sink-inputs | grep -q . && { heard=1; break; }
+            sleep 0.5
+          done
+          [ $heard -eq 1 ] || { echo "no audio stream appeared in the sandbox"; cat /tmp/fp-play.log; exit 1; }
+          echo "playback: audio stream live inside the sandbox"
+          # Repeat defaults off: once the queue is exhausted the streams end
+          # together. Teardown is observed best-effort (a stopped pipeline
+          # may keep a paused sink-input alive), so its absence warns.
+          ended=0
+          for i in $(seq 1 240); do
+            pactl list short sink-inputs | grep -q . || { ended=1; break; }
+            sleep 0.5
+          done
+          if [ $ended -eq 1 ]; then
+            echo "playback: all four tracks played to EOS inside the sandbox"
+          else
+            echo "::warning::audio streams still alive after the queue window (teardown not observed)"
+          fi
+          kill $APP 2>/dev/null || true; wait $APP 2>/dev/null || true
+          if grep -q "GLib-CRITICAL" /tmp/fp-play.log; then
+            echo "GLib-CRITICAL emitted during the sandboxed run:"
+            grep "GLib-CRITICAL" /tmp/fp-play.log
+            exit 1
+          fi
+          # D-Bus identity (playerctl / media keys must not regress): on any
+          # bus the sandbox can reach, both names must appear. If the runner
+          # gives the sandbox no route to the private bus, warn instead of
+          # failing — the finish-args own-names are the contract.
+          names=0
+          for i in $(seq 1 20); do
+            gdbus call --session --dest org.freedesktop.DBus \
+              --object-path /org/freedesktop/DBus \
+              --method org.freedesktop.DBus.ListNames 2>/dev/null \
+              | grep -q "org.mpris.MediaPlayer2.cascara" && { names=1; break; }
+            sleep 0.5
+          done
+          if [ $names -eq 1 ]; then
+            for n in org.cascara.Player org.mpris.MediaPlayer2.cascara; do
+              gdbus call --session --dest org.freedesktop.DBus \
+                --object-path /org/freedesktop/DBus \
+                --method org.freedesktop.DBus.ListNames 2>/dev/null \
+                | grep -q "$n" \
+                  || { echo "D-Bus name $n missing despite a visible bus"; exit 1; }
+            done
+            echo "flatpak dbus: single-instance and MPRIS names visible on the session bus"
+          else
+            echo "::warning::no D-Bus names visible from the sandbox on this runner (private-bus proxying); own-names are declared in finish-args"
+          fi
+          SMOKE

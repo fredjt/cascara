@@ -1,6 +1,7 @@
 # Tag-driven releases (RELEASE_GOALS 10): pushing a v* tag builds, tests and
 # packages the tree, then publishes the .deb (with its .changes/.buildinfo)
-# to a GitHub Release whose notes come from CHANGELOG.md.
+# and the Flatpak bundle to a GitHub Release whose notes come from
+# CHANGELOG.md.
 name: Release
 
 on:
@@ -52,6 +53,18 @@ jobs:
           dpkg-buildpackage -us -uc -b
           mkdir -p dist
           mv ../cascara_*.deb ../cascara_*.changes ../cascara_*.buildinfo dist/
+
+      # Flatpak bundle (RELEASE_GOALS 0.2.0 §3): same manifest the CI
+      # flatpak job builds and smoke-tests; it lands in dist/ and rides
+      # along with the other artifacts on the Release.
+      - name: Build Flatpak bundle
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --repo=repo --force-clean build-flatpak \
+            flatpak/io.github.fredjt.cascara.json
+          flatpak build-bundle repo dist/cascara.flatpak io.github.fredjt.cascara
 
       - name: Extract release notes from CHANGELOG
         run: |

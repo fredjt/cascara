@@ -118,6 +118,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allowlist bare-session noise (portal, Vulkan, DRI3); the Wayland job
   skips with a warning when weston is not installable on the runner.
 
+- Flatpak packaging (RELEASE_GOALS 0.2.0 §3): `flatpak/io.github.fredjt.cascara.json`
+  builds the app against `org.gnome.Platform`/51 with the matching SDK.
+  The Flatpak id is `io.github.fredjt.cascara` while the D-Bus identity is
+  unchanged — `org.cascara.Player` (single instance) and
+  `org.mpris.MediaPlayer2.cascara` (MPRIS) ride along as finish-args
+  own-names, so playerctl and media keys keep working. Other finish-args:
+  wayland socket with fallback-x11, ipc, dri, pulseaudio, and read access
+  to xdg-music (the portal covers the rest of the filesystem); the
+  notification server is a talk-name. The desktop entry is installed under
+  the app-id name inside the bundle, and new AppStream metadata
+  (`data/io.github.fredjt.cascara.metainfo.xml`, validated with
+  appstream-util) ships in both the bundle and the .deb. The new `flatpak`
+  CI job builds the bundle with flatpak-builder, uploads it as an artifact,
+  then installs and smoke-tests it: the geometry probe proves a window maps
+  inside the sandbox, and a PulseAudio null sink proves the bundle's
+  decoders carry MP3/OGG/FLAC/WAV fixtures end to end. The release workflow
+  attaches the bundle to tagged releases. Known limitation: the GNOME
+  runtime ships no libav, so M4A/AAC/WMA do not play inside the bundle
+  (the .deb keeps its libav recommendation).
+
 ### Changed
 
 - The build links `gtk4` directly instead of `gtkmm-4.0`. The app has

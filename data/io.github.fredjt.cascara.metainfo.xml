@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata (RELEASE_GOALS 0.2.0 §3 Flatpak): the id matches the
+     Flatpak app-id, and the launchable points at the desktop file the
+     Flatpak module installs under that name. Installed to
+     share/metainfo by CMake, so the .deb carries it too. -->
+<component type="desktop-application">
+  <id>io.github.fredjt.cascara</id>
+  <name>Cascara</name>
+  <summary>Play and organize a local music collection</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/fredjt/cascara</url>
+  <url type="bugtracker">https://github.com/fredjt/cascara/issues</url>
+  <launchable type="desktop-id">io.github.fredjt.cascara.desktop</launchable>
+  <description>
+    <p>Cascara is a GTK4 music player for a local library: gapless
+    playback, named playlists, drag-and-drop reordering, grouped and sorted
+    views, cover art display, tag editing, a search filter, session restore
+    and MPRIS2/media-key support.</p>
+    <p>Playlists import and export as M3U/M3U8, tracks can be starred into
+    a live Favorites list, ReplayGain tags normalize playback, and track
+    changes can announce themselves as desktop notifications.</p>
+  </description>
+  <releases>
+    <release version="0.1.0" date="2026-12-08">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>
