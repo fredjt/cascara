@@ -428,13 +428,25 @@ jobs:
           else
             echo "--- decoders: gst-inspect-1.0 not in the runtime, probe skipped ---"
           fi
+          # Unconditional truth about the sandbox mounts: where (if anywhere)
+          # xdg-music landed and whether the app data dir is reachable. This
+          # line in the log settles the mount question on every run, green
+          # or red.
+          echo "--- sandbox mountinfo (music / var) ---"
+          flatpak run --command=bash io.github.fredjt.cascara -c \
+            'grep -E "Music|var/app" /proc/self/mountinfo | head -12' || true
           # Where do the fixtures live inside the sandbox? The xdg-music bind
-          # point has burned us once already, so ask the sandbox instead of
-          # assuming a path. HOST_MUSIC carries the host-side dir through as
-          # a last-resort candidate.
+          # point has burned us twice already, so ask the sandbox instead of
+          # assuming a path. The bundle's own copy is first: it needs no
+          # mount at all. HOST_MUSIC carries the host-side dir through as a
+          # last-resort candidate.
           FP_MUSIC=$(flatpak run --env=HOST_MUSIC="$HOME/Music" \
             --command=bash io.github.fredjt.cascara -c '
-              for d in "$HOME/Music" "$XDG_MUSIC_DIR" "$HOME/data/ci-music" "$HOST_MUSIC"; do
+              for d in /app/share/cascara/test-fixtures \
+                       "$HOME/Music" "$XDG_MUSIC_DIR" \
+                       "$HOME/.var/app/io.github.fredjt.cascara/data/ci-music" \
+                       "$HOME/.var/app/io.github.fredjt.cascara/Music" \
+                       "$HOST_MUSIC"; do
                 [ -n "$d" ] && [ -f "$d/alb_v23.mp3" ] && { printf "%s" "$d"; exit 0; }
               done
               exit 1' 2>/dev/null) || FP_MUSIC=""
@@ -448,7 +460,9 @@ jobs:
                 for d in "$HOME" "$HOME/Music" "$HOME/data" "$HOST_MUSIC"; do
                   echo "--- $d ---"; ls -la "$d" 2>&1 | head -8
                 done
-                find "$HOME" -maxdepth 5 -name "alb_*" 2>/dev/null | head -5' || true
+                echo "--- .var tree ---"; ls -laR "$HOME/.var" 2>&1 | head -30
+                find "$HOME" -maxdepth 7 -name "alb_*" 2>/dev/null | head -5
+                grep -E "Music|var/app" /proc/self/mountinfo | head -12' || true
             exit 1
           fi
           echo "sandbox-side fixture dir: $FP_MUSIC"

@@ -113,6 +113,21 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/io.github.fredjt.cascara.metainfo.xml
         DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 
+# The CI flatpak smoke plays files from inside the sandbox, and the
+# xdg-music bind has proven unreliable on ephemeral runners; the smoke
+# bundle therefore also carries the testaudio fixtures. Off by default so
+# released bundles stay lean.
+option(CASCARA_INSTALL_TEST_FIXTURES
+       "Install the testaudio fixtures into the bundle (CI smoke use)" OFF)
+if(CASCARA_INSTALL_TEST_FIXTURES)
+  install(FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/testaudio/alb_v23.mp3
+    ${CMAKE_CURRENT_SOURCE_DIR}/testaudio/alb_ogg.ogg
+    ${CMAKE_CURRENT_SOURCE_DIR}/testaudio/alb_flac.flac
+    ${CMAKE_CURRENT_SOURCE_DIR}/testaudio/alpha.wav
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/cascara/test-fixtures)
+endif()
+
 # i18n groundwork (RELEASE_GOALS 0.2.0 §7): user-visible strings go through
 # _()/N_() (src/i18n.h); the `pot` target regenerates the message template
 # from po/POTFILES.in (`cmake --build <dir> --target pot`). No catalogs ship
