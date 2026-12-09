@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Shortcut help overlay (RELEASE_GOALS 0.2.0 §4): `Ctrl+?` opens a transient
+  modal dialog listing every bound key — Playback and Library & view
+  sections, plus the mouse/drag interactions worth knowing (double-click to
+  play, row drag to reorder, file/.m3u drop, star button, seekbar scrub) —
+  dismissed with `Esc` or its Close button. The key handler became
+  table-driven in the same change: one `shortcuts[]` table is both what
+  `on_key_pressed` dispatches through and what the dialog is generated
+  from, so the documented accelerators cannot drift from the real bindings
+  (mask semantics and first-match precedence preserved entry-for-entry from
+  the switch it replaces).
+
 - Track-change notifications (RELEASE_GOALS 0.2.0 §3): every point where
   playback actually starts a track — manual next/previous, double-click,
   first-play after add, end-of-stream auto-advance — now announces through

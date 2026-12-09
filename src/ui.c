@@ -1500,6 +1500,188 @@ gboolean on_drop(GtkDropTarget *target, GValue *value,
   return TRUE;
 }
 
+/* ---- Keyboard shortcuts (RELEASE_GOALS 0.2.0 §4 "Shortcut help overlay") ----
+ *
+ * One source of truth for every key binding: on_key_pressed() dispatches
+ * through this table and the Ctrl+? overlay is generated from it, so the
+ * documented accelerators cannot drift from the real ones. Table order
+ * encodes precedence (first match wins — Ctrl+F ahead of plain F, exactly
+ * like the switch this replaced). A run() returning FALSE means "matched
+ * but not consumed": the event propagates as the old switch's fall-through
+ * did (plain arrows reach the list box, Esc with no filter does nothing). */
+
+typedef gboolean (*ShortcutRun)(AppWin *w, guint keyval);
+
+typedef struct {
+  guint keyval;          /* primary keyval */
+  guint keyval_alt;      /* second accepted keyval (n vs N), 0 when none */
+  GdkModifierType need;  /* modifiers that must be held */
+  GdkModifierType block; /* modifiers that must NOT be held */
+  const char *accel;     /* dialog label; NULL = dispatch-only */
+  const char *desc;      /* dialog description; NULL = dispatch-only */
+  const char *section;   /* dialog heading; NULL = dispatch-only */
+  ShortcutRun run;
+} Shortcut;
+
+static gboolean sc_play(AppWin *w, guint k) { (void)k; toggle_play_pause(w); return TRUE; }
+static gboolean sc_next(AppWin *w, guint k) { (void)k; advance(w, 1); return TRUE; }
+static gboolean sc_prev(AppWin *w, guint k) { (void)k; advance(w, -1); return TRUE; }
+static gboolean sc_repeat(AppWin *w, guint k) { (void)k; cycle_repeat(w); return TRUE; }
+static gboolean sc_shuffle(AppWin *w, guint k) { (void)k; toggle_shuffle(w); return TRUE; }
+static gboolean sc_mute(AppWin *w, guint k) { (void)k; toggle_mute(w); return TRUE; }
+static gboolean sc_loudnorm(AppWin *w, guint k) { (void)k; toggle_loudnorm(w); return TRUE; }
+static gboolean sc_group(AppWin *w, guint k) { (void)k; toggle_group_by_album(w); return TRUE; }
+/* Search / filter (RELEASE_GOALS §2): "/" or Ctrl+F focuses the box. */
+static gboolean sc_search(AppWin *w, guint k) { (void)k; gtk_widget_grab_focus(w->search_entry); return TRUE; }
+/* Plain F: star the selected (else now-playing) track
+ * (RELEASE_GOALS 0.2.0 §1 "Favorites"). */
+static gboolean sc_favorite(AppWin *w, guint k) { (void)k; favorites_toggle_selected(w); return TRUE; }
+/* Move tracks (RELEASE_GOALS §3): one visible slot (see move_selected_track()). */
+static gboolean sc_move_up(AppWin *w, guint k) { (void)k; move_selected_track(w, FALSE); return TRUE; }
+static gboolean sc_move_down(AppWin *w, guint k) { (void)k; move_selected_track(w, TRUE); return TRUE; }
+static gboolean sc_help(AppWin *w, guint k) { (void)k; show_shortcut_help(w); return TRUE; }
+/* Escape anywhere cancels an active filter. While the entry itself has
+ * focus its capture-phase controller clears the query first and never lets
+ * the key reach here. No active filter: propagate, as before. */
+static gboolean sc_clear_filter(AppWin *w, guint k) {
+  (void)k;
+  if (w->filter && w->filter[0]) {
+    gtk_editable_set_text(GTK_EDITABLE(w->search_entry), "");
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static const Shortcut shortcuts[] = {
+  { GDK_KEY_space, 0, 0, 0,
+    "Space", "Play / pause", "Playback", sc_play },
+  { GDK_KEY_n, GDK_KEY_N, 0, 0,
+    "N", "Next track", "Playback", sc_next },
+  { GDK_KEY_p, GDK_KEY_P, 0, 0,
+    "P", "Previous track", "Playback", sc_prev },
+  { GDK_KEY_r, GDK_KEY_R, 0, 0,
+    "R", "Repeat: off → all → one", "Playback", sc_repeat },
+  { GDK_KEY_s, GDK_KEY_S, 0, 0,
+    "S", "Shuffle", "Playback", sc_shuffle },
+  { GDK_KEY_m, GDK_KEY_M, 0, 0,
+    "M", "Mute", "Playback", sc_mute },
+  { GDK_KEY_l, GDK_KEY_L, 0, 0,
+    "L", "Loudness normalization", "Playback", sc_loudnorm },
+  { GDK_KEY_g, GDK_KEY_G, 0, 0,
+    "G", "Group by album", "Library & view", sc_group },
+  /* Ctrl+F ahead of plain F: first match wins. */
+  { GDK_KEY_f, 0, GDK_CONTROL_MASK, GDK_ALT_MASK | GDK_SUPER_MASK,
+    "Ctrl+F", "Focus the search box", "Library & view", sc_search },
+  { GDK_KEY_slash, 0, 0, GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK,
+    "/", "Focus the search box", "Library & view", sc_search },
+  { GDK_KEY_f, GDK_KEY_F, 0, GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK,
+    "F", "Star the selected (or now-playing) track", "Library & view", sc_favorite },
+  { GDK_KEY_Escape, 0, 0, 0,
+    "Esc", "Clear the active filter", "Library & view", sc_clear_filter },
+  { GDK_KEY_Up, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, GDK_ALT_MASK | GDK_SUPER_MASK,
+    "Ctrl+Shift+↑", "Move the selected track up", "Library & view", sc_move_up },
+  { GDK_KEY_Down, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, GDK_ALT_MASK | GDK_SUPER_MASK,
+    "Ctrl+Shift+↓", "Move the selected track down", "Library & view", sc_move_down },
+  /* Ctrl+? = Shift+/ on the standard layout (RELEASE_GOALS 0.2.0 §4). */
+  { GDK_KEY_question, 0, GDK_CONTROL_MASK, GDK_ALT_MASK | GDK_SUPER_MASK,
+    "Ctrl+?", "Show this dialog", "Library & view", sc_help },
+};
+
+/* The overlay (RELEASE_GOALS 0.2.0 §4): a transient modal window listing
+ * every table row that carries a description — i.e. every registered
+ * accelerator — grouped by section, plus the mouse/drag interactions that
+ * have no key binding to derive from (static rows). Esc, via a capture-phase
+ * controller like the search entry's, or the Close button dismisses it.
+ * Modal + transient means Ctrl+? cannot re-trigger while it is open. */
+static gboolean on_help_key(GtkEventControllerKey *ctl, guint keyval,
+                            guint keycode, GdkModifierType state, gpointer win) {
+  (void)ctl; (void)keycode; (void)state;
+  if (keyval == GDK_KEY_Escape) {
+    gtk_window_destroy(GTK_WINDOW(win));
+    return TRUE;
+  }
+  return FALSE;
+}
+
+void show_shortcut_help(AppWin *w) {
+  GtkWidget *win = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(win), "Keyboard shortcuts");
+  gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+  gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+  gtk_widget_set_margin_top(box, 18);
+  gtk_widget_set_margin_bottom(box, 18);
+  gtk_widget_set_margin_start(box, 24);
+  gtk_widget_set_margin_end(box, 24);
+  gtk_window_set_child(GTK_WINDOW(win), box);
+
+  GtkWidget *grid = gtk_grid_new();
+  gtk_grid_set_column_spacing(GTK_GRID(grid), 18);
+  gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+  gtk_box_append(GTK_BOX(box), grid);
+
+  guint row = 0;
+  const char *section = NULL;
+  for (gsize i = 0; i < G_N_ELEMENTS(shortcuts); i++) {
+    const Shortcut *sc = &shortcuts[i];
+    if (!sc->desc)
+      continue; /* dispatch-only row */
+    if (!section || g_strcmp0(section, sc->section) != 0) {
+      section = sc->section;
+      GtkWidget *h = gtk_label_new(NULL);
+      gtk_label_set_markup(GTK_LABEL(h), g_markup_printf_escaped("<b>%s</b>", section));
+      gtk_widget_set_halign(h, GTK_ALIGN_START);
+      gtk_widget_set_margin_top(h, row ? 10 : 0);
+      gtk_grid_attach(GTK_GRID(grid), h, 0, row, 2, 1);
+      row++;
+    }
+    GtkWidget *accel = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(accel), g_markup_printf_escaped("<tt>%s</tt>", sc->accel));
+    gtk_widget_set_halign(accel, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), accel, 0, row, 1, 1);
+    GtkWidget *desc = gtk_label_new(sc->desc);
+    gtk_widget_set_halign(desc, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), desc, 1, row, 1, 1);
+    row++;
+  }
+
+  /* Mouse & drag: worth knowing, nothing to derive from — static rows. */
+  static const char *mouse[] = {
+    "Double-click a row — play that track",
+    "Drag a row — reorder the playlist",
+    "Drop audio files or .m3u/.m3u8 on the window — add / import",
+    "Star button on a row — favorite it (F)",
+    "Drag the seekbar — scrub the current track",
+  };
+  GtkWidget *mh = gtk_label_new(NULL);
+  /* The & goes through the %s argument so g_markup_printf_escaped escapes
+   * it — a raw "&" in the format string is invalid markup and the label
+   * renders empty. */
+  gtk_label_set_markup(GTK_LABEL(mh), g_markup_printf_escaped("<b>%s</b>", "Mouse & drag"));
+  gtk_widget_set_halign(mh, GTK_ALIGN_START);
+  gtk_widget_set_margin_top(mh, 10);
+  gtk_grid_attach(GTK_GRID(grid), mh, 0, row++, 2, 1);
+  for (gsize i = 0; i < G_N_ELEMENTS(mouse); i++) {
+    GtkWidget *l = gtk_label_new(mouse[i]);
+    gtk_widget_set_halign(l, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), l, 0, row++, 2, 1);
+  }
+
+  GtkWidget *close = gtk_button_new_with_label("Close");
+  gtk_widget_set_halign(close, GTK_ALIGN_END);
+  g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_destroy), win);
+  gtk_box_append(GTK_BOX(box), close);
+
+  GtkEventController *keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(on_help_key), win);
+  gtk_widget_add_controller(win, keys);
+
+  gtk_window_present(GTK_WINDOW(win));
+}
+
 gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
                                guint keycode, GdkModifierType state, gpointer user_data) {
   (void)ctl; (void)keycode;
@@ -1510,63 +1692,17 @@ gboolean on_key_pressed(GtkEventControllerKey *ctl, guint keyval,
    * makes the invariant explicit and phase-independent. */
   if (w->search_entry && gtk_widget_has_focus(w->search_entry))
     return FALSE;
-  switch (keyval) {
-    case GDK_KEY_space: toggle_play_pause(w); return TRUE;
-    case GDK_KEY_n:
-    case GDK_KEY_N: advance(w, 1); return TRUE;
-    case GDK_KEY_p:
-    case GDK_KEY_P: advance(w, -1); return TRUE;
-    case GDK_KEY_r:
-    case GDK_KEY_R: cycle_repeat(w); return TRUE;
-    case GDK_KEY_s:
-    case GDK_KEY_S: toggle_shuffle(w); return TRUE;
-    case GDK_KEY_m:
-    case GDK_KEY_M: toggle_mute(w); return TRUE;
-    case GDK_KEY_l:
-    case GDK_KEY_L: toggle_loudnorm(w); return TRUE;
-    case GDK_KEY_g:
-    case GDK_KEY_G: toggle_group_by_album(w); return TRUE;
-    /* Search / filter (RELEASE_GOALS §2): "/" or Ctrl+F focuses the box. */
-    case GDK_KEY_slash:
-      if (!(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) {
-        gtk_widget_grab_focus(w->search_entry);
-        return TRUE;
-      }
-      return FALSE;
-    case GDK_KEY_f:
-    case GDK_KEY_F:
-      if (state & GDK_CONTROL_MASK) {
-        gtk_widget_grab_focus(w->search_entry);
-        return TRUE;
-      }
-      /* Plain F: star the selected (else now-playing) track
-       * (RELEASE_GOALS 0.2.0 §1 "Favorites"). */
-      if (!(state & (GDK_ALT_MASK | GDK_SUPER_MASK))) {
-        favorites_toggle_selected(w);
-        return TRUE;
-      }
-      return FALSE;
-    case GDK_KEY_Escape:
-      /* Escape anywhere cancels an active filter. While the entry itself
-       * has focus its capture-phase controller clears the query first and
-       * never lets the key reach here. */
-      if (w->filter && w->filter[0]) {
-        gtk_editable_set_text(GTK_EDITABLE(w->search_entry), "");
-        return TRUE;
-      }
-      return FALSE;
-    /* Move tracks (RELEASE_GOALS §3): Ctrl+Shift+Up/Down moves the selected
-     * track one visible slot up or down (see move_selected_track()). */
-    case GDK_KEY_Up:
-    case GDK_KEY_Down:
-      if ((state & GDK_CONTROL_MASK) && (state & GDK_SHIFT_MASK) &&
-          !(state & (GDK_ALT_MASK | GDK_SUPER_MASK))) {
-        move_selected_track(w, keyval == GDK_KEY_Down);
-        return TRUE;
-      }
-      return FALSE; /* plain arrows: the list box navigates rows */
-    default: return FALSE;
+  for (gsize i = 0; i < G_N_ELEMENTS(shortcuts); i++) {
+    const Shortcut *sc = &shortcuts[i];
+    if (keyval != sc->keyval && keyval != sc->keyval_alt)
+      continue;
+    if ((state & sc->need) != sc->need)
+      continue;
+    if (state & sc->block)
+      continue;
+    return sc->run(w, keyval);
   }
+  return FALSE;
 }
 
 void on_volume_changed(GtkRange *range, gpointer user_data) {

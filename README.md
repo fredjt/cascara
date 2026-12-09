@@ -39,7 +39,8 @@ full session restore — built on a lean GTK 4 + GStreamer base.
 - **UI:** GTK 4 (C API) with a dark theme (`ui.css`)
 - **Shortcuts:** `Space` play/pause · `N` next · `P` previous · `R` repeat ·
   `S` shuffle · `M` mute · `L` loudness normalization · `G` group by album ·
-  `/` or `Ctrl+F` search · `Esc` clear the filter · media keys (XF86 Audio*)
+  `F` star · `/` or `Ctrl+F` search · `Esc` clear the filter · `Ctrl+?`
+  shortcut help · media keys (XF86 Audio*)
 
 ## Layout
 

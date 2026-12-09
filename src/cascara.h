@@ -430,6 +430,9 @@ void cycle_repeat(AppWin *w);
 void toggle_shuffle(AppWin *w);
 void update_group_button(AppWin *w);
 void toggle_group_by_album(AppWin *w);
+
+/* Ctrl+? overlay listing every shortcut (RELEASE_GOALS 0.2.0 §4). */
+void show_shortcut_help(AppWin *w);
 void update_mute_button(AppWin *w);
 void toggle_mute(AppWin *w);
 void update_loudnorm_button(AppWin *w);
