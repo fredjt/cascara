@@ -22,7 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on demand (`workflow_dispatch`: minutes + seed inputs) and weekly (cron);
   CTest gains the driver as a smoke suite on every push. First campaign
   (6 seeds × 86k mutants under ASan/UBSan/LSan + 39 app-level launches):
-  one real finding, fixed below; everything clean afterwards.
+  one real finding, fixed below; everything clean afterwards. First
+  on-demand CI verification: clean 3-minute pass — 34,611 mutants × 5
+  targets in 180.0 s, 39/39 config launches survived —
+  <https://github.com/fredjt/cascara/actions/runs/48253238474>.
 
 - i18n groundwork (RELEASE_GOALS 0.2.0 §7): every user-visible string now
   goes through `_()`/`N_()` (new `src/i18n.h`) and the `pot` build target
