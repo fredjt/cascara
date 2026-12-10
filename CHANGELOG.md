@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
+
+- Smart playlists (RELEASE_GOALS 0.2.0 §1): saved rule sets evaluated
+  live into a virtual playlist. Rules over title/artist/album/year/length/
+  path with contains / equals / starts-with / greater-than (numeric on
+  year and length), AND-combined; an edit dialog builds and renames them
+  (name through the playlist-name normalizer, one row per rule with field
+  and op dropdowns), and the picker shows each as a live row with a match
+  count next to the pinned Favorites entry — binding one filters the view
+  and adding tracks updates it on the spot. Persisted as "rules" groups in
+  the playlists keyfile beside the named playlists; a missing or corrupt
+  keyfile degrades to no smart entries rather than a crash. Verified
+  end-to-end under a headless Xvfb session: dialog-built rules reached the
+  keyfile, a CLI handoff grew the bound view from 0 to 6 rows while
+  non-matching seeds never appeared, and a restart re-evaluated the saved
+  rules to the same count.
 
 - Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): bounded fuzz
   coverage for the untrusted-input surfaces. `tests/fuzz_driver.c` mutates
