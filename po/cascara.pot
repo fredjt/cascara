@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: cascara 0.1.0\n"
 "Report-Msgid-Bugs-To: https://github.com/fredjt/cascara/issues\n"
-"POT-Creation-Date: 2026-12-09 00:53-0500\n"
+"POT-Creation-Date: 2026-12-09 21:54-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -84,7 +84,31 @@ msgid "grouped by album"
 msgstr ""
 
 #: src/playlist.c
-msgid "Playlist not found"
+msgid "Year"
+msgstr ""
+
+#: src/playlist.c
+msgid "Path"
+msgstr ""
+
+#: src/playlist.c
+msgid "contains"
+msgstr ""
+
+#: src/playlist.c
+msgid "equals"
+msgstr ""
+
+#: src/playlist.c
+msgid "is greater than"
+msgstr ""
+
+#: src/playlist.c
+msgid "starts with"
+msgstr ""
+
+#: src/playlist.c
+msgid "Remove this rule"
 msgstr ""
 
 #: src/playlist.c
@@ -93,6 +117,59 @@ msgstr ""
 
 #: src/playlist.c
 msgid "Name reserved"
+msgstr ""
+
+#: src/playlist.c
+msgid "Name already used"
+msgstr ""
+
+#: src/playlist.c
+msgid "Empty rule"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Rule %u needs a value."
+msgstr ""
+
+#: src/playlist.c
+msgid "No rules"
+msgstr ""
+
+#: src/playlist.c
+msgid "Add at least one rule."
+msgstr ""
+
+#: src/playlist.c
+msgid "Edit smart playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "New smart playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "Name for the smart playlist:"
+msgstr ""
+
+#: src/playlist.c
+msgid "Every rule must match (AND):"
+msgstr ""
+
+#: src/playlist.c
+msgid "Add rule"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cancel"
+msgstr ""
+
+#: src/playlist.c
+msgid "Save"
+msgstr ""
+
+#: src/playlist.c
+msgid "Playlist not found"
 msgstr ""
 
 #: src/playlist.c
@@ -124,19 +201,11 @@ msgid "Name for the new playlist:"
 msgstr ""
 
 #: src/playlist.c
-msgid "Cancel"
-msgstr ""
-
-#: src/playlist.c
 msgid "Create"
 msgstr ""
 
 #: src/playlist.c
 msgid "Rename"
-msgstr ""
-
-#: src/playlist.c
-msgid "Save"
 msgstr ""
 
 #: src/playlist.c
@@ -163,6 +232,14 @@ msgstr ""
 #: src/playlist.c
 #, c-format
 msgid "★ Favorites (%u)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Edit"
+msgstr ""
+
+#: src/playlist.c
+msgid "Edit the rules of this smart playlist"
 msgstr ""
 
 #: src/playlist.c
@@ -213,6 +290,10 @@ msgstr ""
 
 #: src/playlist.c
 msgid "Start bound to an empty, named playlist"
+msgstr ""
+
+#: src/playlist.c
+msgid "New smart playlist…"
 msgstr ""
 
 #: src/playlist.c

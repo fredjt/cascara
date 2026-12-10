@@ -224,3 +224,18 @@ GList *smart_load(GKeyFile *kf) {
   g_strfreev(groups);
   return out;
 }
+
+void smart_upsert(GList **store, SmartPlaylist *p) {
+  g_return_if_fail(store != NULL && p != NULL);
+  for (GList *l = *store; l; l = l->next) {
+    SmartPlaylist *old = l->data;
+    if (!g_strcmp0(old->name, p->name)) {
+      /* Replace in place: the order the picker shows survives an edit, and
+       * no duplicate name can appear even if a caller forgot to check. */
+      smart_playlist_free(old);
+      l->data = p;
+      return;
+    }
+  }
+  *store = g_list_append(*store, p);
+}

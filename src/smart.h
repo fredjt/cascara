@@ -61,3 +61,9 @@ gboolean smart_eval(const SmartPlaylist *p, const Track *track);
  * ignores everything else. */
 void smart_store(GKeyFile *kf, const GList *playlists);
 GList *smart_load(GKeyFile *kf);
+
+/* Insert or replace by name: a playlist whose (normalized) name is already
+ * in the store takes its place, keeping the list order; otherwise it is
+ * appended. Takes ownership of p either way — the edit dialog uses this so
+ * saving over an existing smart playlist replaces its rules in place. */
+void smart_upsert(GList **store, SmartPlaylist *p);

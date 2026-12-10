@@ -1347,31 +1347,326 @@ static void on_smart_pick_clicked(GtkButton *btn, gpointer user_data) {
   smart_show(w, name);
 }
 
+/* Drop a smart playlist from the store by name; a missing name is a no-op.
+ * Shared by the picker's Delete button and the edit dialog's rename path. */
+static void smart_remove(AppWin *w, const char *name) {
+  GList *prev = NULL;
+  for (GList *l = w->smart; l; l = l->next) {
+    SmartPlaylist *p = l->data;
+    if (g_strcmp0(p->name, name)) {
+      prev = l;
+      continue;
+    }
+    if (prev)
+      prev->next = l->next;
+    else
+      w->smart = l->next;
+    g_list_free_1(l);
+    smart_playlist_free(p);
+    return;
+  }
+}
+
 static void on_smart_delete_clicked(GtkButton *btn, gpointer user_data) {
   AppWin *w = user_data;
   const char *name =
       (const char *)g_object_get_data(G_OBJECT(btn), "cascara-name");
-  GList *prev = NULL;
-  for (GList *l = w->smart; l; l = l->next) {
-    if (g_strcmp0(((SmartPlaylist *)l->data)->name, name) == 0) {
-      SmartPlaylist *p = l->data;
-      if (prev)
-        prev->next = l->next;
-      else
-        w->smart = l->next;
-      g_list_free_1(l);
-      smart_playlist_free(p);
-      break;
-    }
-    prev = l;
-  }
   if (w->smart_bound && g_strcmp0(w->smart_bound, name) == 0) {
     w->smart_view = FALSE; /* the live rows stay; they are just unfiltered */
     g_free(w->smart_bound);
     w->smart_bound = NULL;
   }
+  smart_remove(w, name);
   smart_persist(w);
   refresh_playlist_menu(w);
+}
+
+/* ---- Smart playlist edit dialog (RELEASE_GOALS 0.2.0 §1) ---------------- */
+
+/* The dropdown labels are static tables, so N_() marks them for xgettext
+ * (i18n.h: a runtime dgettext() call could not be an initializer); the _()
+ * happens where the label is displayed — the model factories below build the
+ * GtkStringList at display time. */
+static const char *const smart_field_keys[SMART_FIELD_N] = {
+    N_("Title"), N_("Artist"), N_("Album"), N_("Year"), N_("Length"),
+    N_("Path")};
+static const char *const smart_op_keys[SMART_OP_N] = {
+    N_("contains"), N_("equals"), N_("starts with"), N_("is greater than")};
+
+static GListModel *smart_field_model(void) {
+  const char *labels[SMART_FIELD_N + 1];
+  for (int i = 0; i < SMART_FIELD_N; i++)
+    labels[i] = _(smart_field_keys[i]);
+  labels[SMART_FIELD_N] = NULL;
+  return G_LIST_MODEL(gtk_string_list_new(labels));
+}
+
+static GListModel *smart_op_model(void) {
+  const char *labels[SMART_OP_N + 1];
+  for (int i = 0; i < SMART_OP_N; i++)
+    labels[i] = _(smart_op_keys[i]);
+  labels[SMART_OP_N] = NULL;
+  return G_LIST_MODEL(gtk_string_list_new(labels));
+}
+
+/* One rule row: [field dropdown][op dropdown][value entry][remove]. The row
+ * struct rides on the row box as data, so removing the box frees the struct
+ * with it; the widgets are plain children the box owns. */
+typedef struct {
+  GtkWidget *field; /* GtkDropDown */
+  GtkWidget *op;    /* GtkDropDown */
+  GtkWidget *value; /* GtkEntry */
+} SmartRuleRow;
+
+static void on_smart_rule_remove_clicked(GtkButton *btn, gpointer row) {
+  (void)btn;
+  gtk_box_remove(GTK_BOX(gtk_widget_get_parent(GTK_WIDGET(row))),
+                 GTK_WIDGET(row));
+}
+
+static GtkWidget *smart_editor_new_row(const SmartRule *initial) {
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  SmartRuleRow *rr = g_new0(SmartRuleRow, 1);
+
+  /* GtkDropDown does not own its model ("the data is retained by the
+   * caller"), so the factory's reference rides on the dropdown as data:
+   * unref-ing it here left a dangling GListModel that segfaulted inside
+   * g_list_model_get_n_items() on the first post-save render. */
+  GListModel *fields = smart_field_model();
+  rr->field = gtk_drop_down_new(fields, NULL);
+  g_object_set_data_full(G_OBJECT(rr->field), "cascara-model", fields,
+                         g_object_unref);
+  GListModel *ops = smart_op_model();
+  rr->op = gtk_drop_down_new(ops, NULL);
+  g_object_set_data_full(G_OBJECT(rr->op), "cascara-model", ops,
+                         g_object_unref);
+  rr->value = gtk_entry_new();
+  gtk_widget_set_hexpand(rr->value, TRUE);
+
+  if (initial) {
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(rr->field), initial->field);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(rr->op), initial->op);
+    gtk_editable_set_text(GTK_EDITABLE(rr->value), initial->value);
+  }
+
+  GtkWidget *rm = gtk_button_new_with_label("\342\234\225"); /* ✕ */
+  gtk_widget_add_css_class(rm, "flat");
+  gtk_widget_set_tooltip_text(rm, _("Remove this rule"));
+  g_signal_connect(rm, "clicked", G_CALLBACK(on_smart_rule_remove_clicked),
+                   row);
+
+  gtk_box_append(GTK_BOX(row), rr->field);
+  gtk_box_append(GTK_BOX(row), rr->op);
+  gtk_box_append(GTK_BOX(row), rr->value);
+  gtk_box_append(GTK_BOX(row), rm);
+
+  g_object_set_data_full(G_OBJECT(row), "cascara-rule-row", rr, g_free);
+  return row;
+}
+
+typedef struct {
+  AppWin *w;
+  char *editing; /* smart playlist being edited (NULL for a new one) */
+  GtkWidget *name_entry;
+  GtkWidget *rules_box;
+} SmartEditor;
+
+static void smart_editor_free(gpointer p) {
+  SmartEditor *ed = p;
+  g_free(ed->editing);
+  g_free(ed);
+}
+
+static void on_smart_editor_add_rule(GtkButton *btn, gpointer rules_box) {
+  (void)btn;
+  gtk_box_append(GTK_BOX(rules_box), smart_editor_new_row(NULL));
+}
+
+static void on_smart_editor_save(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  GtkWidget *dlg = user_data;
+  SmartEditor *ed = g_object_get_data(G_OBJECT(dlg), "cascara-smart");
+  AppWin *w = ed->w;
+
+  char *error = NULL;
+  char *name = playlist_name_normalize(
+      gtk_editable_get_text(GTK_EDITABLE(ed->name_entry)), &error);
+  if (!name) {
+    show_alert_on(dlg, _("Invalid playlist name"), error);
+    return; /* the dialog stays open to fix the name */
+  }
+  /* Same reserved-name rule as named playlists: two "Favorites" rows in the
+   * picker would be a lie (RELEASE_GOALS 0.2.0 §1). */
+  if (!g_ascii_strcasecmp(name, "Favorites")) {
+    show_alert_on(dlg, _("Name reserved"),
+                  g_strdup(_(("\342\200\234Favorites\342\200\235 is the built-in "
+                              "favorites view; a smart playlist cannot use that "
+                              "name.")))); /* “ ” */
+    g_free(name);
+    return;
+  }
+  /* Smart groups share playlists.ini with named playlists, so the name must
+   * not collide with a saved playlist's group either. A same-named smart
+   * playlist is not a collision: saving over it edits it (smart_upsert). */
+  GKeyFile *kf = playlists_load();
+  gboolean named = kf && g_key_file_has_group(kf, name);
+  if (kf)
+    g_key_file_free(kf);
+  if (named) {
+    show_alert_on(dlg, _("Name already used"),
+                  g_strdup_printf(_(("A saved playlist is already named "
+                                     "\342\200\234%s\342\200\235.")), name)); /* “ ” */
+    g_free(name);
+    return;
+  }
+
+  GList *rules = NULL;
+  guint row_no = 0;
+  for (GtkWidget *child = gtk_widget_get_first_child(ed->rules_box); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    SmartRuleRow *rr = g_object_get_data(G_OBJECT(child), "cascara-rule-row");
+    if (!rr)
+      continue;
+    row_no++;
+    char *value = g_strstrip(g_strdup(
+        gtk_editable_get_text(GTK_EDITABLE(rr->value))));
+    if (!value[0]) {
+      g_free(value);
+      show_alert_on(dlg, _("Empty rule"),
+                    g_strdup_printf(_("Rule %u needs a value."), row_no));
+      g_list_free_full(rules, (GDestroyNotify)smart_rule_free);
+      g_free(name);
+      return;
+    }
+    rules = g_list_append(rules,
+                          smart_rule_new((SmartField)gtk_drop_down_get_selected(
+                                             GTK_DROP_DOWN(rr->field)),
+                                         (SmartOp)gtk_drop_down_get_selected(
+                                             GTK_DROP_DOWN(rr->op)),
+                                         value));
+    g_free(value); /* smart_rule_new copies */
+  }
+  if (!rules) {
+    show_alert_on(dlg, _("No rules"),
+                  g_strdup(_("Add at least one rule.")));
+    g_free(name);
+    return;
+  }
+
+  /* Renaming an edited playlist: drop the old entry so the store holds the
+   * new name only — smart_persist() rewrites every smart group from
+   * w->smart, so a stale entry would otherwise survive as a duplicate. */
+  if (ed->editing && g_strcmp0(ed->editing, name))
+    smart_remove(w, ed->editing);
+
+  SmartPlaylist *p = smart_playlist_new(name);
+  p->rules = rules; /* the playlist owns the rule list from here */
+  smart_upsert(&w->smart, p);
+  smart_persist(w);
+  refresh_playlist_menu(w);
+  /* A bound view follows the edit: rebind so the live rows use the new
+   * rules (this also covers the rename case, where smart_bound still holds
+   * the old name). */
+  if (w->smart_bound &&
+      (!g_strcmp0(w->smart_bound, name) ||
+       (ed->editing && !g_strcmp0(w->smart_bound, ed->editing))))
+    smart_show(w, name);
+  gtk_window_destroy(GTK_WINDOW(dlg));
+}
+
+/* The edit dialog (RELEASE_GOALS 0.2.0 §1): "editing via a dialog" — the
+ * only way rule sets are built in the app. editing == NULL opens a blank
+ * "New smart playlist"; a name opens it pre-filled with that playlist's
+ * rules, and saving under a different name renames it. */
+void prompt_smart_playlist(AppWin *w, const char *editing) {
+  GtkWidget *dlg = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(dlg),
+                       editing ? _("Edit smart playlist")
+                               : _("New smart playlist"));
+  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
+  gtk_window_set_default_size(GTK_WINDOW(dlg), 560, -1);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+
+  GtkWidget *hint = gtk_label_new(_("Name for the smart playlist:"));
+  gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+  gtk_widget_set_halign(hint, GTK_ALIGN_START);
+  GtkWidget *name_entry = gtk_entry_new();
+  if (editing && editing[0])
+    gtk_editable_set_text(GTK_EDITABLE(name_entry), editing);
+
+  GtkWidget *rules_hint = gtk_label_new(_("Every rule must match (AND):"));
+  gtk_label_set_xalign(GTK_LABEL(rules_hint), 0.0);
+  gtk_widget_set_halign(rules_hint, GTK_ALIGN_START);
+  gtk_widget_set_margin_top(rules_hint, 4);
+  GtkWidget *rules_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+
+  /* Editing: one row per saved rule; new: a single empty row to fill in. */
+  const SmartPlaylist *existing = editing ? smart_find(w, editing) : NULL;
+  if (existing) {
+    for (GList *l = existing->rules; l; l = l->next)
+      gtk_box_append(GTK_BOX(rules_box), smart_editor_new_row(l->data));
+  } else {
+    gtk_box_append(GTK_BOX(rules_box), smart_editor_new_row(NULL));
+  }
+
+  GtkWidget *add_btn = gtk_button_new_with_label(_("Add rule"));
+  gtk_widget_set_halign(add_btn, GTK_ALIGN_START);
+  g_signal_connect(add_btn, "clicked",
+                   G_CALLBACK(on_smart_editor_add_rule), rules_box);
+
+  GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  gtk_widget_set_margin_top(btns, 4);
+  GtkWidget *cancel_btn = gtk_button_new_with_label(_("Cancel"));
+  g_signal_connect_swapped(cancel_btn, "clicked",
+                           G_CALLBACK(gtk_window_destroy), dlg);
+  GtkWidget *save_btn = gtk_button_new_with_label(_("Save"));
+  gtk_widget_add_css_class(save_btn, "suggested-action");
+  g_signal_connect(save_btn, "clicked",
+                   G_CALLBACK(on_smart_editor_save), dlg);
+  /* Enter in the name field is the same as clicking Save. */
+  g_signal_connect(name_entry, "activate",
+                   G_CALLBACK(on_smart_editor_save), dlg);
+
+  gtk_box_append(GTK_BOX(btns), cancel_btn);
+  gtk_box_append(GTK_BOX(btns), save_btn);
+  gtk_box_append(GTK_BOX(box), hint);
+  gtk_box_append(GTK_BOX(box), name_entry);
+  gtk_box_append(GTK_BOX(box), rules_hint);
+  gtk_box_append(GTK_BOX(box), rules_box);
+  gtk_box_append(GTK_BOX(box), add_btn);
+  gtk_box_append(GTK_BOX(box), btns);
+  gtk_window_set_child(GTK_WINDOW(dlg), box);
+
+  SmartEditor *ed = g_new0(SmartEditor, 1);
+  ed->w = w;
+  ed->editing = editing ? g_strdup(editing) : NULL;
+  ed->name_entry = name_entry;
+  ed->rules_box = rules_box;
+  g_object_set_data_full(G_OBJECT(dlg), "cascara-smart", ed,
+                         smart_editor_free);
+  gtk_window_present(GTK_WINDOW(dlg));
+}
+
+static void on_smart_new_clicked(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  prompt_smart_playlist(w, NULL);
+}
+
+static void on_smart_edit_clicked(GtkButton *btn, gpointer user_data) {
+  AppWin *w = user_data;
+  const char *name =
+      (const char *)g_object_get_data(G_OBJECT(btn), "cascara-name");
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  prompt_smart_playlist(w, name);
 }
 
 void load_named_playlist(AppWin *w, const char *name) {
@@ -1780,6 +2075,9 @@ void refresh_playlist_menu(AppWin *w) {
   gtk_widget_set_margin_bottom(box, 8);
   gtk_widget_set_margin_start(box, 8);
   gtk_widget_set_margin_end(box, 8);
+  /* Width floor: a smart row carries its name plus Edit and Delete buttons,
+   * and without this the picker's name column ellipsized to a stub. */
+  gtk_widget_set_size_request(box, 360, -1);
   /* Explicit height floor: the popover's space allocation can cap its height
    * (measured: ~220px for an anchor mid-window), which squeezed the scrolled
    * list to a sliver and clipped rows. A minimum height keeps the list and
@@ -1840,12 +2138,20 @@ void refresh_playlist_menu(AppWin *w) {
     g_object_set_data_full(G_OBJECT(btn), "cascara-name", g_strdup(p->name),
                            g_free);
     g_signal_connect(btn, "clicked", G_CALLBACK(on_smart_pick_clicked), w);
+    GtkWidget *edit = gtk_button_new_with_label(_("Edit"));
+    gtk_widget_add_css_class(edit, "flat");
+    gtk_widget_set_tooltip_text(edit,
+                                _("Edit the rules of this smart playlist"));
+    g_object_set_data_full(G_OBJECT(edit), "cascara-name", g_strdup(p->name),
+                           g_free);
+    g_signal_connect(edit, "clicked", G_CALLBACK(on_smart_edit_clicked), w);
     GtkWidget *del = gtk_button_new_with_label(_("Delete"));
     gtk_widget_add_css_class(del, "flat");
     g_object_set_data_full(G_OBJECT(del), "cascara-name", g_strdup(p->name),
                            g_free);
     g_signal_connect(del, "clicked", G_CALLBACK(on_smart_delete_clicked), w);
     gtk_box_append(GTK_BOX(row), btn);
+    gtk_box_append(GTK_BOX(row), edit);
     gtk_box_append(GTK_BOX(row), del);
     gtk_box_append(GTK_BOX(box), row);
   }
@@ -1986,6 +2292,16 @@ void refresh_playlist_menu(AppWin *w) {
   g_signal_connect(new_btn, "clicked",
                    G_CALLBACK(on_playlist_new_clicked), w);
   gtk_box_append(GTK_BOX(box), new_btn);
+
+  GtkWidget *smart_new_btn =
+      gtk_button_new_with_label(_("New smart playlist\342\200\246")); /* … */
+  gtk_widget_set_halign(smart_new_btn, GTK_ALIGN_FILL);
+  gtk_widget_set_tooltip_text(
+      smart_new_btn,
+      _(("Rules over the library, evaluated live into a virtual playlist")));
+  g_signal_connect(smart_new_btn, "clicked",
+                   G_CALLBACK(on_smart_new_clicked), w);
+  gtk_box_append(GTK_BOX(box), smart_new_btn);
 
   gtk_window_set_child(GTK_WINDOW(w->playlist_popover), box);
 }
