@@ -38,6 +38,46 @@ void meta_read_cover(const char *path, char **mime, char **data_b64);
 /* Duration in seconds, or -1 when it could not be determined cheaply. */
 double meta_duration_seconds(const char *path);
 
+/* --- Tag writing (RELEASE_GOALS 0.3.0 §1) ---------------------------------
+ *
+ * meta_write_tags() rewrites the editable fields of an MP3 (ID3v2.3/.4),
+ * OGG (Vorbis or Opus) or FLAC file. Every field of `changes` that is NULL
+ * is left untouched; "" removes the field's tags; any other value is
+ * written as UTF-8. `track`/`disc` accept "n" or "n/m". Unknown frames,
+ * keys and metadata blocks (ReplayGain, cover art, chapters, ...) are
+ * preserved byte-for-byte, and the write is atomic: the file is only ever
+ * replaced via a fsynced temp file + rename, so every failure path leaves
+ * the original untouched. The function never blocks (whole-file rewrite of
+ * a music-sized file).
+ */
+typedef struct {
+  const char *title;        /* ID3 TIT2 / Vorbis TITLE */
+  const char *artist;
+  const char *album;
+  const char *album_artist; /* ID3 TPE2 / Vorbis ALBUMARTIST */
+  const char *track;        /* "n" or "n/m" */
+  const char *disc;         /* "n" or "n/m" */
+  const char *date;
+  const char *genre;        /* ID3 TCON / Vorbis GENRE, written verbatim */
+  const char *comment;      /* ID3 COMM / Vorbis COMMENT */
+} MetaTagChanges;
+
+typedef enum {
+  CASCARA_TAGWRITE_OK = 0,
+  CASCARA_TAGWRITE_ERR_UNSUPPORTED = 1, /* not MP3/OGG/FLAC */
+  CASCARA_TAGWRITE_ERR_READ = 2,        /* file could not be opened/read */
+  CASCARA_TAGWRITE_ERR_CORRUPT = 3,     /* tag structure could not be parsed */
+  CASCARA_TAGWRITE_ERR_REFUSED = 4,     /* parsed, but not safe to rewrite */
+  CASCARA_TAGWRITE_ERR_IO = 5           /* temp/rename/permission failure */
+} MetaTagWriteResult;
+
+/* Returns CASCARA_TAGWRITE_OK on success (including the no-op case of no
+ * non-NULL fields). On any error the file is byte-identical to before the
+ * call; meta_write_errstr() gives a log-ready English description. */
+MetaTagWriteResult meta_write_tags(const char *path,
+                                   const MetaTagChanges *changes);
+const char *meta_write_errstr(MetaTagWriteResult result);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

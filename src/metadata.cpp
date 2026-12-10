@@ -412,10 +412,16 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t, RgSources
 // Parse an Ogg Vorbis comment header packet: 0x03 "vorbis" marker, then the
 // shared comment body (see parse_vorbis_comment_body).
 void parse_vorbis_comment(const std::vector<uint8_t>& p, Tags& t, RgSources& s) {
-  if (p.size() < 11 || p[0] != 0x03 ||
-      std::memcmp(p.data() + 1, "vorbis", 6) != 0)
+  if (p.size() >= 11 && p[0] == 0x03 &&
+      std::memcmp(p.data() + 1, "vorbis", 6) == 0) {
+    parse_vorbis_comment_body(p.data() + 7, p.size() - 7, t, s);
     return;
-  parse_vorbis_comment_body(p.data() + 7, p.size() - 7, t, s);
+  }
+  if (p.size() >= 12 && std::memcmp(p.data(), "OpusTags", 8) == 0)
+    // Opus comment packet (RFC 7845 §3.3): the same KEY=VALUE structure
+    // after the 8-byte "OpusTags" magic. RELEASE_GOALS 0.3.0 §1: Opus rides
+    // the same packet path as Vorbis, so one parse routine serves both.
+    parse_vorbis_comment_body(p.data() + 8, p.size() - 8, t, s);
 }
 
 // Parse the body of a Vorbis comment structure (all integers little-endian):
@@ -578,7 +584,7 @@ void read_vorbis_comments(const std::vector<uint8_t>& d, Tags& t, int max_pages,
 // file, but can be megabytes for high-res scans).
 constexpr size_t TAGS_LIMIT = 1024 * 1024;         // 1 MiB
 constexpr size_t COVER_LIMIT = 8 * 1024 * 1024;    // 8 MiB
-constexpr int VORBIS_PAGES_TAGS = 8;
+constexpr int VORBIS_PAGES_TAGS = 64; // cover-art comments span many pages
 constexpr int VORBIS_PAGES_COVER = 160; // ~10 MiB of pages worst case
 
 } // namespace

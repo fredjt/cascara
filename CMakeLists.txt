@@ -81,6 +81,7 @@ add_executable(cascara
   src/smart.c
   src/notify.c
   src/metadata.cpp
+  src/tagwrite.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
 )
 
@@ -182,6 +183,19 @@ foreach(suite album cover wave replaygain)
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
            COMMAND test_${suite})
 endforeach()
+
+# Tag writer (RELEASE_GOALS 0.3.0 §1): links the reader AND writer modules;
+# exercises meta_write_tags on fixture copies — round-trips through
+# meta_read_tags, byte-level preservation of unknown frames / blocks /
+# pictures, refusal of exotic or corrupt tags, and the atomic-write failure
+# paths (read-only directory, mode preservation, no temp litter).
+add_executable(test_tagwrite testaudio/test_tagwrite.cpp src/metadata.cpp
+                src/tagwrite.cpp)
+target_include_directories(test_tagwrite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_tagwrite PRIVATE PkgConfig::GLIB2)
+add_test(NAME metadata_tagwrite
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_tagwrite)
 
 # M3U import/export (RELEASE_GOALS 0.2.0 §1): pure-GLib module, standalone
 # test over a committed fixture plus generated round-trip files.
