@@ -130,6 +130,161 @@ int parse_track_number(const std::string& s) {
   return any ? static_cast<int>(v) : 0;
 }
 
+// Extended ID3v1 genre table, indices 0..191 — the Winamp-era list
+// mutagen (mutagen._constants.GENRES) and taglib ship, i.e. what taggers
+// and players agree on. Kept verbatim from that source so numeric TCON
+// references read back identically across tools.
+static const char* const kId3v1Genres[] = {
+    "Blues",        "Classic Rock", "Country",      "Dance",
+    "Disco",   "Funk",    "Grunge",  "Hip-Hop",
+    "Jazz",    "Metal",   "New Age", "Oldies",
+    "Other", "Pop",   "R&B",   "Rap",
+    "Reggae",     "Rock",       "Techno",     "Industrial",
+    "Alternative", "Ska",         "Death Metal", "Pranks",
+    "Soundtrack",  "Euro-Techno", "Ambient",     "Trip-Hop",
+    "Vocal",     "Jazz+Funk", "Fusion",    "Trance",
+    "Classical",    "Instrumental", "Acid",         "House",
+    "Game",       "Sound Clip", "Gospel",     "Noise",
+    "Alt. Rock", "Bass",      "Soul",      "Punk",
+    "Space",             "Meditative",        "Instrumental Pop",  "Instrumental Rock",
+    "Ethnic",            "Gothic",            "Darkwave",          "Techno-Industrial",
+    "Electronic", "Pop-Folk",   "Eurodance",  "Dream",
+    "Southern Rock", "Comedy",        "Cult",          "Gangsta Rap",
+    "Top 40",        "Christian Rap", "Pop/Funk",      "Jungle",
+    "Native American", "Cabaret",         "New Wave",        "Psychedelic",
+    "Rave",      "Showtunes", "Trailer",   "Lo-Fi",
+    "Tribal",    "Acid Punk", "Acid Jazz", "Polka",
+    "Retro",       "Musical",     "Rock & Roll", "Hard Rock",
+    "Folk",          "Folk-Rock",     "National Folk", "Swing",
+    "Fast-Fusion", "Bebop",       "Latin",       "Revival",
+    "Celtic",      "Bluegrass",   "Avantgarde",  "Gothic Rock",
+    "Progressive Rock", "Psychedelic Rock", "Symphonic Rock",   "Slow Rock",
+    "Big Band",       "Chorus",         "Easy Listening", "Acoustic",
+    "Humour",  "Speech",  "Chanson", "Opera",
+    "Chamber Music", "Sonata",        "Symphony",      "Booty Bass",
+    "Primus",      "Porn Groove", "Satire",      "Slow Jam",
+    "Club",     "Tango",    "Samba",    "Folklore",
+    "Ballad",        "Power Ballad",  "Rhythmic Soul", "Freestyle",
+    "Duet",       "Punk Rock",  "Drum Solo",  "A Cappella",
+    "Euro-House",  "Dance Hall",  "Goa",         "Drum & Bass",
+    "Club-House", "Hardcore",   "Terror",     "Indie",
+    "BritPop",    "Afro-Punk",  "Polsk Punk", "Beat",
+    "Christian Gangsta Rap", "Heavy Metal",           "Black Metal",           "Crossover",
+    "Contemporary Christian", "Christian Rock",         "Merengue",               "Salsa",
+    "Thrash Metal", "Anime",        "JPop",         "Synthpop",
+    "Abstract", "Art Rock", "Baroque",  "Bhangra",
+    "Big Beat",  "Breakbeat", "Chillout",  "Downtempo",
+    "Dub",      "EBM",      "Eclectic", "Electro",
+    "Electroclash", "Emo",          "Experimental", "Garage",
+    "Global",        "IDM",           "Illbient",      "Industro-Goth",
+    "Jam Band",  "Krautrock", "Leftfield", "Lounge",
+    "Math Rock",    "New Romantic", "Nu-Breakz",    "Post-Punk",
+    "Post-Rock",  "Psytrance",  "Shoegaze",   "Space Rock",
+    "Trop Rock",    "World Music",  "Neoclassical", "Audiobook",
+    "Audio Theatre",       "Neue Deutsche Welle", "Podcast",             "Indie Rock",
+    "G-Funk",      "Dubstep",     "Garage Rock", "Psybient",
+};
+
+// Trim leading/trailing whitespace (space, tab, CR, LF).
+std::string trim_ws(const std::string& s) {
+  const char* ws = " \t\r\n";
+  size_t b = s.find_first_not_of(ws);
+  if (b == std::string::npos) return {};
+  size_t e = s.find_last_not_of(ws);
+  return s.substr(b, e - b + 1);
+}
+
+// Map one ID3v2 TCON value to a display name (RELEASE_GOALS 0.3.0 §1
+// "Genre field"). ID3 genres come in three shapes: free text ("Shoegaze"),
+// bare or parenthesized numeric ID3v1 references ("17", "(17)") into the
+// extended table above, and the ID3v1.1 single-letter references "RX"/"CR"
+// (Remix/Cover). A value may also stack references in front of free text —
+// "(17)(12)Rock" — which resolves to the joined, de-duplicated names.
+// Numbers inside the table map to their names; 192..255 have no name worth
+// showing, so they read back empty (mutagen would say "Unknown", but a
+// genre column reading "Unknown" is noise, and empty renders exactly like
+// a file without a genre); numbers above 255 and everything else pass
+// through trimmed, matching mutagen. Vorbis GENRE never reaches this: that
+// key is text by convention and is taken verbatim instead.
+std::string parse_genre(const std::string& raw) {
+  // ID3v2.4 text frames may stack several NUL-separated values; the first
+  // one is the genre. The Latin-1/UTF-8 decoders already stop at the first
+  // NUL; the UTF-16 ones keep them, so cut here.
+  std::string v = raw;
+  size_t nul = v.find('\0');
+  if (nul != std::string::npos) v.erase(nul);
+  v = trim_ws(v);
+  if (v.empty()) return {};
+
+  auto table_name = [](long n) -> std::string {
+    if (n >= 0 &&
+        n < static_cast<long>(sizeof(kId3v1Genres) / sizeof(*kId3v1Genres)))
+      return kId3v1Genres[n];
+    return {};
+  };
+  // A reference number: at most 9 digits so the stol() below cannot overflow.
+  auto all_digits = [](const std::string& s) {
+    if (s.empty() || s.size() > 9) return false;
+    for (char c : s)
+      if (c < '0' || c > '9') return false;
+    return true;
+  };
+
+  if (all_digits(v)) {
+    long n = std::stol(v);
+    std::string name = table_name(n);
+    if (!name.empty()) return name; /* 0..191: the table name */
+    if (n <= 255) return {};        /* 192..255: no name worth showing */
+    return v;                       /* above the table: verbatim, as mutagen */
+  }
+  if (v == "RX") return "Remix";
+  if (v == "CR") return "Cover";
+
+  // Stacked parenthesized references, each exactly "(digits|RX|CR)", with
+  // optional trailing free text — the shape the ID3v2.3 spec describes for
+  // multiple genres ("(17)(RX)Live"). A parenthesis that does not open a
+  // valid reference starts the free text instead, matching mutagen.
+  if (v.front() == '(') {
+    std::vector<std::string> names;
+    size_t i = 0;
+    while (i < v.size() && v[i] == '(') {
+      size_t close = v.find(')', i);
+      if (close == std::string::npos) break;
+      std::string ref = v.substr(i + 1, close - i - 1);
+      bool valid = all_digits(ref) || ref == "RX" || ref == "CR";
+      if (!valid) break; /* not a reference: free text starts here */
+      if (ref == "RX")
+        names.push_back("Remix");
+      else if (ref == "CR")
+        names.push_back("Cover");
+      else {
+        std::string name = table_name(std::stol(ref));
+        if (!name.empty()) names.push_back(name);
+      }
+      i = close + 1;
+    }
+    if (i > 0) {
+      std::string tail = trim_ws(v.substr(i));
+      if (!tail.empty()) {
+        if (tail.size() >= 2 && tail[0] == '(' && tail[1] == '(')
+          tail.erase(0, 1); /* unescape a literal leading parenthesis */
+        bool dup = false;
+        for (const std::string& n : names)
+          if (n == tail) dup = true;
+        if (!dup) names.push_back(tail);
+      }
+      if (names.empty()) return {}; /* only unrecognizable references */
+      std::string joined;
+      for (size_t k = 0; k < names.size(); ++k) {
+        if (k) joined += "; ";
+        joined += names[k];
+      }
+      return joined;
+    }
+  }
+  return v; /* plain text, verbatim (trimmed) */
+}
+
 // ReplayGain (RELEASE_GOALS 0.2.0 §2). One gain/peak pair from whichever tag
 // source wrote it; peaks are linear (1.0 = full scale), gains in dB.
 struct RgSlot {
@@ -362,6 +517,11 @@ void read_id3v2(const std::vector<uint8_t>& d, Tags& t, RgSources& s) {
         t.track = parse_track_number(decode_id3_text(enc, body, blen));
       else if (std::strcmp(id, "TPOS") == 0)
         t.disc = parse_track_number(decode_id3_text(enc, body, blen));
+      else if (std::strcmp(id, "TCON") == 0 && t.genre.empty())
+        // Genre (RELEASE_GOALS 0.3.0 §1 "Genre field"): the first TCON frame
+        // wins; numeric ID3v1 references resolve to table names (parse_genre),
+        // free text passes through.
+        t.genre = parse_genre(decode_id3_text(enc, body, blen));
       else if (std::strcmp(id, "TDRC") == 0) {
         // v2.4 date frame. Written unconditionally: some taggers emit the
         // legacy v2.3 TYER alongside it, and TDRC is the authoritative one
@@ -462,6 +622,11 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t, RgSources
         t.track = parse_track_number(v);
       else if ((k == "discnumber" || k == "disc") && t.disc == 0)
         t.disc = parse_track_number(v);
+      else if (k == "genre" && t.genre.empty())
+        // Genre (RELEASE_GOALS 0.3.0 §1): Vorbis GENRE is text by convention
+        // (numeric references are an ID3v1 thing), so it is taken verbatim;
+        // first key wins, like every other field here.
+        t.genre = v;
       // ReplayGain keys (RELEASE_GOALS 0.2.0 §2): same four names the
       // foobar2000 TXXX convention uses, values "<gain> dB" / "<peak>".
       else if (k == "replaygain_track_gain" && !s.legacy_track.has_gain) {
@@ -622,13 +787,14 @@ static char* dup_or_null(const std::string& s) {
 
 extern "C" void meta_read_tags(const char* path, MetaTags* out) {
   if (!out) return;
-  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
+  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
   Tags t = read_tags(path ? path : "");
   out->title = dup_or_null(t.title);
   out->artist = dup_or_null(t.artist);
   out->album = dup_or_null(t.album);
   out->album_artist = dup_or_null(t.album_artist);
   out->date = dup_or_null(t.date);
+  out->genre = dup_or_null(t.genre);
   out->track = t.track;
   out->disc = t.disc;
   out->rg_has_gain = t.rg_has_gain;
@@ -642,7 +808,8 @@ extern "C" void meta_tags_free(MetaTags* t) {
   g_free(t->album);
   g_free(t->album_artist);
   g_free(t->date);
-  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
+  g_free(t->genre);
+  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
 }
 
 // Embedded cover art of `path`, or nothing (both out-params NULL) when the

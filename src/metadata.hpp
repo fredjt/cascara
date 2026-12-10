@@ -27,6 +27,12 @@ struct Tags {
   std::string album;
   std::string album_artist;
   std::string date; // kept verbatim ("2019", "2019-04-05", ...)
+  // Genre (RELEASE_GOALS 0.3.0 §1 "Genre field"): the display name. ID3v2
+  // TCON numeric references ("17", "(17)", stacked refs, RX/CR) resolve
+  // through the extended ID3v1 table — the list mutagen and taglib ship;
+  // free text passes through. Vorbis GENRE is taken verbatim (numeric
+  // references are an ID3v1 thing). Empty when the file carries no genre.
+  std::string genre;
   int disc = 0;
   int track = 0;
   // ReplayGain (RELEASE_GOALS 0.2.0 §2): the effective gain in dB from the

@@ -17,6 +17,9 @@ typedef struct {
   char *album;        /* TALB / ALBUM */
   char *album_artist; /* TPE2 / ALBUMARTIST */
   char *date;         /* TDRC / TYER / DATE, kept verbatim */
+  char *genre;        /* TCON / GENRE; ID3v1 numeric references ("17", "(17)")
+                       * resolve to table names, free text is verbatim;
+                       * NULL when the file carries no genre */
   int track;          /* 0 when unknown */
   int disc;           /* 0 when unknown */
   int rg_has_gain;    /* 1 when the file carries a usable ReplayGain tag */

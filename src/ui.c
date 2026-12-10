@@ -531,6 +531,7 @@ static void add_tracks_ext(AppWin *w, GList *paths,
     t->album = g_strdup(tags.album ? tags.album : "");
     t->album_artist = g_strdup(tags.album_artist ? tags.album_artist : "");
     t->date = g_strdup(tags.date ? tags.date : "");
+    t->genre = g_strdup(tags.genre ? tags.genre : "");
     t->track = tags.track;
     t->disc = tags.disc;
     t->rg_gain_db = tags.rg_gain_db; /* 0.2.0 §2: baked in at pipeline build */
@@ -1212,7 +1213,7 @@ void on_remove_clicked(GtkButton *b, gpointer user_data) {
   /* Remove the track from the model. */
   Track *t = g_list_nth_data(w->tracks, idx);
   if (t) {
-    /* Unlink first, then release the whole Track: free_track frees the six
+    /* Unlink first, then release the whole Track: free_track frees the seven
      * strings AND the struct. The old inline block freed the strings only
      * and leaked every removed Track (memory-audit item, RELEASE_GOALS 5).
      * Unlinking before the free keeps g_list_remove's pointer comparison
@@ -1244,6 +1245,7 @@ void free_track(gpointer p) {
   if (!t) return;
   g_free(t->path); g_free(t->title); g_free(t->artist);
   g_free(t->album); g_free(t->album_artist); g_free(t->date);
+  g_free(t->genre);
   g_free(t);
 }
 

@@ -113,6 +113,9 @@ typedef struct {
   char *album;        /* owned, may be empty (RELEASE_GOALS §2) */
   char *album_artist; /* owned, may be empty */
   char *date;         /* owned, may be empty */
+  char *genre;     /* owned, may be empty (RELEASE_GOALS 0.3.0 §1 "Genre
+                    * field"): ID3v1 numeric TCON references already resolved
+                    * to names by the reader, Vorbis GENRE verbatim */
   int track;      /* track number, 0 when unknown */
   int disc;       /* disc number, 0 when unknown */
   double rg_gain_db; /* ReplayGain gain to bake into the pipeline, dB; 0 = no
