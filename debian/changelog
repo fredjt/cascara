@@ -1,3 +1,13 @@
+cascara (0.2.0-1) unstable; urgency=medium
+
+  * 0.2.0 release: smart playlists (rule core, live picker views, edit
+    dialog), M3U/M3U8 import and export, favorites, ReplayGain tags,
+    track-change notifications, shortcut help overlay, Wayland geometry
+    verification, i18n groundwork, metadata fuzz pass and Flatpak
+    packaging (RELEASE_GOALS 0.2.0).
+
+ -- fredjt <fredjt@users.noreply.github.com>  Wed, 09 Dec 2026 22:05:00 -0500
+
 cascara (0.1.0-1) unstable; urgency=medium
 
   * Initial Debian packaging (RELEASE_GOALS 9 "Packaging"): a .deb built
