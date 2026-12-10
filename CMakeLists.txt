@@ -114,10 +114,11 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/icons/hicolor
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/io.github.fredjt.cascara.metainfo.xml
         DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 
-# The CI flatpak smoke plays files from inside the sandbox, and the
-# xdg-music bind has proven unreliable on ephemeral runners; the smoke
-# bundle therefore also carries the testaudio fixtures. Off by default so
-# released bundles stay lean.
+# Dev convenience only: installs the testaudio fixtures into the bundle.
+# Off by default so released bundles stay lean. The CI flatpak smoke plays
+# from the xdg-music bind and asserts it (the runner is given a
+# user-dirs.dirs so the bind lands), so the bundle does not need to carry
+# fixtures.
 option(CASCARA_INSTALL_TEST_FIXTURES
        "Install the testaudio fixtures into the bundle (CI smoke use)" OFF)
 if(CASCARA_INSTALL_TEST_FIXTURES)

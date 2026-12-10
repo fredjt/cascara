@@ -19,8 +19,7 @@
     {
       "name": "cascara",
       "buildsystem": "cmake-ninja",
-      "config-opts": ["-DCMAKE_BUILD_TYPE=Release",
-                      "-DCASCARA_INSTALL_TEST_FIXTURES=ON"],
+      "config-opts": ["-DCMAKE_BUILD_TYPE=Release"],
       "sources": [
         { "type": "dir", "path": ".." }
       ],
