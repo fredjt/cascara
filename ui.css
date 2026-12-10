@@ -288,6 +288,43 @@ button.suggested-action {
 }
 
 
+/* GtkDropDown popups are their own surfaces and carry no window node, so
+ * without rules here they keep the system theme's light background while
+ * the light `label` colour above still applies — items render unreadable
+ * (caught on the desktop: the rule-field dropdown listed its fields in
+ * near-white on white). Paint popovers with the same dark chrome as the
+ * buttons so dropdowns match the rest of the app. */
+popover contents {
+  background-color: #2a2d37;
+  color: #e8eaf0;
+  border-radius: 8px;
+}
+
+/* The dropdown's list sits in a scrolledwindow inside the popover, and the
+ * theme paints those .view surfaces with its own (light) background on top
+ * of the popover contents — darkening only `contents` left the items on
+ * white. The inner surfaces must follow too. */
+popover scrolledwindow,
+popover viewport,
+popover listview,
+popover list,
+popover frame {
+  background-color: #2a2d37;
+}
+
+popover row {
+  color: #e8eaf0;
+}
+
+popover row:hover {
+  background-color: alpha(#ffffff, 0.06);
+}
+
+popover row:selected {
+  background-color: alpha(#4f9cf7, 0.35);
+  color: #ffffff;
+}
+
 /* Error toast (RELEASE_GOALS section 5): red-tinted banner over the playlist. */
 .toast {
   background-color: alpha(#3a1418, 0.94);

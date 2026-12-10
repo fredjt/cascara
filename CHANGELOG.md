@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Smart-playlist editor on the real desktop: dropdown popups keep the
+  app's dark chrome — the system theme's light popover surfaces had
+  rendered the field/op lists light-on-light, and the inner
+  scrolledwindow/viewport/listview surfaces needed darkening too; the
+  dropdown models are now owned by the dropdown for their whole life
+  (the extra reference from the segfault fix double-freed on dialog
+  destroy, a GLib-GObject-CRITICAL on every save); the playlist header
+  names the bound smart playlist while its live view filters instead of
+  a bare "Playlist"; and re-saving a smart playlist no longer treats
+  its own group as a name collision.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

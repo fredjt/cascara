@@ -1176,11 +1176,18 @@ void update_playlist_header(AppWin *w) {
     return; /* not built yet */
   /* " — " separators stay code-side (punctuation); the words translate. */
   GString *s = g_string_new(_("Playlist"));
-  if (w->playlist_name && w->playlist_name[0])
-    g_string_append_printf(s, " \342\200\224 %s", w->playlist_name); /* — */
+  /* Exactly one live view at a time (clear_live_playlist resets the flags),
+   * so the header names one thing: the star view, the bound smart ruleset,
+   * or the bound playlist. The smart clause is what tells a live smart view
+   * apart from an unbound scratch list — on the real desktop it read just
+   * "Playlist" while filtering. */
   if (w->favorites_view) {
     g_string_append(s, " \342\200\224 "); /* — */
     g_string_append(s, _("\342\230\205 Favorites")); /* ★ Favorites */
+  } else if (w->smart_bound && w->smart_bound[0]) {
+    g_string_append_printf(s, " \342\200\224 %s", w->smart_bound); /* — */
+  } else if (w->playlist_name && w->playlist_name[0]) {
+    g_string_append_printf(s, " \342\200\224 %s", w->playlist_name); /* — */
   }
   if (w->group_by_album) {
     g_string_append(s, " \342\200\224 "); /* — */
@@ -1428,18 +1435,14 @@ static GtkWidget *smart_editor_new_row(const SmartRule *initial) {
   GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   SmartRuleRow *rr = g_new0(SmartRuleRow, 1);
 
-  /* GtkDropDown does not own its model ("the data is retained by the
-   * caller"), so the factory's reference rides on the dropdown as data:
-   * unref-ing it here left a dangling GListModel that segfaulted inside
-   * g_list_model_get_n_items() on the first post-save render. */
-  GListModel *fields = smart_field_model();
-  rr->field = gtk_drop_down_new(fields, NULL);
-  g_object_set_data_full(G_OBJECT(rr->field), "cascara-model", fields,
-                         g_object_unref);
-  GListModel *ops = smart_op_model();
-  rr->op = gtk_drop_down_new(ops, NULL);
-  g_object_set_data_full(G_OBJECT(rr->op), "cascara-model", ops,
-                         g_object_unref);
+  /* GtkDropDown's dispose drops the model it was handed (verified against
+   * GTK 4.25 with a four-iteration repro), so sink the floating ref at
+   * creation and let the dropdown own it for the widget's whole life.
+   * Keeping an extra reference of our own — the earlier "the model rides on
+   * the dropdown as data" fix — unref-ed freed memory on dialog destroy:
+   * GLib-GObject-CRITICAL on every save, seen on the real desktop. */
+  rr->field = gtk_drop_down_new(g_object_ref_sink(smart_field_model()), NULL);
+  rr->op = gtk_drop_down_new(g_object_ref_sink(smart_op_model()), NULL);
   rr->value = gtk_entry_new();
   gtk_widget_set_hexpand(rr->value, TRUE);
 
@@ -1506,10 +1509,14 @@ static void on_smart_editor_save(GtkButton *btn, gpointer user_data) {
     return;
   }
   /* Smart groups share playlists.ini with named playlists, so the name must
-   * not collide with a saved playlist's group either. A same-named smart
-   * playlist is not a collision: saving over it edits it (smart_upsert). */
+   * not collide with a named playlist's group. The "rules" key marks a smart
+   * group (the same marker playlist_names() uses to keep smart playlists out
+   * of the named list), and a same-named smart playlist is not a collision:
+   * saving over it edits it (smart_upsert) — including the very playlist
+   * this dialog is editing, which must be able to keep its own name. */
   GKeyFile *kf = playlists_load();
-  gboolean named = kf && g_key_file_has_group(kf, name);
+  gboolean named = kf && g_key_file_has_group(kf, name) &&
+                   !g_key_file_has_key(kf, name, "rules", NULL);
   if (kf)
     g_key_file_free(kf);
   if (named) {
