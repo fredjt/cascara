@@ -174,11 +174,22 @@ GtkWidget *row_for_track(GtkWidget *box, guint track) {
   return NULL;
 }
 
+/* Select exactly one row. The list box is GTK_SELECTION_MULTIPLE (bulk tag
+ * editing, RELEASE_GOALS 0.3.0 §2), where gtk_list_box_select_row() ADDS to
+ * the selection instead of replacing it — so every place that moves the
+ * selection to the current track clears it first: the selection always
+ * follows playback, and a Ctrl+click selection only survives until the
+ * track changes. */
+static void select_only_row(AppWin *w, GtkWidget *row) {
+  if (!row) return;
+  gtk_list_box_unselect_all(GTK_LIST_BOX(w->playlist_box));
+  gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box),
+                          GTK_LIST_BOX_ROW(row));
+}
+
 void select_current_row(AppWin *w) {
   if (w->current == G_MAXUINT) return;
-  GtkWidget *row = row_for_track(w->playlist_box, w->current);
-  if (row)
-    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+  select_only_row(w, row_for_track(w->playlist_box, w->current));
 }
 
 gboolean text_contains_ci(const char *haystack, const char *needle_lc) {
@@ -661,9 +672,7 @@ void select_and_play(AppWin *w, guint index) {
     w->current = index;
     /* keep the UI selection in sync (by track, not by row position: the view
      * may be grouped, where rows and tracks do not line up) */
-    GtkWidget *row = row_for_track(w->playlist_box, index);
-    if (row)
-      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+    select_only_row(w, row_for_track(w->playlist_box, index));
     /* Tear the old pipeline down first (it is no longer wanted; the claim
      * already took our warm pipeline out of the slot, and player_destroy
      * bumps the generation, which only cancels OTHER stale work). */
@@ -682,9 +691,7 @@ void select_and_play(AppWin *w, guint index) {
 
   w->current = index;
   /* move the listbox selection */
-  GtkWidget *row = row_for_track(w->playlist_box, index);
-  if (row)
-    gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+  select_only_row(w, row_for_track(w->playlist_box, index));
 
   Track *t = g_list_nth_data(w->tracks, index);
   player_load(w, t);
@@ -790,9 +797,7 @@ void auto_advance(AppWin *w) {
       player_play(w);
     }
     /* UI selection + labels follow the new track */
-    GtkWidget *row = row_for_track(w->playlist_box, w->current);
-    if (row)
-      gtk_list_box_select_row(GTK_LIST_BOX(w->playlist_box), GTK_LIST_BOX_ROW(row));
+    select_only_row(w, row_for_track(w->playlist_box, w->current));
     notify_track_changed(w); /* EOS auto-advance (RELEASE_GOALS 0.2.0 §3) */
   } else {
     /* end of list, repeat off: stop, stay put */
@@ -1131,11 +1136,26 @@ void on_seek_changed(GtkAdjustment *adj, gpointer user_data) {
   player_seek(w, val);
 }
 
+/* see build_window(): keeps w->tagedit_button NULL once the button is gone */
+static void on_tagedit_button_destroyed(GtkWidget *btn, gpointer user_data) {
+  AppWin *w = user_data;
+  if (w->tagedit_button == btn)
+    w->tagedit_button = NULL;
+}
+
 void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
   (void)box;
   AppWin *w = user_data;
+  update_tagedit_button(w); /* the selection moved: re-gate the toolbar button */
   RowRef *r = row_ref(GTK_WIDGET(row));
   if (!r || r->header) return;
+  /* Building a multi-selection (Ctrl+click, RELEASE_GOALS 0.3.0 §2) must not
+   * drag the now-playing marker around: "current" follows a lone selection,
+   * which is the single-track case exactly as before the bulk editor. */
+  GList *sel = gtk_list_box_get_selected_rows(GTK_LIST_BOX(w->playlist_box));
+  guint n_sel = g_list_length(sel);
+  g_list_free(sel); /* the rows themselves are owned by the list box */
+  if (n_sel > 1) return;
   w->current = r->track;
   update_now_playing(w); /* re-marks the list */
 }
@@ -1557,6 +1577,14 @@ static gboolean sc_search(AppWin *w, guint k) { (void)k; gtk_widget_grab_focus(w
 /* Plain F: star the selected (else now-playing) track
  * (RELEASE_GOALS 0.2.0 §1 "Favorites"). */
 static gboolean sc_favorite(AppWin *w, guint k) { (void)k; favorites_toggle_selected(w); return TRUE; }
+/* E: the tag editor on the selection (RELEASE_GOALS 0.3.0 §2). The prompt
+ * re-checks the writability gate itself, so an unwritable or empty target is
+ * a silent no-op — exactly like the insensitive toolbar button. */
+static gboolean sc_edit_tags(AppWin *w, guint k) {
+  (void)k;
+  prompt_tag_editor(w);
+  return TRUE;
+}
 /* Move tracks (RELEASE_GOALS §3): one visible slot (see move_selected_track()). */
 static gboolean sc_move_up(AppWin *w, guint k) { (void)k; move_selected_track(w, FALSE); return TRUE; }
 static gboolean sc_move_down(AppWin *w, guint k) { (void)k; move_selected_track(w, TRUE); return TRUE; }
@@ -1601,6 +1629,8 @@ static const Shortcut shortcuts[] = {
     "/", N_("Focus the search box"), N_("Library & view"), sc_search },
   { GDK_KEY_f, GDK_KEY_F, 0, GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK,
     "F", N_("Star the selected (or now-playing) track"), N_("Library & view"), sc_favorite },
+  { GDK_KEY_e, GDK_KEY_E, 0, GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK,
+    "E", N_("Edit the tags of the selected track(s)"), N_("Library & view"), sc_edit_tags },
   { GDK_KEY_Escape, 0, 0, 0,
     "Esc", N_("Clear the active filter"), N_("Library & view"), sc_clear_filter },
   { GDK_KEY_Up, 0, GDK_CONTROL_MASK | GDK_SHIFT_MASK, GDK_ALT_MASK | GDK_SUPER_MASK,
@@ -1991,7 +2021,12 @@ void build_window(AppWin *w) {
 
   /* Playlist */
   w->playlist_box = gtk_list_box_new();
-  gtk_list_box_set_selection_mode(GTK_LIST_BOX(w->playlist_box), GTK_SELECTION_SINGLE);
+  /* Multi-selection (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog"): Ctrl+click
+   * adds rows to the selection for a bulk tag edit. Playback and restore
+   * still collapse it to the current track — select_only_row() clears first,
+   * because gtk_list_box_select_row() ADDS in this mode. */
+  gtk_list_box_set_selection_mode(GTK_LIST_BOX(w->playlist_box),
+                                  GTK_SELECTION_MULTIPLE);
   g_signal_connect(w->playlist_box, "row-selected", G_CALLBACK(on_row_selected), w);
   g_signal_connect(w->playlist_box, "row-activated", G_CALLBACK(on_row_activated), w);
 
@@ -2145,6 +2180,24 @@ void build_window(AppWin *w) {
   GtkWidget *clear_btn = gtk_button_new_with_label(_("Clear"));
   g_signal_connect(clear_btn, "clicked", G_CALLBACK(on_clear_clicked), w);
 
+  /* Edit tags (RELEASE_GOALS 0.3.0 §2): the tag editor on the selection
+   * (Ctrl+click adds rows for the bulk edit). Gated to writable formats —
+   * update_tagedit_button() maintains sensitivity and tooltip wherever the
+   * selection moves. */
+  GtkWidget *tagedit_btn =
+      gtk_button_new_with_label(_("Edit tags\342\200\246")); /* … */
+  g_signal_connect_swapped(tagedit_btn, "clicked",
+                           G_CALLBACK(prompt_tag_editor), w);
+  /* Clear the field when the button goes away: window teardown destroys the
+   * toolbar before the list box releases its rows, and the selection release
+   * fires row-selected — which would otherwise reach update_tagedit_button()
+   * with a finalized widget (Gtk-CRITICAL GTK_IS_WIDGET at shutdown). The
+   * child's ::destroy is emitted before its memory is freed, so the NULL
+   * guard in update_tagedit_button() then covers the whole window of risk. */
+  g_signal_connect(tagedit_btn, "destroy",
+                   G_CALLBACK(on_tagedit_button_destroyed), w);
+  w->tagedit_button = tagedit_btn;
+
   /* Album grouping is a view option rather than a list action, so a spacer
    * pushes it to the right edge of the toolbar. */
   w->group_button = gtk_button_new_with_label(_("Group by album"));
@@ -2159,11 +2212,13 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(toolbar), add_folder_btn);
   gtk_box_append(GTK_BOX(toolbar), remove_btn);
   gtk_box_append(GTK_BOX(toolbar), clear_btn);
+  gtk_box_append(GTK_BOX(toolbar), w->tagedit_button);
   gtk_box_append(GTK_BOX(toolbar), spacer);
   gtk_box_append(GTK_BOX(toolbar), w->group_button);
 
   /* Now that both widgets exist, sync the toggle to the persisted state. */
   update_group_button(w);
+  update_tagedit_button(w); /* empty library: the gate starts insensitive */
 
   /* Assemble */
   GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);

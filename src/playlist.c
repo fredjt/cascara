@@ -635,6 +635,7 @@ void rebuild_playlist_rows(AppWin *w) {
   select_current_row(w);
   update_search_count(w); /* keep the N-of-M label in step with the rows */
   update_now_playing(w); /* re-mark the current track: the rows are new widgets */
+  update_tagedit_button(w); /* the selection moved with the rebuild too */
 }
 
 void refresh_playlist_marks(AppWin *w) {
@@ -1674,6 +1675,410 @@ static void on_smart_edit_clicked(GtkButton *btn, gpointer user_data) {
       (const char *)g_object_get_data(G_OBJECT(btn), "cascara-name");
   gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
   prompt_smart_playlist(w, name);
+}
+
+/* ---- tag editor dialog (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog") -------
+ *
+ * One dialog for the single-track and the bulk edit: the target set is the
+ * multi-selection (Ctrl+click adds rows), falling back to the current track
+ * when nothing is selected — the same fallback F and the row move use. A
+ * single selection prefills the current values, read fresh from the file;
+ * a bulk edit starts empty and applies only the non-empty fields, because
+ * empty means "keep each file's own value" (explicit clearing is out of
+ * scope for 0.3.0 and documented in the dialog's hint line).
+ *
+ * Save goes through the §1 writers (meta_write_tags, per file, atomic): a
+ * field is only sent when the entry is non-empty AND — against the prefilled
+ * single-track case — differs from the prefill, so an untouched prefill
+ * never rewrites the file and a prefilled track "3" never clobbers a stored
+ * "3/12" (the reader only parses the leading number). After a successful
+ * write the affected Track structs are refreshed from disk, the rows are
+ * rebuilt (the album grouping derives from album and album artist), a bound
+ * smart view re-evaluates its rules through the existing smart_filter path,
+ * and the now-playing labels plus the MPRIS metadata follow via
+ * update_now_playing(). The session file stores paths only, so a restart
+ * re-reads the new tags through add_tracks(). Cancel — and closing the
+ * dialog — touch nothing.
+ */
+
+#define TAG_FIELD_COUNT 9
+
+enum TagField {
+  TAG_TITLE, TAG_ARTIST, TAG_ALBUM, TAG_ALBUM_ARTIST,
+  TAG_TRACK, TAG_DISC, TAG_DATE, TAG_GENRE, TAG_COMMENT
+};
+
+typedef struct {
+  AppWin *w;
+  GtkWidget *entries[TAG_FIELD_COUNT];
+  char *orig[TAG_FIELD_COUNT]; /* prefill text ("" in bulk mode) for diffing */
+  GPtrArray *paths;            /* strdup'd targets, in selection order */
+} TagEditor;
+
+static void tag_editor_free(gpointer p) {
+  TagEditor *ed = p;
+  if (!ed) return;
+  for (int i = 0; i < TAG_FIELD_COUNT; i++) g_free(ed->orig[i]);
+  if (ed->paths) g_ptr_array_free(ed->paths, TRUE);
+  g_free(ed);
+}
+
+/* The files the editor acts on: every selected non-header row, else the
+ * current track. Paths are the stable identity — playback keeps running
+ * behind the modal dialog, and a path survives any list mutation. */
+static GPtrArray *tag_editor_paths(AppWin *w) {
+  GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+  GList *sel = gtk_list_box_get_selected_rows(GTK_LIST_BOX(w->playlist_box));
+  for (GList *l = sel; l; l = l->next) {
+    RowRef *r = row_ref(GTK_WIDGET(l->data));
+    if (!r || r->header || r->track >= g_list_length(w->tracks))
+      continue;
+    Track *t = g_list_nth_data(w->tracks, r->track);
+    if (t) g_ptr_array_add(paths, g_strdup(t->path));
+  }
+  g_list_free(sel); /* the rows themselves are owned by the list box */
+  if (paths->len == 0 && w->current != G_MAXUINT &&
+      w->current < g_list_length(w->tracks)) {
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    if (t) g_ptr_array_add(paths, g_strdup(t->path));
+  }
+  return paths;
+}
+
+/* The writers cover MP3 (ID3v2), OGG (Vorbis/Opus) and FLAC; the extension
+ * gate mirrors that for the toolbar button and the E key. The writer stays
+ * the authority at save time — it refuses anything else, and a refusal is
+ * reported per file, never silently skipped. */
+static gboolean path_tag_writable(const char *path) {
+  static const char *const exts[] = {"mp3", "ogg", "oga", "flac", "opus"};
+  const char *dot = strrchr(path, '.');
+  if (!dot) return FALSE;
+  char *ext = g_ascii_strdown(dot + 1, -1);
+  gboolean ok = FALSE;
+  for (guint i = 0; i < G_N_ELEMENTS(exts); i++)
+    if (!g_strcmp0(ext, exts[i])) { ok = TRUE; break; }
+  g_free(ext);
+  return ok;
+}
+
+/* Gate for the toolbar button (and, through prompt_tag_editor's own check,
+ * for the E accelerator): sensitive when the target set holds at least one
+ * writable file; the tooltip says why it is not
+ * (RELEASE_GOALS 0.3.0 §2 DoD: "disabled (with tooltip)"). */
+void update_tagedit_button(AppWin *w) {
+  if (!w->tagedit_button) return;
+  GPtrArray *paths = tag_editor_paths(w);
+  gboolean writable = FALSE;
+  for (guint i = 0; i < paths->len; i++)
+    if (path_tag_writable(paths->pdata[i])) { writable = TRUE; break; }
+  gtk_widget_set_sensitive(w->tagedit_button, writable);
+  char *tip;
+  if (!writable && paths->len == 0)
+    tip = g_strdup(_("Select a track to edit its tags"));
+  else if (!writable)
+    tip = g_strdup(_("Tag editing supports MP3, OGG and FLAC files"));
+  else if (paths->len > 1)
+    tip = g_strdup_printf(_("Edit the tags of %u selected tracks (E)"),
+                          paths->len);
+  else
+    tip = g_strdup(_("Edit the tags of this track (E)"));
+  gtk_widget_set_tooltip_text(w->tagedit_button, tip);
+  g_free(tip);
+  g_ptr_array_free(paths, TRUE);
+}
+
+static Track *track_for_path(AppWin *w, const char *path) {
+  for (GList *l = w->tracks; l; l = l->next) {
+    Track *t = l->data;
+    if (!g_strcmp0(t->path, path)) return t;
+  }
+  return NULL;
+}
+
+/* Re-read a written file's tags into its Track struct: the rows, the
+ * now-playing labels, the MPRIS metadata and the album grouping all derive
+ * from these fields. The writers preserve the audio and every non-editable
+ * tag (cover art, ReplayGain), so duration and gain do not move. */
+static void track_refresh_tags(Track *t) {
+  MetaTags tags;
+  meta_read_tags(t->path, &tags);
+  g_free(t->title);
+  t->title = g_strdup(tags.title ? tags.title : "");
+  g_free(t->artist);
+  t->artist = g_strdup(tags.artist ? tags.artist : "");
+  g_free(t->album);
+  t->album = g_strdup(tags.album ? tags.album : "");
+  g_free(t->album_artist);
+  t->album_artist = g_strdup(tags.album_artist ? tags.album_artist : "");
+  g_free(t->date);
+  t->date = g_strdup(tags.date ? tags.date : "");
+  g_free(t->genre);
+  t->genre = g_strdup(tags.genre ? tags.genre : "");
+  t->track = tags.track;
+  t->disc = tags.disc;
+  t->rg_gain_db = tags.rg_gain_db;
+  meta_tags_free(&tags);
+}
+
+static gboolean on_tag_editor_key(GtkEventControllerKey *ctl, guint keyval,
+                                  guint keycode, GdkModifierType state,
+                                  gpointer dlg) {
+  (void)ctl; (void)keycode; (void)state;
+  if (keyval == GDK_KEY_Escape) {
+    gtk_window_destroy(GTK_WINDOW(dlg)); /* Cancel: touch nothing */
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void on_tag_editor_save(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  GtkWidget *dlg = user_data;
+  TagEditor *ed = g_object_get_data(G_OBJECT(dlg), "cascara-tagedit");
+  if (!ed) return;
+  AppWin *w = ed->w;
+
+  /* The fields to write: non-empty, and — against the single-track prefill —
+   * changed. Empty keeps the file's own value (§2); an unchanged prefill
+   * must not rewrite the file, and a prefilled track "3" must not clobber a
+   * stored "3/12" whose total the reader dropped. */
+  const char *vals[TAG_FIELD_COUNT];
+  char *trimmed[TAG_FIELD_COUNT];
+  gboolean any = FALSE;
+  for (int i = 0; i < TAG_FIELD_COUNT; i++) {
+    trimmed[i] = g_strstrip(g_strdup(
+        gtk_editable_get_text(GTK_EDITABLE(ed->entries[i]))));
+    if (!*trimmed[i] || !g_strcmp0(trimmed[i], ed->orig[i])) {
+      g_free(trimmed[i]);
+      trimmed[i] = NULL;
+      vals[i] = NULL;
+      continue;
+    }
+    vals[i] = trimmed[i];
+    any = TRUE;
+  }
+  if (!any) {
+    for (int i = 0; i < TAG_FIELD_COUNT; i++) g_free(trimmed[i]);
+    show_toast(w, _("No changes to save"));
+    gtk_window_destroy(GTK_WINDOW(dlg));
+    return;
+  }
+
+  MetaTagChanges ch = {};
+  ch.title = vals[TAG_TITLE];
+  ch.artist = vals[TAG_ARTIST];
+  ch.album = vals[TAG_ALBUM];
+  ch.album_artist = vals[TAG_ALBUM_ARTIST];
+  ch.track = vals[TAG_TRACK];
+  ch.disc = vals[TAG_DISC];
+  ch.date = vals[TAG_DATE];
+  ch.genre = vals[TAG_GENRE];
+  ch.comment = vals[TAG_COMMENT];
+
+  /* One writer call per file: each is atomic on its own (§1), so a failure
+   * halfway through a bulk edit leaves the earlier files tagged and the
+   * rest untouched — and the report below names exactly which. */
+  guint done = 0, failed = 0;
+  GString *errs = g_string_new(NULL);
+  for (guint i = 0; i < ed->paths->len; i++) {
+    const char *path = ed->paths->pdata[i];
+    MetaTagWriteResult r = meta_write_tags(path, &ch);
+    if (r == CASCARA_TAGWRITE_OK) {
+      done++;
+      Track *t = track_for_path(w, path);
+      if (t) track_refresh_tags(t);
+    } else {
+      failed++;
+      if (failed <= 6) {
+        char *base = g_path_get_basename(path);
+        g_string_append_printf(errs, "%s \342\200\224 %s\n", base,
+                               meta_write_errstr(r)); /* — */
+        g_free(base);
+      }
+    }
+  }
+  if (failed > 6)
+    g_string_append_printf(errs, "\342\200\246 and %u more\n", failed - 6);
+
+  /* Refresh the UI for what was written (§2 DoD): a bound smart view
+   * re-evaluates its rules first (an edited artist can drop a track out of
+   * the live list), then the rows are rebuilt from the refreshed Track
+   * structs and the now-playing labels and MPRIS metadata follow. */
+  if (done > 0) {
+    if (w->smart_view)
+      smart_filter_view(w);
+    rebuild_playlist_rows(w);
+    update_now_playing(w);
+  }
+  for (int i = 0; i < TAG_FIELD_COUNT; i++) g_free(trimmed[i]);
+  gtk_window_destroy(GTK_WINDOW(dlg));
+
+  if (failed == 0) {
+    if (done == 1)
+      show_toast(w, _("Tag saved"));
+    else {
+      char *msg = g_strdup_printf(_("Tagged %u tracks"), done);
+      show_toast(w, msg);
+      g_free(msg);
+    }
+  } else if (done == 0) {
+    show_alert(w, _("Tags could not be saved"), g_string_free(errs, TRUE));
+  } else {
+    char *msg = g_strdup_printf(_("Tagged %u of %u tracks"), done,
+                                done + failed);
+    show_alert(w, msg, g_string_free(errs, TRUE));
+    g_free(msg);
+  }
+}
+
+void prompt_tag_editor(AppWin *w) {
+  GPtrArray *paths = tag_editor_paths(w);
+  if (paths->len == 0) {
+    g_ptr_array_free(paths, TRUE);
+    return;
+  }
+  /* Same gate as the toolbar button: nothing writable, nothing to do (the
+   * E key is a silent no-op here, matching the insensitive button). */
+  gboolean any_writable = FALSE;
+  for (guint i = 0; i < paths->len; i++)
+    if (path_tag_writable(paths->pdata[i])) { any_writable = TRUE; break; }
+  if (!any_writable) {
+    g_ptr_array_free(paths, TRUE);
+    return;
+  }
+  gboolean bulk = paths->len > 1;
+
+  GtkWidget *dlg = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(dlg), _("Edit tags"));
+  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
+  gtk_window_set_default_size(GTK_WINDOW(dlg), 560, -1);
+
+  TagEditor *ed = g_new0(TagEditor, 1);
+  ed->w = w;
+  ed->paths = paths; /* the dialog owns it from here on */
+  g_object_set_data_full(G_OBJECT(dlg), "cascara-tagedit", ed,
+                         tag_editor_free);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+
+  /* Header: what is being edited. Bulk names the count (§2); single names
+   * the track so the prefill below is unambiguous. */
+  char *head;
+  if (bulk) {
+    head = g_strdup_printf(_("Editing %u tracks"), paths->len);
+  } else {
+    Track *t = track_for_path(w, paths->pdata[0]);
+    char *stem = file_stem(paths->pdata[0]);
+    head = g_strdup(t && t->title[0] ? t->title : stem);
+    g_free(stem);
+  }
+  GtkWidget *head_label = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(head_label),
+                       g_markup_printf_escaped("<b>%s</b>", head));
+  gtk_label_set_xalign(GTK_LABEL(head_label), 0.0);
+  gtk_label_set_wrap(GTK_LABEL(head_label), TRUE);
+  g_free(head);
+  gtk_box_append(GTK_BOX(box), head_label);
+
+  GtkWidget *hint = gtk_label_new(
+      _("Leave a field empty to keep the file's current value."));
+  gtk_widget_add_css_class(hint, "dim-label");
+  gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+  gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+  gtk_box_append(GTK_BOX(box), hint);
+
+  GtkWidget *grid = gtk_grid_new();
+  gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+  gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+  gtk_widget_set_hexpand(grid, TRUE);
+
+  static const char *const labels[TAG_FIELD_COUNT] = {
+    N_("Title"), N_("Artist"), N_("Album"), N_("Album artist"),
+    N_("Track"), N_("Disc"), N_("Date"), N_("Genre"), N_("Comment")
+  };
+  for (int i = 0; i < TAG_FIELD_COUNT; i++) {
+    GtkWidget *lbl = gtk_label_new(_(labels[i]));
+    gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_widget_set_hexpand(entry, TRUE);
+    if (i == TAG_TRACK)
+      gtk_entry_set_placeholder_text(GTK_ENTRY(entry), _("3 or 3/12"));
+    if (i == TAG_DISC)
+      gtk_entry_set_placeholder_text(GTK_ENTRY(entry), _("1 or 1/2"));
+    ed->entries[i] = entry;
+    /* Enter anywhere saves, like the smart editor's name field. */
+    g_signal_connect(entry, "activate", G_CALLBACK(on_tag_editor_save), dlg);
+    gtk_grid_attach(GTK_GRID(grid), lbl, 0, i, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), entry, 1, i, 1, 1);
+  }
+  gtk_box_append(GTK_BOX(box), grid);
+
+  /* Single selection: prefill the current values, read fresh from the file
+   * (the disk is what the writer will edit). Bulk starts empty: only the
+   * non-empty entries are applied (§2). */
+  if (!bulk) {
+    MetaTags tags;
+    meta_read_tags(paths->pdata[0], &tags);
+    if (tags.title)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_TITLE]), tags.title);
+    if (tags.artist)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_ARTIST]), tags.artist);
+    if (tags.album)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_ALBUM]), tags.album);
+    if (tags.album_artist)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_ALBUM_ARTIST]),
+                            tags.album_artist);
+    if (tags.date)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_DATE]), tags.date);
+    if (tags.genre)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_GENRE]), tags.genre);
+    if (tags.comment)
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_COMMENT]),
+                            tags.comment);
+    char buf[24];
+    if (tags.track > 0) {
+      snprintf(buf, sizeof buf, "%d", tags.track);
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_TRACK]), buf);
+    }
+    if (tags.disc > 0) {
+      snprintf(buf, sizeof buf, "%d", tags.disc);
+      gtk_editable_set_text(GTK_EDITABLE(ed->entries[TAG_DISC]), buf);
+    }
+    meta_tags_free(&tags);
+  }
+  /* The prefill doubles as the diff baseline: a field is written only when
+   * its trimmed entry differs from it. */
+  for (int i = 0; i < TAG_FIELD_COUNT; i++)
+    ed->orig[i] = g_strdup(gtk_editable_get_text(GTK_EDITABLE(ed->entries[i])));
+
+  GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  gtk_widget_set_margin_top(btns, 6);
+  GtkWidget *cancel_btn = gtk_button_new_with_label(_("Cancel"));
+  g_signal_connect_swapped(cancel_btn, "clicked",
+                           G_CALLBACK(gtk_window_destroy), dlg);
+  GtkWidget *save_btn = gtk_button_new_with_label(_("Save"));
+  gtk_widget_add_css_class(save_btn, "suggested-action");
+  g_signal_connect(save_btn, "clicked", G_CALLBACK(on_tag_editor_save), dlg);
+  gtk_box_append(GTK_BOX(btns), cancel_btn);
+  gtk_box_append(GTK_BOX(btns), save_btn);
+  gtk_box_append(GTK_BOX(box), btns);
+
+  gtk_window_set_child(GTK_WINDOW(dlg), box);
+
+  /* Escape closes without touching anything, before the entries see it. */
+  GtkEventController *esc = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(esc, GTK_PHASE_CAPTURE);
+  g_signal_connect(esc, "key-pressed", G_CALLBACK(on_tag_editor_key), dlg);
+  gtk_widget_add_controller(dlg, esc);
+
+  gtk_window_present(GTK_WINDOW(dlg));
+  gtk_widget_grab_focus(ed->entries[TAG_TITLE]);
 }
 
 void load_named_playlist(AppWin *w, const char *name) {

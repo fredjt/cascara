@@ -33,6 +33,12 @@ struct Tags {
   // free text passes through. Vorbis GENRE is taken verbatim (numeric
   // references are an ID3v1 thing). Empty when the file carries no genre.
   std::string genre;
+  // Comment (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog"): the ID3v2 COMM
+  // frame text or the Vorbis COMMENT key, verbatim (a COMM frame's
+  // description and language fields are skipped). Empty when the file
+  // carries none. Not displayed in the UI: the tag editor reads it to
+  // prefill its Comment field.
+  std::string comment;
   int disc = 0;
   int track = 0;
   // ReplayGain (RELEASE_GOALS 0.2.0 §2): the effective gain in dB from the

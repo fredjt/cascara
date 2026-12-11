@@ -474,6 +474,35 @@ void parse_apic(const uint8_t* body, size_t blen, Tags& t) {
   t.cover.data.assign(body + i, body + blen);
 }
 
+// ID3v2 COMM frame body: <text-encoding byte> <language, 3 bytes>
+// <description, NUL-terminated per the text encoding> <text, NUL-terminated
+// per the encoding>. The language precedes the description here — unlike the
+// TXXX frames above, and the way mutagen, taglib and the ID3v2 spec lay the
+// frame out (verified empirically against mutagen 1.48). The terminator is
+// what the writers emit; a frame without one simply has nothing to strip.
+// Returns the text, empty when the body is truncated or carries none.
+std::string comm_text(const uint8_t* body, size_t blen) {
+  if (blen < 4) return {}; // encoding byte + 3-byte language code at least
+  uint8_t enc = body[0];
+  size_t i = 4; // skip the language
+  if (enc == 1 || enc == 2) { // UTF-16: description ends at a 0x0000 pair
+    while (i + 1 < blen && !(body[i] == 0 && body[i + 1] == 0)) i += 2;
+    if (i + 1 >= blen) return {};
+    i += 2;
+  } else {
+    while (i < blen && body[i]) ++i;
+    if (i >= blen) return {};
+    ++i; // skip the NUL
+  }
+  // Strip one trailing NUL terminator before the shared decoder, which only
+  // trims NULs for the 8-bit encodings (UTF-16: a 0x0000 pair).
+  size_t n = blen - i;
+  if ((enc == 1 || enc == 2) && n >= 2 && body[i + n - 2] == 0 &&
+      body[i + n - 1] == 0)
+    n -= 2;
+  return decode_id3_text(enc, body + i, n);
+}
+
 void read_id3v2(const std::vector<uint8_t>& d, Tags& t, RgSources& s) {
   if (d.size() < 10 || d[0] != 'I' || d[1] != 'D' || d[2] != '3') return;
   // Header: "ID3" ver(1) flags(1) size(4, sync-safe). Frames start at byte 10.
@@ -498,6 +527,15 @@ void read_id3v2(const std::vector<uint8_t>& d, Tags& t, RgSources& s) {
       parse_rva2(d.data() + off + 10, static_cast<size_t>(fsz), s);
     } else if (std::strcmp(id, "TXXX") == 0) {
       parse_txxx_rg(d.data() + off + 10, static_cast<size_t>(fsz), s);
+    } else if (std::strcmp(id, "COMM") == 0) {
+      // Comment frame (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog"): not a
+      // plain text frame — description and language come first, so it must
+      // not fall into the text branch below. Multiple COMM frames (one per
+      // description/language) are legal; the first non-empty one wins.
+      if (t.comment.empty()) {
+        std::string c = comm_text(d.data() + off + 10, static_cast<size_t>(fsz));
+        if (!c.empty()) t.comment = c;
+      }
     } else if (fsz >= 1) {
       // Text frames: the first body byte is the encoding selector; the text
       // starts one byte later. (Decoding from byte 0 would prepend a control
@@ -627,6 +665,10 @@ void parse_vorbis_comment_body(const uint8_t* p, size_t size, Tags& t, RgSources
         // (numeric references are an ID3v1 thing), so it is taken verbatim;
         // first key wins, like every other field here.
         t.genre = v;
+      else if (k == "comment" && t.comment.empty())
+        // Comment (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog"): verbatim,
+        // first key wins, like every other text field here.
+        t.comment = v;
       // ReplayGain keys (RELEASE_GOALS 0.2.0 §2): same four names the
       // foobar2000 TXXX convention uses, values "<gain> dB" / "<peak>".
       else if (k == "replaygain_track_gain" && !s.legacy_track.has_gain) {
@@ -787,7 +829,7 @@ static char* dup_or_null(const std::string& s) {
 
 extern "C" void meta_read_tags(const char* path, MetaTags* out) {
   if (!out) return;
-  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
+  *out = MetaTags{NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
   Tags t = read_tags(path ? path : "");
   out->title = dup_or_null(t.title);
   out->artist = dup_or_null(t.artist);
@@ -795,6 +837,7 @@ extern "C" void meta_read_tags(const char* path, MetaTags* out) {
   out->album_artist = dup_or_null(t.album_artist);
   out->date = dup_or_null(t.date);
   out->genre = dup_or_null(t.genre);
+  out->comment = dup_or_null(t.comment);
   out->track = t.track;
   out->disc = t.disc;
   out->rg_has_gain = t.rg_has_gain;
@@ -809,7 +852,8 @@ extern "C" void meta_tags_free(MetaTags* t) {
   g_free(t->album_artist);
   g_free(t->date);
   g_free(t->genre);
-  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
+  g_free(t->comment);
+  *t = MetaTags{NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0.0};
 }
 
 // Embedded cover art of `path`, or nothing (both out-params NULL) when the

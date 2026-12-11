@@ -20,6 +20,10 @@ typedef struct {
   char *genre;        /* TCON / GENRE; ID3v1 numeric references ("17", "(17)")
                        * resolve to table names, free text is verbatim;
                        * NULL when the file carries no genre */
+  char *comment;      /* COMM / COMMENT verbatim (a COMM frame's description
+                       * and language fields are skipped); NULL when the file
+                       * carries none. Read by the tag editor, which prefills
+                       * its Comment field (RELEASE_GOALS 0.3.0 §2). */
   int track;          /* 0 when unknown */
   int disc;           /* 0 when unknown */
   int rg_has_gain;    /* 1 when the file carries a usable ReplayGain tag */

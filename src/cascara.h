@@ -158,6 +158,9 @@ typedef struct {
   GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */
   GtkWidget *notify_button;   /* track-change notifications toggle (RELEASE_GOALS 0.2.0 §3) */
   GtkWidget *group_button;    /* "group by album" view toggle (RELEASE_GOALS §2) */
+  GtkWidget *tagedit_button;  /* "Edit tags…" toolbar button (RELEASE_GOALS
+                               * 0.3.0 §2); sensitivity and tooltip track the
+                               * selection's formats (update_tagedit_button) */
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
   GtkWidget *repeat_button;
@@ -361,6 +364,14 @@ gboolean favorites_is_starred(AppWin *w, const char *path);
 void favorites_toggle_path(AppWin *w, const char *path);
 void favorites_toggle_selected(AppWin *w);
 void favorites_show(AppWin *w);
+/* Tag editor dialog (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog"): edits the
+ * tags of the selected tracks (the list box is multi-select; Ctrl+click adds
+ * rows) or of the current track when nothing is selected. A no-op when the
+ * target set holds no writable format — the same gate that keeps the toolbar
+ * button insensitive. update_tagedit_button() maintains that gate wherever
+ * the selection or the track list changes. */
+void prompt_tag_editor(AppWin *w);
+void update_tagedit_button(AppWin *w);
 void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data);
 void smart_init(AppWin *w);
 void smart_show(AppWin *w, const char *name);

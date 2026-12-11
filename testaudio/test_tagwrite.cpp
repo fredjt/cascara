@@ -279,6 +279,8 @@ int main() {
           eq(t.album_artist, "Ensemble Nueve", "v24 album_artist") &&
           eq(t.date, "2024-05-06", "v24 date") &&
           t.track == 7 && t.disc == 2, "v24 track/disc parsed");
+    check(eq(t.comment, "recorded live @ Sala Rex", "v24 COMM"),
+          "v24 comment round-trip (COMM text, NUL-terminated)");
     std::string after = read_bytes(p);
     check(contains(after, "TCON") && contains(after, "COMM"),
           "v24 genre/comment frames written (TCON/COMM present)");
@@ -291,6 +293,35 @@ int main() {
     std::string after_null = read_bytes(p);
     check(meta_write_tags(p.c_str(), NULL) == CASCARA_TAGWRITE_OK, "NULL changes = no-op OK");
     check(read_bytes(p) == after_null, "NULL changes left file byte-identical");
+  }
+
+  // -- 1b. Comment read-back in every container -----------------------------
+  // The tag editor (RELEASE_GOALS 0.3.0 §2) prefills its Comment field from
+  // meta_read_tags, so COMM (ID3) and COMMENT (Vorbis) must come back the
+  // way the writers emit them.
+  {
+    std::string p = copy_fixture("alb_ogg.ogg");
+    MetaTagChanges c = ch(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                          "first take, no retakes");
+    check(meta_write_tags(p.c_str(), &c) == CASCARA_TAGWRITE_OK,
+          "ogg comment write OK");
+    MetaTags t = {};
+    meta_read_tags(p.c_str(), &t);
+    check(eq(t.comment, "first take, no retakes", "ogg COMMENT"),
+          "ogg comment round-trip (COMMENT key)");
+    meta_tags_free(&t);
+  }
+  {
+    std::string p = copy_fixture("alb_flac.flac");
+    MetaTagChanges c = ch(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                          "engineer's note");
+    check(meta_write_tags(p.c_str(), &c) == CASCARA_TAGWRITE_OK,
+          "flac comment write OK");
+    MetaTags t = {};
+    meta_read_tags(p.c_str(), &t);
+    check(eq(t.comment, "engineer's note", "flac COMMENT"),
+          "flac comment round-trip (COMMENT key)");
+    meta_tags_free(&t);
   }
 
   // -- 2. MP3 ID3v2.3: date frame is TYER, TDRC removed ----------------------
