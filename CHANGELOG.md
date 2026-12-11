@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dialog that proposes artist/title/track parsed from filename patterns
   ("Artist - Title", "NN - Title", "NN - Artist - Title") for untagged
   tracks, per-row accept/reject, blanks-only fills, and no silent writes.
+- Cover-art management in the Edit Tags dialog (RELEASE_GOALS 0.3.0 §2):
+  the single-track view shows the embedded cover with "Set from file…"
+  (embeds a chosen JPEG/PNG verbatim as ID3v2 APIC, Vorbis
+  METADATA_BLOCK_PICTURE or a native FLAC PICTURE — no re-encode, warning
+  above 10 MB) and "Remove cover"; both write atomically through the §1
+  discipline, leave every other tag intact, refresh the now-playing tile,
+  and export the artwork over MPRIS as `mpris:artUrl` (embedded art is
+  mirrored verbatim into the user cache directory).
 
 ### Fixed
 

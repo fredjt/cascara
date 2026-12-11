@@ -104,6 +104,16 @@ static void mpris_metadata_fill(void *u, GVariantBuilder *b) {
     g_variant_builder_add(b, "{sv}", "xesam:url", g_variant_new_string(uri));
     g_free(uri);
   }
+  /* mpris:artUrl (RELEASE_GOALS 0.3.0 §2 DoD): the embedded cover mirrored
+   * verbatim into the cache dir by update_cover()/cover_cache_refresh().
+   * The property is simply absent for a track without artwork, so removing
+   * the art drops it on the next sync. */
+  char *art = art_cache_uri(t->path);
+  if (art) {
+    g_variant_builder_add(b, "{sv}", "mpris:artUrl",
+                          g_variant_new_string(art));
+    g_free(art);
+  }
 }
 
 static gboolean mpris_shuffle_get(void *u) { return ((AppWin *)u)->shuffle; }

@@ -7,6 +7,7 @@
 
 #include <gtk/gtk.h>
 #include <glib.h>
+#include <glib/gstdio.h> /* g_unlink: the MPRIS art cache's best-effort cleanup */
 #include <gio/gio.h>
 #include <gst/gst.h>
 #include "i18n.h"
@@ -333,6 +334,90 @@ void on_cover_draw(GtkDrawingArea *area, cairo_t *cr, int width,
   cairo_stroke(cr);
 }
 
+/* ---- Cover-art cache for MPRIS artUrl (RELEASE_GOALS 0.3.0 §2 DoD) --------
+ *
+ * D-Bus clients fetch mpris:artUrl as an image, so embedded artwork is
+ * mirrored verbatim into the user cache directory under a SHA-256 stem of
+ * the track path. update_cover() refreshes the current track's entry; after
+ * an in-dialog cover write, cover_cache_refresh() does the same for that
+ * file even when it is not the current track. Everything here is
+ * best-effort: a cache failure only means artUrl reports "no art" and
+ * never breaks playback or tagging. */
+
+static const char *const kArtExts[] = { "jpg", "png", "img" };
+
+static char *art_cache_file(const char *path, const char *ext) {
+  char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+  char *name = g_strdup_printf("%.32s.%s", sum, ext);
+  char *f = g_build_filename(g_get_user_cache_dir(), "cascara", "art", name,
+                             NULL);
+  g_free(name);
+  g_free(sum);
+  return f;
+}
+
+/* Store `raw` (n bytes) as the path's cache entry, or clear every entry for
+ * the path when raw is NULL. Best-effort throughout; a partially written
+ * file is removed rather than left for clients to fetch. */
+void art_cache_store(const char *path, const char *mime,
+                     const guchar *raw, gsize n) {
+  char *dir = g_build_filename(g_get_user_cache_dir(), "cascara", "art", NULL);
+  g_mkdir_with_parents(dir, 0700);
+  g_free(dir);
+  for (guint i = 0; i < G_N_ELEMENTS(kArtExts); i++) {
+    char *old = art_cache_file(path, kArtExts[i]);
+    g_unlink(old);
+    g_free(old);
+  }
+  if (!raw || n == 0) return;
+  const char *ext = "img";
+  if (mime && !g_strcmp0(mime, "image/jpeg")) ext = "jpg";
+  else if (mime && !g_strcmp0(mime, "image/png")) ext = "png";
+  char *f = art_cache_file(path, ext);
+  if (!g_file_set_contents(f, (const char *)raw, (gssize)n, NULL))
+    g_unlink(f);
+  g_free(f);
+}
+
+/* file:// URI of the path's current cache entry, or NULL when no artwork is
+ * cached. Caller frees with g_free(). */
+char *art_cache_uri(const char *path) {
+  for (guint i = 0; i < G_N_ELEMENTS(kArtExts); i++) {
+    char *f = art_cache_file(path, kArtExts[i]);
+    char *uri = NULL;
+    if (g_file_test(f, G_FILE_TEST_IS_REGULAR))
+      uri = g_filename_to_uri(f, NULL, NULL);
+    g_free(f);
+    if (uri) return uri;
+  }
+  return NULL;
+}
+
+/* Re-read a file's embedded artwork and mirror it into the cache — for the
+ * tag editor's cover writes to a file that is not the current track (whose
+ * tile update_cover() never touches). */
+void cover_cache_refresh(const char *path) {
+  char *mime = NULL, *b64 = NULL;
+  meta_read_cover(path, &mime, &b64);
+  if (b64) {
+    gsize n = 0;
+    guchar *raw = g_base64_decode(b64, &n);
+    if (raw && n > 0) art_cache_store(path, mime, raw, n);
+    g_free(raw);
+  } else {
+    art_cache_store(path, NULL, NULL, 0);
+  }
+  g_free(mime);
+  g_free(b64);
+}
+
+/* Drop the path-keyed tile cache so the next update_cover() reloads the
+ * artwork — e.g. right after a cover write to the current track. */
+void invalidate_cover(AppWin *w) {
+  g_free(w->cover_for_path);
+  w->cover_for_path = NULL;
+}
+
 void update_cover(AppWin *w) {
   const char *path = NULL;
   const char *label = NULL; /* display text for the fallback tile's letter */
@@ -353,6 +438,10 @@ void update_cover(AppWin *w) {
     if (b64) {
       gsize n = 0;
       guchar *raw = g_base64_decode(b64, &n);
+      /* Mirror the artwork into the MPRIS artUrl cache whether or not the
+       * pixbuf loader can decode it (this machine's loader set may lack
+       * JPEG/PNG); a broken b64 clears the entry. */
+      art_cache_store(path, (raw && n > 0) ? mime : NULL, raw, raw ? n : 0);
       if (raw && n > 0) {
         /* Decode through a pixbuf loader: format-agnostic (the loader set
          * installed on the system decides what is supported — JPEG/PNG on
@@ -388,6 +477,8 @@ void update_cover(AppWin *w) {
           }
         }
       }
+    } else {
+      art_cache_store(path, NULL, NULL, 0); /* no art: clear any stale cache */
     }
     g_free(mime);
     g_free(b64);

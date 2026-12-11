@@ -1717,6 +1717,13 @@ typedef struct {
   GtkWidget *entries[TAG_FIELD_COUNT];
   char *orig[TAG_FIELD_COUNT]; /* prefill text ("" in bulk mode) for diffing */
   GPtrArray *paths;            /* strdup'd targets, in selection order */
+  /* Cover-art section — single-track mode only (NULL widgets in bulk):
+   * the embedded picture, its mime · size status line, the Remove button,
+   * and the file the section acts on (RELEASE_GOALS 0.3.0 §2). */
+  GtkWidget *cover_img;
+  GtkWidget *cover_status;
+  GtkWidget *cover_remove;
+  char *cover_path;
 } TagEditor;
 
 static void tag_editor_free(gpointer p) {
@@ -1724,6 +1731,7 @@ static void tag_editor_free(gpointer p) {
   if (!ed) return;
   for (int i = 0; i < TAG_FIELD_COUNT; i++) g_free(ed->orig[i]);
   if (ed->paths) g_ptr_array_free(ed->paths, TRUE);
+  g_free(ed->cover_path);
   g_free(ed);
 }
 
@@ -1822,6 +1830,205 @@ static void track_refresh_tags(Track *t) {
   t->disc = tags.disc;
   t->rg_gain_db = tags.rg_gain_db;
   meta_tags_free(&tags);
+}
+
+/* ---- Cover art in the tag editor (RELEASE_GOALS 0.3.0 §2) -----------------
+ *
+ * Cover art is per-file, so the section appears in single-track mode only:
+ * a thumbnail of the embedded art (when this machine's pixbuf loaders can
+ * decode the format), a status line naming what is embedded, and two
+ * actions — "Set from file…" embeds a chosen JPEG/PNG verbatim through
+ * meta_write_cover() (warning above COVER_WARN_BYTES but never refusing),
+ * and "Remove cover" deletes the picture frame/key while leaving every
+ * other tag untouched. Each action writes immediately — the dialog stays
+ * open for further edits — then re-mirrors the MPRIS art cache, forces the
+ * now-playing tile to reload when the edited file is the current track, and
+ * re-renders this view. Bulk mode has no single "current cover", so it gets
+ * no section: cover-art editing is a single-track operation in 0.3.0. */
+
+#define COVER_WARN_BYTES (10 * 1024 * 1024) /* the §2 warn threshold */
+
+/* Sniff a supported cover format from magic bytes. The writer sniffs
+ * independently — this early check keeps the file chooser from
+ * base64-encoding a BMP just to be refused. */
+static gboolean cover_sniff_mime(const guchar *d, gsize n, const char **mime) {
+  static const guchar png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+  if (n >= 8 && memcmp(d, png_sig, 8) == 0) { *mime = "image/png"; return TRUE; }
+  if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) {
+    *mime = "image/jpeg";
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* (Re)load the dialog's cover view from disk. The thumbnail goes through
+ * GdkPixbufLoader like the now-playing tile does; machines without a
+ * JPEG/PNG loader (like the fixture box) fall through to a placeholder
+ * icon, and the status line always reports what is embedded, so the
+ * section stays meaningful either way. */
+static void tag_editor_show_cover(TagEditor *ed) {
+  char *mime = NULL, *b64 = NULL;
+  meta_read_cover(ed->cover_path, &mime, &b64);
+  guchar *raw = NULL;
+  gsize n = 0;
+  if (b64) raw = g_base64_decode(b64, &n);
+
+  GdkPixbuf *pb = NULL;
+  if (raw && n > 0) {
+    GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+    if (loader) {
+      gdk_pixbuf_loader_write(loader, raw, n, NULL);
+      gdk_pixbuf_loader_close(loader, NULL);
+      pb = gdk_pixbuf_loader_get_pixbuf(loader);
+      if (pb) g_object_ref(pb); /* the loader owns its pixbuf */
+      g_object_unref(loader);
+    }
+  }
+  if (pb) {
+    int pw = gdk_pixbuf_get_width(pb), ph = gdk_pixbuf_get_height(pb);
+    const int cap = 96;
+    if (pw > cap || ph > cap) {
+      double s = fmin((double)cap / pw, (double)cap / ph);
+      int tw = MAX(1, (int)(pw * s)), th = MAX(1, (int)(ph * s));
+      GdkPixbuf *scaled =
+          gdk_pixbuf_scale_simple(pb, tw, th, GDK_INTERP_BILINEAR);
+      g_object_unref(pb);
+      pb = scaled;
+    }
+    gtk_image_set_from_paintable(GTK_IMAGE(ed->cover_img),
+                                 GDK_PAINTABLE(pb));
+    g_object_unref(pb);
+  } else {
+    gtk_image_set_from_icon_name(GTK_IMAGE(ed->cover_img),
+                                 "image-x-generic-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(ed->cover_img), 96);
+  }
+
+  char *status;
+  if (raw && n > 0) {
+    char *size = g_format_size((goffset)n);
+    status = g_strdup_printf("%s · %s", mime ? mime : _("cover art"), size);
+    g_free(size);
+  } else {
+    status = g_strdup(_("No cover art"));
+  }
+  gtk_label_set_text(GTK_LABEL(ed->cover_status), status);
+  gtk_widget_set_sensitive(ed->cover_remove, raw && n > 0);
+  g_free(status);
+  g_free(raw);
+  g_free(mime);
+  g_free(b64);
+}
+
+/* The shared post-write refresh for both cover actions: re-mirror the
+ * file's art into the MPRIS cache, force the now-playing tile to reload
+ * when the edited file is the current track, and re-render this view. */
+static void cover_write_refresh(TagEditor *ed) {
+  AppWin *w = ed->w;
+  cover_cache_refresh(ed->cover_path);
+  if (w->current != G_MAXUINT && w->current < g_list_length(w->tracks)) {
+    Track *t = g_list_nth_data(w->tracks, w->current);
+    if (t && !g_strcmp0(t->path, ed->cover_path)) invalidate_cover(w);
+  }
+  update_now_playing(w); /* tile + labels + the MPRIS PropertiesChanged push */
+  tag_editor_show_cover(ed);
+}
+
+static void on_cover_chosen(GObject *obj, GAsyncResult *res, gpointer user_data) {
+  GtkWidget *dlg = GTK_WIDGET(user_data);
+  TagEditor *ed = g_object_get_data(G_OBJECT(dlg), "cascara-tagedit");
+  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(obj), res, NULL);
+  if (!ed || !file) {
+    if (file) g_object_unref(file);
+    return; /* cancelled, or the editor closed while the chooser was open */
+  }
+  /* Synchronous read, like the writers' own whole-file reads: the chooser
+   * is modal and the payload is bounded by what the user just picked. */
+  char *contents = NULL;
+  gsize n = 0;
+  GError *err = NULL;
+  if (!g_file_load_contents(file, NULL, &contents, &n, NULL, &err)) {
+    if (err) g_error_free(err);
+    g_object_unref(file);
+    show_toast(ed->w, _("Could not read the selected image"));
+    return;
+  }
+  g_object_unref(file);
+
+  const char *mime = NULL;
+  if (!cover_sniff_mime((const guchar *)contents, n, &mime)) {
+    g_free(contents);
+    show_toast(ed->w, _("Cover art must be a JPEG or PNG image"));
+    return;
+  }
+  if (n > COVER_WARN_BYTES) {
+    /* Warn but embed: the §2 bytes are embedded verbatim, and a large scan
+     * is the user's choice — players simply take longer to load it. */
+    char *size = g_format_size((goffset)n);
+    char *msg = g_strdup_printf(
+        _("Cover art is %s — large artwork can slow players"), size);
+    show_toast(ed->w, msg);
+    g_free(msg);
+    g_free(size);
+  }
+
+  char *b64 = g_base64_encode((const guchar *)contents, n);
+  MetaTagWriteResult r = meta_write_cover(ed->cover_path, b64, 0);
+  g_free(b64);
+  g_free(contents);
+  if (r == CASCARA_TAGWRITE_OK) {
+    cover_write_refresh(ed);
+    show_toast(ed->w, _("Cover art updated"));
+  } else {
+    char *detail = g_strdup(meta_write_errstr(r));
+    show_alert(ed->w, _("Cover art could not be saved"), detail);
+    g_free(detail);
+  }
+}
+
+static void on_cover_set_clicked(GtkButton *btn, gpointer dlg) {
+  (void)btn;
+  TagEditor *ed = g_object_get_data(G_OBJECT(dlg), "cascara-tagedit");
+  if (!ed || !ed->cover_path) return;
+
+  GtkFileDialog *fd = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(fd, _("Select cover image"));
+  /* JPEG/PNG filters: the chooser narrows to what meta_write_cover() can
+   * embed; anything smuggled past it is sniffed again in the callback. */
+  GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  GtkFileFilter *fj = gtk_file_filter_new();
+  gtk_file_filter_set_name(fj, _("JPEG image"));
+  gtk_file_filter_add_mime_type(fj, "image/jpeg");
+  gtk_file_filter_add_pattern(fj, "*.jpg");
+  gtk_file_filter_add_pattern(fj, "*.jpeg");
+  g_list_store_append(filters, G_OBJECT(fj));
+  g_object_unref(fj);
+  GtkFileFilter *fp = gtk_file_filter_new();
+  gtk_file_filter_set_name(fp, _("PNG image"));
+  gtk_file_filter_add_mime_type(fp, "image/png");
+  gtk_file_filter_add_pattern(fp, "*.png");
+  g_list_store_append(filters, G_OBJECT(fp));
+  g_object_unref(fp);
+  gtk_file_dialog_set_filters(fd, G_LIST_MODEL(filters));
+  g_object_unref(filters);
+  gtk_file_dialog_open(fd, GTK_WINDOW(ed->w->window), NULL,
+                       on_cover_chosen, dlg);
+  g_object_unref(fd);
+}
+
+static void on_cover_remove_clicked(GtkButton *btn, gpointer dlg) {
+  (void)btn;
+  TagEditor *ed = g_object_get_data(G_OBJECT(dlg), "cascara-tagedit");
+  if (!ed || !ed->cover_path) return;
+  MetaTagWriteResult r = meta_write_cover(ed->cover_path, NULL, 1);
+  if (r == CASCARA_TAGWRITE_OK) {
+    cover_write_refresh(ed);
+    show_toast(ed->w, _("Cover art removed"));
+  } else {
+    char *detail = g_strdup(meta_write_errstr(r));
+    show_alert(ed->w, _("Cover art could not be removed"), detail);
+    g_free(detail);
+  }
 }
 
 static gboolean on_tag_editor_key(GtkEventControllerKey *ctl, guint keyval,
@@ -2059,6 +2266,37 @@ void prompt_tag_editor(AppWin *w) {
    * its trimmed entry differs from it. */
   for (int i = 0; i < TAG_FIELD_COUNT; i++)
     ed->orig[i] = g_strdup(gtk_editable_get_text(GTK_EDITABLE(ed->entries[i])));
+
+  /* Cover-art section (single-track only — set/remove act on one file's
+   * embedded picture, and bulk mode has no single "current cover" to show;
+   * RELEASE_GOALS 0.3.0 §2). */
+  if (!bulk) {
+    ed->cover_path = g_strdup(paths->pdata[0]);
+    GtkWidget *cover_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_margin_top(cover_box, 4);
+    ed->cover_img = gtk_image_new();
+    gtk_image_set_pixel_size(GTK_IMAGE(ed->cover_img), 96);
+    gtk_widget_set_valign(ed->cover_img, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(cover_box), ed->cover_img);
+    GtkWidget *side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_valign(side, GTK_ALIGN_CENTER);
+    ed->cover_status = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(ed->cover_status), 0.0);
+    gtk_box_append(GTK_BOX(side), ed->cover_status);
+    GtkWidget *cbtns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *set_btn = gtk_button_new_with_label(_("Set from file…"));
+    g_signal_connect(set_btn, "clicked",
+                     G_CALLBACK(on_cover_set_clicked), dlg);
+    ed->cover_remove = gtk_button_new_with_label(_("Remove cover"));
+    g_signal_connect(ed->cover_remove, "clicked",
+                     G_CALLBACK(on_cover_remove_clicked), dlg);
+    gtk_box_append(GTK_BOX(cbtns), set_btn);
+    gtk_box_append(GTK_BOX(cbtns), ed->cover_remove);
+    gtk_box_append(GTK_BOX(side), cbtns);
+    gtk_box_append(GTK_BOX(cover_box), side);
+    gtk_box_append(GTK_BOX(box), cover_box);
+    tag_editor_show_cover(ed); /* the disk is the source of truth */
+  }
 
   GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign(btns, GTK_ALIGN_END);

@@ -2,8 +2,9 @@
 //
 // The reader (metadata.cpp) stays untouched: this module is self-contained
 // (its own tiny integer/UTF helpers) so the proven parse path cannot regress.
-// It implements the C ABI declared in meta_c.h: one entry point,
-// meta_write_tags(), covering the three containers Cascara reads:
+// It implements the C ABI declared in meta_c.h: meta_write_tags() (text
+// fields) and meta_write_cover() (artwork set/remove, §2 of the 0.3.0
+// goals), covering the three containers Cascara reads:
 //
 //   MP3   ID3v2.3 / ID3v2.4 — frames are rewritten in place inside the tag
 //         region; unknown frames (RVA2, TXXX, APIC, CHAP, PRIV, ...) are
@@ -413,6 +414,208 @@ bool write_file_atomic(const std::string& path, const Bytes& data, std::string* 
 }
 
 // ---------------------------------------------------------------------------
+// Cover art (RELEASE_GOALS 0.3.0 §2 "Cover-art management")
+//
+// meta_write_cover() embeds or removes the artwork of one file through the
+// same containers meta_write_tags() handles: ID3v2 APIC frames, the Vorbis
+// METADATA_BLOCK_PICTURE comment (base64 of the FLAC picture structure) and
+// the native FLAC PICTURE block. The image bytes are embedded as-is — no
+// re-encode, no downscale — but the FLAC picture structure needs width,
+// height and depth, so both formats are sniffed from their magic bytes and
+// their dimensions parsed from the image headers (PNG IHDR / JPEG SOF).
+// Anything else is refused rather than embedded with fabricated numbers.
+// ---------------------------------------------------------------------------
+
+enum CoverMode { COVER_NONE = 0, COVER_SET = 1, COVER_REMOVE = 2 };
+
+struct CoverOp {
+  int mode = COVER_NONE;
+  std::string mime;      // sniffed: image/jpeg | image/png
+  Bytes data;            // raw image bytes, embedded verbatim
+  int width = 0, height = 0, depth = 24; // for the FLAC picture structure
+};
+
+// Standard base64 (RFC 4648), decode and encode. The decode rejects any
+// byte outside the alphabet (padding only at the end) — input that is not
+// base64 is a caller bug and maps to ERR_IMAGE, never to garbage.
+std::string base64_encode(const Bytes& in) {
+  static const char T[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  size_t i = 0;
+  while (i + 2 < in.size()) {
+    uint32_t v = (in[i] << 16) | (in[i + 1] << 8) | in[i + 2];
+    out += {T[(v >> 18) & 63], T[(v >> 12) & 63], T[(v >> 6) & 63], T[v & 63]};
+    i += 3;
+  }
+  size_t rem = in.size() - i;
+  if (rem == 1) {
+    uint32_t v = in[i] << 16;
+    out += {T[(v >> 18) & 63], T[(v >> 12) & 63], '=', '='};
+  } else if (rem == 2) {
+    uint32_t v = (in[i] << 16) | (in[i + 1] << 8);
+    out += {T[(v >> 18) & 63], T[(v >> 12) & 63], T[(v >> 6) & 63], '='};
+  }
+  return out;
+}
+
+bool base64_decode(const std::string& in, Bytes* out) {
+  auto val = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  out->clear();
+  uint32_t acc = 0;
+  int nbits = 0;
+  size_t i = 0;
+  for (; i < in.size(); ++i) {
+    if (in[i] == '=') break;
+    int v = val(in[i]);
+    if (v < 0) return false;
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    nbits += 6;
+    if (nbits >= 8) {
+      nbits -= 8;
+      out->push_back(static_cast<uint8_t>((acc >> nbits) & 0xFF));
+    }
+  }
+  // Padding: only '=' may follow the last data character.
+  for (; i < in.size(); ++i)
+    if (in[i] != '=') return false;
+  // Strict RFC 4648: the encoded length is always a multiple of 4 (the UI
+  // encodes with g_base64_encode, which pads); empty or padding-only input
+  // decodes to nothing and is rejected — there is no image to embed.
+  if ((in.size() % 4) != 0 || out->empty()) return false;
+  return true;
+}
+
+// Sniff + dimension-parse a JPEG or PNG. PNG: IHDR carries width/height
+// (BE), bit depth and color type; the FLAC depth is bits per pixel
+// (bit depth x channels). JPEG: scan the segment list for the first SOFn
+// marker (SOF0..SOF15 except the line-art/DNL/DAC-adjacent ones); a
+// truncated file with no SOF before the scan data is refused — a picture
+// with fabricated dimensions would be spec-invalid.
+bool sniff_image(const Bytes& raw, CoverOp* cv) {
+  static const uint8_t kPNG[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  if (raw.size() >= 33 && !memcmp(raw.data(), kPNG, 8) &&
+      !memcmp(raw.data() + 12, "IHDR", 4)) {
+    long long w = be_int(raw, 16, 4);
+    long long h = be_int(raw, 20, 4);
+    if (w <= 0 || w > 65535 || h <= 0 || h > 65535) return false;
+    uint8_t bit_depth = raw[24];
+    uint8_t ctype = raw[25];
+    int channels;
+    switch (ctype) {
+      case 0: case 3: channels = 1; break; // grayscale / palette
+      case 2: channels = 3; break;         // truecolor
+      case 4: channels = 2; break;         // grayscale + alpha
+      case 6: channels = 4; break;         // truecolor + alpha
+      default: return false;
+    }
+    if (bit_depth == 0 || bit_depth > 16) return false;
+    cv->width = static_cast<int>(w);
+    cv->height = static_cast<int>(h);
+    cv->depth = static_cast<int>(bit_depth) * channels;
+    cv->mime = "image/png";
+    cv->data = raw;
+    return true;
+  }
+  if (raw.size() >= 4 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF) {
+    size_t i = 2;
+    while (i + 4 <= raw.size()) {
+      if (raw[i] != 0xFF) return false; // lost marker sync
+      uint8_t m = raw[i + 1];
+      if (m == 0xFF) { ++i; continue; } // fill bytes before a marker
+      // Standalone markers (no payload): RSTn, TEM, SOI, EOUI, XMP-free.
+      if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) { ++i; continue; }
+      long long len = be_int(raw, i + 2, 2);
+      if (len < 2 || i + 2 + static_cast<size_t>(len) > raw.size())
+        return false; // truncated segment
+      if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+        // SOF: precision(1) height(2 BE) width(2 BE) components(1) ...
+        if (i + 10 > raw.size()) return false;
+        long long h = be_int(raw, i + 5, 2);
+        long long w = be_int(raw, i + 7, 2);
+        long long prec = raw[i + 4];
+        if (w <= 0 || h <= 0 || prec <= 0 || prec > 16) return false;
+        int ncomp = raw[i + 9];
+        if (ncomp < 1 || ncomp > 4) ncomp = 3; // color is the sane default
+        cv->width = static_cast<int>(w);
+        cv->height = static_cast<int>(h);
+        cv->depth = static_cast<int>(prec) * ncomp;
+        cv->mime = "image/jpeg";
+        cv->data = raw;
+        return true;
+      }
+      if (m == 0xDA) return false; // start of scan: no SOF seen
+      i += 2 + static_cast<size_t>(len);
+    }
+  }
+  return false;
+}
+
+// ID3v2 APIC body: text encoding $00 (ISO-8559-1) — the MIME type is
+// Latin-1 by spec in every version — then the NUL-terminated MIME, the
+// picture type (3 = front cover), an empty NUL-terminated description and
+// the image bytes. This is the layout every major tagger writes and the
+// one parse_apic() in the reader decodes.
+Bytes apic_body(const CoverOp& cv) {
+  Bytes b;
+  b.push_back(0x00);
+  b.insert(b.end(), cv.mime.begin(), cv.mime.end());
+  b.push_back(0x00);
+  b.push_back(0x03); // front cover
+  b.push_back(0x00); // empty description
+  b.insert(b.end(), cv.data.begin(), cv.data.end());
+  return b;
+}
+
+// The FLAC picture structure, shared by the Vorbis METADATA_BLOCK_PICTURE
+// comment (base64-encoded) and the native FLAC PICTURE block. All integers
+// are big-endian; the layout matches parse_flac_picture() in the reader and
+// the FLAC/mutagen convention:
+//   type(4) | mime-len(4) mime | desc-len(4) desc |
+//   width(4) height(4) depth(4) colors(4) | picture-len(4) picture
+Bytes flac_picture_struct(const CoverOp& cv) {
+  Bytes b;
+  put_be(b, 3, 4); // picture type: front cover
+  put_be(b, static_cast<long long>(cv.mime.size()), 4);
+  b.insert(b.end(), cv.mime.begin(), cv.mime.end());
+  put_be(b, 0, 4); // empty description
+  put_be(b, cv.width, 4);
+  put_be(b, cv.height, 4);
+  put_be(b, cv.depth, 4);
+  put_be(b, 0, 4); // colors used: not an indexed image
+  put_be(b, static_cast<long long>(cv.data.size()), 4);
+  b.insert(b.end(), cv.data.begin(), cv.data.end());
+  return b;
+}
+
+// Vorbis comment: the artwork lives in METADATA_BLOCK_PICTURE (Xiph writes
+// UPPER_CASE; the reader matches case-insensitively, and so does this — a
+// set replaces every casing variant, a remove drops them all).
+void apply_cover_vorbis(VComment* vc, const CoverOp* cover) {
+  if (!cover || cover->mode == COVER_NONE) return;
+  vc->entries.erase(
+      std::remove_if(vc->entries.begin(), vc->entries.end(),
+                     [](const std::string& e) {
+                       auto eq = e.find('=');
+                       if (eq == std::string::npos) return false; // keyless: keep
+                       return lower_ascii(e.substr(0, eq)) ==
+                              "metadata_block_picture";
+                     }),
+      vc->entries.end());
+  if (cover->mode == COVER_SET)
+    vc->entries.emplace_back(
+        std::string("METADATA_BLOCK_PICTURE=") +
+        base64_encode(flac_picture_struct(*cover)));
+}
+
+// ---------------------------------------------------------------------------
 // ID3v2 (MP3)
 // ---------------------------------------------------------------------------
 
@@ -506,7 +709,10 @@ void put_id3_frame(Bytes& out, const std::string& id, uint8_t f1, uint8_t f2,
 }
 
 // Returns OK / REFUSED / CORRUPT; fills `out` with the complete new file.
-int write_id3(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
+// `cover` NULL leaves APIC frames unmanaged (preserved verbatim, as before
+// cover-art support); a SET/REMOVE op replaces or drops them instead.
+int write_id3(const Bytes& in, const MetaTagChanges* ch,
+              const CoverOp* cover, Bytes* out) {
   if (in.size() < 10) return CASCARA_TAGWRITE_ERR_CORRUPT;
   bool have_tag = in[0] == 'I' && in[1] == 'D' && in[2] == '3';
 
@@ -576,8 +782,17 @@ int write_id3(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
   const int append_order[] = {F_TITLE, F_ARTIST, F_ALBUM, F_ALBUMARTIST,
                               F_TRACK, F_DISC, F_GENRE, F_DATE, F_COMMENT};
 
+  // Cover op: every APIC frame is dropped (a set re-inserts one canonical
+  // frame at the first dropped position; a remove simply leaves none).
+  bool cover_active = cover != NULL && cover->mode != COVER_NONE;
+  int apic_result_pos = -1;
+
   for (size_t i = 0; i < frames.size(); ++i) {
     const Id3Frame& fr = frames[i];
+    if (cover_active && fr.id == "APIC") {
+      if (apic_result_pos < 0) apic_result_pos = static_cast<int>(result.size());
+      continue;
+    }
     int f = id3_field_of(fr.id);
     if (f < 0) { result.push_back(fr); continue; } // unknown: verbatim
     const char* val = field_value(ch, f);
@@ -600,6 +815,19 @@ int write_id3(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
     nf.f2 = 0;
     nf.body = id3_new_body(f, ver, val);
     result.push_back(std::move(nf));
+  }
+  // The new APIC goes where the first dropped one stood — or, for a file
+  // that had none, after every text frame (the canonical order).
+  if (cover_active && cover->mode == COVER_SET) {
+    Id3Frame nf;
+    nf.id = "APIC";
+    nf.f1 = 0;
+    nf.f2 = 0;
+    nf.body = apic_body(*cover);
+    size_t at = (apic_result_pos >= 0)
+                    ? static_cast<size_t>(apic_result_pos)
+                    : result.size();
+    result.insert(result.begin() + at, std::move(nf));
   }
 
   // ---- Serialize -----------------------------------------------------------
@@ -835,7 +1063,8 @@ Bytes repack_ogg(const std::vector<OggPacket>& packets, uint32_t serial,
   return out;
 }
 
-int write_ogg(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
+int write_ogg(const Bytes& in, const MetaTagChanges* ch,
+              const CoverOp* cover, Bytes* out) {
   if (in.size() < 27 || memcmp(in.data(), "OggS", 4) != 0)
     return CASCARA_TAGWRITE_ERR_CORRUPT;
   std::vector<OggPacket> pkts;
@@ -860,6 +1089,7 @@ int write_ogg(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
                       pkts[ci].data.size() - magic, &vc))
     return CASCARA_TAGWRITE_ERR_CORRUPT;
   apply_vorbis_changes(&vc, ch);
+  apply_cover_vorbis(&vc, cover);
   Bytes body = serialize_vcomment(vc);
 
   Bytes newpkt;
@@ -917,7 +1147,8 @@ struct FlacBlock {
   size_t body_len;
 };
 
-int write_flac(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
+int write_flac(const Bytes& in, const MetaTagChanges* ch,
+               const CoverOp* cover, Bytes* out) {
   if (in.size() < 8 || memcmp(in.data(), "fLaC", 4) != 0)
     return CASCARA_TAGWRITE_ERR_CORRUPT;
 
@@ -945,19 +1176,26 @@ int write_flac(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
   // insert a canonical one after the first block (STREAMINFO) when absent.
   // Every other block — PICTURE, SEEKTABLE (sample-number based, so byte
   // shifts cannot stale it), CUESHEET, ... — is copied verbatim.
+  //
+  // A cover-only edit (meta_write_cover passes all-NULL changes) leaves the
+  // comment block — present or absent — exactly as it is; the ensure-a-
+  // comment-block behavior belongs to text edits.
   int ci = -1;
   for (size_t i = 0; i < blocks.size(); ++i)
     if (blocks[i].type == 4) { ci = static_cast<int>(i); break; }
 
+  bool cover_active = cover != NULL && cover->mode != COVER_NONE;
+  bool comment_verbatim = cover_active && !any_change_requested(ch);
+
   Bytes new_body;
-  if (ci >= 0) {
+  if (ci >= 0 && !comment_verbatim) {
     VComment vc;
     if (!parse_vcomment(in.data() + blocks[ci].body_off,
                         blocks[ci].body_len, &vc))
       return CASCARA_TAGWRITE_ERR_CORRUPT;
     apply_vorbis_changes(&vc, ch);
     new_body = serialize_vcomment(vc);
-  } else {
+  } else if (ci < 0 && !comment_verbatim) {
     VComment vc;
     vc.vendor = "cascara";
     apply_vorbis_changes(&vc, ch);
@@ -970,21 +1208,52 @@ int write_flac(const Bytes& in, const MetaTagChanges* ch, Bytes* out) {
   std::vector<OutBlock> out_blocks;
   size_t insert_at = (ci >= 0) ? static_cast<size_t>(ci)
                                : std::min<size_t>(1, blocks.size());
+
+  // PICTURE blocks (type 6): a cover op replaces the whole set — the new
+  // block takes the first old one's position, or is appended when the file
+  // carried no picture at all.
+  int first_pic = -1;
+  if (cover_active)
+    for (size_t i = 0; i < blocks.size(); ++i)
+      if (blocks[i].type == 6) { first_pic = static_cast<int>(i); break; }
+  bool pic_placed = false;
+
+  auto verbatim = [&](size_t i) {
+    OutBlock b;
+    b.type = blocks[i].type;
+    b.body.assign(in.begin() + blocks[i].body_off,
+                  in.begin() + blocks[i].body_off + blocks[i].body_len);
+    out_blocks.push_back(std::move(b));
+  };
+
   for (size_t i = 0; i < blocks.size(); ++i) {
-    if (ci < 0 && i == insert_at)
+    if (ci < 0 && !comment_verbatim && i == insert_at)
       out_blocks.push_back(OutBlock{4, new_body});
     if (static_cast<int>(i) == ci) {
-      out_blocks.push_back(OutBlock{4, new_body});
+      if (comment_verbatim) verbatim(i);
+      else out_blocks.push_back(OutBlock{4, new_body});
+    } else if (cover_active && blocks[i].type == 6) {
+      if (!pic_placed && first_pic == static_cast<int>(i) &&
+          cover->mode == COVER_SET) {
+        Bytes pic = flac_picture_struct(*cover);
+        if (pic.size() > 0xFFFFFF)
+          return CASCARA_TAGWRITE_ERR_REFUSED; // 24-bit block length limit
+        out_blocks.push_back(OutBlock{6, std::move(pic)});
+        pic_placed = true;
+      }
+      // else: dropped (a remove, or a duplicate picture under a set)
     } else {
-      OutBlock b;
-      b.type = blocks[i].type;
-      b.body.assign(in.begin() + blocks[i].body_off,
-                    in.begin() + blocks[i].body_off + blocks[i].body_len);
-      out_blocks.push_back(std::move(b));
+      verbatim(i);
     }
   }
-  if (ci < 0 && insert_at >= blocks.size())
+  if (ci < 0 && !comment_verbatim && insert_at >= blocks.size())
     out_blocks.push_back(OutBlock{4, new_body});
+  if (cover_active && cover->mode == COVER_SET && !pic_placed) {
+    Bytes pic = flac_picture_struct(*cover);
+    if (pic.size() > 0xFFFFFF)
+      return CASCARA_TAGWRITE_ERR_REFUSED; // 24-bit block length limit
+    out_blocks.push_back(OutBlock{6, std::move(pic)});
+  }
 
   Bytes result;
   result.insert(result.end(), {'f', 'L', 'a', 'C'});
@@ -1017,21 +1286,65 @@ MetaTagWriteResult meta_write_tags(const char* path, const MetaTagChanges* chang
   Bytes out;
   int rc;
   if (in.size() >= 3 && in[0] == 'I' && in[1] == 'D' && in[2] == '3')
-    rc = write_id3(in, changes, &out);
+    rc = write_id3(in, changes, NULL, &out);
   else if (in.size() >= 4 && memcmp(in.data(), "OggS", 4) == 0)
-    rc = write_ogg(in, changes, &out);
+    rc = write_ogg(in, changes, NULL, &out);
   else if (in.size() >= 4 && memcmp(in.data(), "fLaC", 4) == 0)
-    rc = write_flac(in, changes, &out);
+    rc = write_flac(in, changes, NULL, &out);
   else if (in.size() >= 4 && memcmp(in.data(), "RIFF", 4) == 0)
     rc = CASCARA_TAGWRITE_ERR_UNSUPPORTED; // WAV: not a write target
   else if (looks_like_mp3(in))
     // Untagged MP3 (audio from offset 0): synthesize a fresh v2.3 tag.
-    rc = write_id3(in, changes, &out);
+    rc = write_id3(in, changes, NULL, &out);
   else
     rc = CASCARA_TAGWRITE_ERR_UNSUPPORTED;
   if (rc != CASCARA_TAGWRITE_OK) return static_cast<MetaTagWriteResult>(rc);
 
   // Nothing actually changed (e.g. cleared a field that was absent): leave
+  // the file — and its mtime — alone.
+  if (out == in) return CASCARA_TAGWRITE_OK;
+
+  std::string err;
+  if (!write_file_atomic(path, out, &err)) return CASCARA_TAGWRITE_ERR_IO;
+  return CASCARA_TAGWRITE_OK;
+}
+
+MetaTagWriteResult meta_write_cover(const char* path, const char* data_b64,
+                                    int remove) {
+  if (path == NULL || *path == '\0') return CASCARA_TAGWRITE_ERR_READ;
+
+  CoverOp cv;
+  cv.mode = remove ? COVER_REMOVE : COVER_SET;
+  if (!remove) {
+    if (data_b64 == NULL) return CASCARA_TAGWRITE_ERR_IMAGE;
+    Bytes raw;
+    if (!base64_decode(data_b64, &raw) || raw.empty())
+      return CASCARA_TAGWRITE_ERR_IMAGE; // not base64 of image bytes
+    if (!sniff_image(raw, &cv))
+      return CASCARA_TAGWRITE_ERR_IMAGE; // not an intact JPEG/PNG
+  }
+
+  Bytes in;
+  if (!read_file_full(path, &in)) return CASCARA_TAGWRITE_ERR_READ;
+
+  Bytes out;
+  int rc;
+  if (in.size() >= 3 && in[0] == 'I' && in[1] == 'D' && in[2] == '3')
+    rc = write_id3(in, NULL, &cv, &out);
+  else if (in.size() >= 4 && memcmp(in.data(), "OggS", 4) == 0)
+    rc = write_ogg(in, NULL, &cv, &out);
+  else if (in.size() >= 4 && memcmp(in.data(), "fLaC", 4) == 0)
+    rc = write_flac(in, NULL, &cv, &out);
+  else if (in.size() >= 4 && memcmp(in.data(), "RIFF", 4) == 0)
+    rc = CASCARA_TAGWRITE_ERR_UNSUPPORTED; // WAV: not a write target
+  else if (looks_like_mp3(in))
+    // Untagged MP3: synthesize a fresh v2.3 tag carrying just the APIC.
+    rc = write_id3(in, NULL, &cv, &out);
+  else
+    rc = CASCARA_TAGWRITE_ERR_UNSUPPORTED;
+  if (rc != CASCARA_TAGWRITE_OK) return static_cast<MetaTagWriteResult>(rc);
+
+  // Removing artwork from a file that carries none changes nothing: leave
   // the file — and its mtime — alone.
   if (out == in) return CASCARA_TAGWRITE_OK;
 
@@ -1054,6 +1367,8 @@ const char* meta_write_errstr(MetaTagWriteResult result) {
       return "the file cannot be safely rewritten (exotic or unsupported tag features); nothing was written";
     case CASCARA_TAGWRITE_ERR_IO:
       return "could not write the file (permissions, disk or rename failure); the original is untouched";
+    case CASCARA_TAGWRITE_ERR_IMAGE:
+      return "the cover image could not be embedded (only intact JPEG or PNG files, with readable dimensions); nothing was written";
     default:
       return "unknown tag-write error";
   }

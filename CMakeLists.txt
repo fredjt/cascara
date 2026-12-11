@@ -198,6 +198,20 @@ add_test(NAME metadata_tagwrite
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_tagwrite)
 
+# Cover-art write (RELEASE_GOALS 0.3.0 §2 "Cover-art management"):
+# meta_write_cover() set/remove on fixture copies — verbatim byte
+# round-trips per format (ID3v2.3/.4, Vorbis, Opus, FLAC), picture-set
+# replacement, text-tag and unknown-frame preservation, the as-is
+# set->remove->set DoD round-trip, refusals of non-JPEG/PNG input, and the
+# atomic-write failure paths (read-only directory, no temp litter).
+add_executable(test_coverwrite testaudio/test_coverwrite.cpp src/metadata.cpp
+                src/tagwrite.cpp)
+target_include_directories(test_coverwrite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_coverwrite PRIVATE PkgConfig::GLIB2)
+add_test(NAME cover_write
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_coverwrite)
+
 # Filename guessing (RELEASE_GOALS 0.3.0 §2 "Filename guessing
 # (review-first)"): the pure pattern parser and the blanks-only rule over
 # nameguess.c, plus the approve path's round-trip through the §1 writers on

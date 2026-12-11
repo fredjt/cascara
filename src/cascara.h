@@ -395,6 +395,9 @@ void playlists_store(GKeyFile *kf);
 void player_watch_bus(gpointer w, Player *p);
 int pick_next(AppWin *w);
 void update_now_playing(AppWin *w);
+void invalidate_cover(AppWin *w);           /* force the tile to reload next update */
+void cover_cache_refresh(const char *path); /* re-mirror a file's art for MPRIS */
+char *art_cache_uri(const char *path);      /* cached art's file:// URI, or NULL */
 gboolean reorder_draggable(AppWin *w);
 void reorder_flag_trace(AppWin *w, const char *where);
 void attach_drag_source(GtkWidget *row, AppWin *w, const char *path);

@@ -75,7 +75,8 @@ typedef enum {
   CASCARA_TAGWRITE_ERR_READ = 2,        /* file could not be opened/read */
   CASCARA_TAGWRITE_ERR_CORRUPT = 3,     /* tag structure could not be parsed */
   CASCARA_TAGWRITE_ERR_REFUSED = 4,     /* parsed, but not safe to rewrite */
-  CASCARA_TAGWRITE_ERR_IO = 5           /* temp/rename/permission failure */
+  CASCARA_TAGWRITE_ERR_IO = 5,          /* temp/rename/permission failure */
+  CASCARA_TAGWRITE_ERR_IMAGE = 6        /* cover art: not an intact JPEG/PNG */
 } MetaTagWriteResult;
 
 /* Returns CASCARA_TAGWRITE_OK on success (including the no-op case of no
@@ -83,6 +84,24 @@ typedef enum {
  * call; meta_write_errstr() gives a log-ready English description. */
 MetaTagWriteResult meta_write_tags(const char *path,
                                    const MetaTagChanges *changes);
+
+/* Cover-art management (RELEASE_GOALS 0.3.0 §2 "Cover-art management").
+ *
+ * `data_b64` is base64 of the raw, unmodified image bytes — the format is
+ * sniffed from the data itself and must be PNG or JPEG, with parseable
+ * dimensions (the FLAC picture structure carries width/height/depth); the
+ * bytes are embedded as-is, never re-encoded or downscaled. `remove` = 1
+ * deletes the embedded artwork instead (ID3v2 APIC frames, the Vorbis
+ * METADATA_BLOCK_PICTURE keys, FLAC PICTURE blocks) and ignores
+ * `data_b64`, which may be NULL. Text tags are never touched by either
+ * operation — everything else in the file survives byte-for-byte, exactly
+ * like meta_write_tags() — and the write is atomic through the same
+ * fsynced-temp + rename path, so every failure leaves the original
+ * untouched. Removing artwork from a file that carries none is a no-op
+ * success that does not touch the file. */
+MetaTagWriteResult meta_write_cover(const char *path,
+                                    const char *data_b64, int remove);
+
 const char *meta_write_errstr(MetaTagWriteResult result);
 
 #ifdef __cplusplus
