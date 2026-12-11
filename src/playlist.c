@@ -23,6 +23,9 @@
 /* The metadata reader lives in C++ (metadata.cpp); meta_c.h is the shared C
  * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
 #include "meta_c.h"
+/* Filename guessing (RELEASE_GOALS 0.3.0 §2): the pure pattern parser the
+ * "Guess tags…" dialog reviews its suggestions with. */
+#include "nameguess.h"
 #include "m3u.h"
 #include "favorites.h"
 #include "mpris.h"
@@ -636,6 +639,7 @@ void rebuild_playlist_rows(AppWin *w) {
   update_search_count(w); /* keep the N-of-M label in step with the rows */
   update_now_playing(w); /* re-mark the current track: the rows are new widgets */
   update_tagedit_button(w); /* the selection moved with the rebuild too */
+  update_guess_button(w);
 }
 
 void refresh_playlist_marks(AppWin *w) {
@@ -2079,6 +2083,331 @@ void prompt_tag_editor(AppWin *w) {
 
   gtk_window_present(GTK_WINDOW(dlg));
   gtk_widget_grab_focus(ed->entries[TAG_TITLE]);
+}
+
+/* ---- Filename guessing (RELEASE_GOALS 0.3.0 §2) --------------------------
+ *
+ * prompt_filename_guess() collects the suggestion rows before the dialog
+ * exists — pure nameguess parsing over each target's basename, the writers'
+ * format gate, and a fresh read of each file's tags for the blanks-only
+ * rule — so the dialog only opens when there is something to review, and
+ * "Apply selected" is the single point where bytes change: one
+ * meta_write_tags() per approved row, exactly like the tag editor's save.
+ * Cancel, and every unchecked row, leave their files byte-identical. */
+
+typedef struct {
+  char *path;       /* owned; the file's stable identity */
+  NameGuess guess;  /* owned strings; the suggestion, blanks only */
+  GtkWidget *check; /* GtkCheckButton: checked = apply this row */
+} GuessRow;
+
+static void guess_row_free(gpointer p) {
+  GuessRow *r = p;
+  nameguess_free(&r->guess);
+  g_free(r->path);
+  g_free(r);
+}
+
+typedef struct {
+  AppWin *w;
+  GPtrArray *rows; /* GuessRow*, in target order */
+} GuessDialog;
+
+static void guess_dialog_free(gpointer p) {
+  GuessDialog *gd = p;
+  if (!gd)
+    return;
+  if (gd->rows)
+    g_ptr_array_free(gd->rows, TRUE); /* frees each GuessRow */
+  g_free(gd);
+}
+
+/* The files the guesser looks at: the selected rows' tracks, or — with
+ * nothing selected — the whole playlist (§2: "for untagged tracks (or the
+ * selection)"). Album-grouping headers contribute nothing. */
+static GPtrArray *guess_target_paths(AppWin *w) {
+  GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+  GList *sel = gtk_list_box_get_selected_rows(GTK_LIST_BOX(w->playlist_box));
+  guint ntracks = g_list_length(w->tracks);
+  if (sel) {
+    for (GList *l = sel; l; l = l->next) {
+      RowRef *r = row_ref(GTK_WIDGET(l->data));
+      if (!r || r->header || r->track >= ntracks)
+        continue;
+      Track *t = g_list_nth_data(w->tracks, r->track);
+      if (t)
+        g_ptr_array_add(paths, g_strdup(t->path));
+    }
+    g_list_free(sel); /* the rows themselves are owned by the list box */
+  } else {
+    for (GList *l = w->tracks; l; l = l->next)
+      g_ptr_array_add(paths, g_strdup(((Track *)l->data)->path));
+  }
+  return paths;
+}
+
+/* The reviewable rows of a target set: writable formats only (the same gate
+ * the editor's button uses), each with a non-empty blanks-only suggestion.
+ * Fully tagged files and pattern misses contribute nothing — §2 DoD: "a
+ * folder of fixtures produces correct suggestions" and "already-tagged
+ * files are never proposed an overwrite of non-empty fields". */
+static GPtrArray *collect_guess_rows(GPtrArray *paths) {
+  GPtrArray *rows = g_ptr_array_new_with_free_func(guess_row_free);
+  for (guint i = 0; i < paths->len; i++) {
+    const char *path = paths->pdata[i];
+    if (!path_tag_writable(path))
+      continue;
+    MetaTags have;
+    meta_read_tags(path, &have);
+    NameGuess g;
+    gboolean ok = nameguess_suggest(path, &have, &g);
+    meta_tags_free(&have);
+    if (!ok)
+      continue;
+    GuessRow *r = g_new0(GuessRow, 1);
+    r->path = g_strdup(path);
+    r->guess = g;
+    g_ptr_array_add(rows, r);
+  }
+  return rows;
+}
+
+/* One review row: the check box on the left, the suggestion in bold over
+ * the dim filename. Parts the pattern did not yield simply do not appear
+ * ("05 - Teardrop" suggests a track and a title, no artist). */
+static GtkWidget *make_guess_row(GuessRow *r) {
+  char *base = g_path_get_basename(r->path);
+  GString *sum = g_string_new(NULL);
+  if (r->guess.artist && r->guess.title)
+    g_string_append_printf(sum, "%s \342\200\224 %s", /* — */
+                           r->guess.artist, r->guess.title);
+  else if (r->guess.title)
+    g_string_append(sum, r->guess.title);
+  else if (r->guess.artist)
+    g_string_append(sum, r->guess.artist);
+  if (r->guess.track > 0)
+    g_string_append_printf(sum, " \302\267 Track %d", r->guess.track); /* · */
+
+  GtkWidget *check = gtk_check_button_new();
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(check), TRUE);
+  r->check = check;
+
+  GtkWidget *text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+  GtkWidget *sum_label = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(sum_label),
+                       g_markup_printf_escaped("<b>%s</b>", sum->str));
+  gtk_label_set_xalign(GTK_LABEL(sum_label), 0.0);
+  gtk_label_set_wrap(GTK_LABEL(sum_label), TRUE);
+  GtkWidget *file_label = gtk_label_new(base);
+  gtk_widget_add_css_class(file_label, "dim-label");
+  gtk_label_set_xalign(GTK_LABEL(file_label), 0.0);
+  gtk_label_set_wrap(GTK_LABEL(file_label), TRUE);
+  gtk_box_append(GTK_BOX(text), sum_label);
+  gtk_box_append(GTK_BOX(text), file_label);
+  g_string_free(sum, TRUE);
+  g_free(base);
+
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_widget_set_margin_top(row, 4);
+  gtk_widget_set_margin_bottom(row, 4);
+  gtk_box_append(GTK_BOX(row), check);
+  gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(row), text);
+  return row;
+}
+
+static void on_guess_apply(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  GtkWidget *dlg = user_data;
+  GuessDialog *gd = g_object_get_data(G_OBJECT(dlg), "cascara-guess");
+  if (!gd)
+    return;
+  AppWin *w = gd->w;
+
+  guint applied = 0, done = 0, failed = 0;
+  GString *errs = g_string_new(NULL);
+  for (guint i = 0; i < gd->rows->len; i++) {
+    GuessRow *r = gd->rows->pdata[i];
+    if (!gtk_check_button_get_active(GTK_CHECK_BUTTON(r->check)))
+      continue; /* rejected row: its file stays byte-identical */
+    applied++;
+    MetaTagChanges ch = {};
+    ch.title = r->guess.title;
+    ch.artist = r->guess.artist;
+    char tn[16];
+    if (r->guess.track > 0) {
+      snprintf(tn, sizeof tn, "%d", r->guess.track);
+      ch.track = tn;
+    }
+    /* One writer call per file: each is atomic on its own (§1), so a
+     * failure halfway leaves the approved-and-written files tagged and the
+     * rest untouched — and the report below names exactly which. */
+    MetaTagWriteResult res = meta_write_tags(r->path, &ch);
+    if (res == CASCARA_TAGWRITE_OK) {
+      done++;
+      Track *t = track_for_path(w, r->path);
+      if (t)
+        track_refresh_tags(t);
+    } else {
+      failed++;
+      if (failed <= 6) {
+        char *base = g_path_get_basename(r->path);
+        g_string_append_printf(errs, "%s \342\200\224 %s\n", base,
+                               meta_write_errstr(res)); /* — */
+        g_free(base);
+      }
+    }
+  }
+  if (failed > 6)
+    g_string_append_printf(errs, "\342\200\246 and %u more\n", failed - 6);
+
+  /* Same refresh as the editor's save (§2 DoD: "approving writes and the
+   * rows update"): a bound smart view re-evaluates its rules first, then
+   * the rows rebuild from the refreshed Track structs and the now-playing
+   * labels and MPRIS metadata follow. */
+  if (done > 0) {
+    if (w->smart_view)
+      smart_filter_view(w);
+    rebuild_playlist_rows(w);
+    update_now_playing(w);
+  }
+  gtk_window_destroy(GTK_WINDOW(dlg));
+
+  if (applied == 0) {
+    show_toast(w, _("Nothing selected — no file was written")); /* — */
+    return;
+  }
+  if (failed == 0) {
+    if (done == 1)
+      show_toast(w, _("Tag saved"));
+    else {
+      char *msg = g_strdup_printf(_("Tagged %u tracks"), done);
+      show_toast(w, msg);
+      g_free(msg);
+    }
+  } else if (done == 0) {
+    show_alert(w, _("Tags could not be saved"), g_string_free(errs, TRUE));
+  } else {
+    char *msg = g_strdup_printf(_("Tagged %u of %u tracks"), done,
+                                done + failed);
+    show_alert(w, msg, g_string_free(errs, TRUE));
+    g_free(msg);
+  }
+}
+
+void prompt_filename_guess(AppWin *w) {
+  GPtrArray *paths = guess_target_paths(w);
+  GPtrArray *rows = collect_guess_rows(paths);
+  g_ptr_array_free(paths, TRUE);
+  if (rows->len == 0) {
+    g_ptr_array_free(rows, TRUE);
+    /* Nothing to review: an empty playlist is a silent no-op (the gated
+     * button says why), a playlist whose names match no pattern reports
+     * so rather than opening an empty dialog. */
+    if (g_list_length(w->tracks) > 0)
+      show_toast(w, _("No filename patterns matched"));
+    return;
+  }
+
+  GtkWidget *dlg = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(dlg), _("Filename suggestions"));
+  gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
+  gtk_window_set_default_size(GTK_WINDOW(dlg), 620, 480);
+
+  GuessDialog *gd = g_new0(GuessDialog, 1);
+  gd->w = w;
+  gd->rows = rows; /* the dialog owns it from here on */
+  g_object_set_data_full(G_OBJECT(dlg), "cascara-guess", gd,
+                         guess_dialog_free);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+
+  char *head = rows->len == 1
+                   ? g_strdup(_("1 suggestion from filenames"))
+                   : g_strdup_printf(_("%u suggestions from filenames"),
+                                     rows->len);
+  GtkWidget *head_label = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(head_label),
+                       g_markup_printf_escaped("<b>%s</b>", head));
+  gtk_label_set_xalign(GTK_LABEL(head_label), 0.0);
+  g_free(head);
+  gtk_box_append(GTK_BOX(box), head_label);
+
+  GtkWidget *hint = gtk_label_new(_("Only empty fields are filled in — "
+                                    "uncheck a row to leave that file "
+                                    "untouched.")); /* — */
+  gtk_widget_add_css_class(hint, "dim-label");
+  gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+  gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+  gtk_box_append(GTK_BOX(box), hint);
+
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(scroll, TRUE);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  for (guint i = 0; i < rows->len; i++)
+    gtk_box_append(GTK_BOX(list), make_guess_row(rows->pdata[i]));
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+  gtk_box_append(GTK_BOX(box), scroll);
+
+  GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  gtk_widget_set_margin_top(btns, 6);
+  GtkWidget *cancel_btn = gtk_button_new_with_label(_("Cancel"));
+  g_signal_connect_swapped(cancel_btn, "clicked",
+                           G_CALLBACK(gtk_window_destroy), dlg);
+  GtkWidget *apply_btn = gtk_button_new_with_label(_("Apply selected"));
+  gtk_widget_add_css_class(apply_btn, "suggested-action");
+  g_signal_connect(apply_btn, "clicked", G_CALLBACK(on_guess_apply), dlg);
+  gtk_box_append(GTK_BOX(btns), cancel_btn);
+  gtk_box_append(GTK_BOX(btns), apply_btn);
+  gtk_box_append(GTK_BOX(box), btns);
+
+  gtk_window_set_child(GTK_WINDOW(dlg), box);
+
+  /* Escape closes without touching anything, before any row sees it — the
+   * editor's capture-phase handler is exactly this behaviour. */
+  GtkEventController *esc = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(esc, GTK_PHASE_CAPTURE);
+  g_signal_connect(esc, "key-pressed", G_CALLBACK(on_tag_editor_key), dlg);
+  gtk_widget_add_controller(dlg, esc);
+
+  gtk_window_present(GTK_WINDOW(dlg));
+}
+
+/* Gate for the "Guess tags…" button: the same writability rule as the
+ * editor's, over the set the dialog would collect (the selection, else the
+ * whole playlist). The tooltip says why it is insensitive; unlike the
+ * editor it does not pre-check the patterns — a set of tagged files stays
+ * sensitive, and clicking it reports "no patterns matched". */
+void update_guess_button(AppWin *w) {
+  if (!w->guess_button)
+    return;
+  GPtrArray *paths = guess_target_paths(w);
+  gboolean writable = FALSE;
+  for (guint i = 0; i < paths->len; i++)
+    if (path_tag_writable(paths->pdata[i])) {
+      writable = TRUE;
+      break;
+    }
+  gtk_widget_set_sensitive(w->guess_button, writable);
+  char *tip;
+  if (!writable && paths->len == 0)
+    tip = g_strdup(_("Add files to guess tags from their filenames"));
+  else if (!writable)
+    tip = g_strdup(_("Tag writing supports MP3, OGG and FLAC files"));
+  else
+    tip = g_strdup(_("Suggest title, artist and track from filenames "
+                     "\342\200\224 review before writing")); /* — */
+  gtk_widget_set_tooltip_text(w->guess_button, tip);
+  g_free(tip);
+  g_ptr_array_free(paths, TRUE);
 }
 
 void load_named_playlist(AppWin *w, const char *name) {

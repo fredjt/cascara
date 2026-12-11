@@ -161,6 +161,10 @@ typedef struct {
   GtkWidget *tagedit_button;  /* "Edit tags…" toolbar button (RELEASE_GOALS
                                * 0.3.0 §2); sensitivity and tooltip track the
                                * selection's formats (update_tagedit_button) */
+  GtkWidget *guess_button;    /* "Guess tags…" toolbar button (RELEASE_GOALS
+                               * 0.3.0 §2 "Filename guessing"); the same
+                               * writability gate, over the selection or the
+                               * whole playlist (update_guess_button) */
   GtkWidget *play_button;
   GtkWidget *play_icon;       /* image inside play_button */
   GtkWidget *repeat_button;
@@ -372,6 +376,16 @@ void favorites_show(AppWin *w);
  * the selection or the track list changes. */
 void prompt_tag_editor(AppWin *w);
 void update_tagedit_button(AppWin *w);
+/* Filename guessing (RELEASE_GOALS 0.3.0 §2 "Filename guessing
+ * (review-first)"): suggestions parsed from "Artist - Title"-style
+ * filenames for the selected tracks — or, with nothing selected, the whole
+ * playlist — reviewed row by row in a modal dialog. Only approved rows are
+ * written, through the §1 writers, and only into fields the file leaves
+ * blank; Cancel and every unchecked row leave their files byte-identical.
+ * update_guess_button() maintains the toolbar gate wherever the selection
+ * or the track list changes, exactly like the tag editor's. */
+void prompt_filename_guess(AppWin *w);
+void update_guess_button(AppWin *w);
 void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data);
 void smart_init(AppWin *w);
 void smart_show(AppWin *w, const char *name);

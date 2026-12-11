@@ -80,6 +80,7 @@ add_executable(cascara
   src/favorites.c
   src/smart.c
   src/notify.c
+  src/nameguess.c
   src/metadata.cpp
   src/tagwrite.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
@@ -196,6 +197,20 @@ target_link_libraries(test_tagwrite PRIVATE PkgConfig::GLIB2)
 add_test(NAME metadata_tagwrite
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_tagwrite)
+
+# Filename guessing (RELEASE_GOALS 0.3.0 §2 "Filename guessing
+# (review-first)"): the pure pattern parser and the blanks-only rule over
+# nameguess.c, plus the approve path's round-trip through the §1 writers on
+# fixture copies — a rejected row's file is verified byte-identical, and no
+# suggestion ever overwrites a field the file already carries. The C harness
+# links the C++ writer modules exactly like test_fuzz links the reader.
+add_executable(test_nameguess testaudio/test_nameguess.c src/nameguess.c
+                src/metadata.cpp src/tagwrite.cpp)
+target_include_directories(test_nameguess PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_nameguess PRIVATE PkgConfig::GLIB2)
+add_test(NAME filename_guess
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_nameguess)
 
 # M3U import/export (RELEASE_GOALS 0.2.0 §1): pure-GLib module, standalone
 # test over a committed fixture plus generated round-trip files.

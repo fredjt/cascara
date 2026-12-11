@@ -1136,17 +1136,21 @@ void on_seek_changed(GtkAdjustment *adj, gpointer user_data) {
   player_seek(w, val);
 }
 
-/* see build_window(): keeps w->tagedit_button NULL once the button is gone */
-static void on_tagedit_button_destroyed(GtkWidget *btn, gpointer user_data) {
+/* see build_window(): keeps the tag-toolbar button pointers NULL once the
+ * buttons are gone, so the gates' NULL guards cover the teardown window. */
+static void on_tag_button_destroyed(GtkWidget *btn, gpointer user_data) {
   AppWin *w = user_data;
   if (w->tagedit_button == btn)
     w->tagedit_button = NULL;
+  if (w->guess_button == btn)
+    w->guess_button = NULL;
 }
 
 void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data) {
   (void)box;
   AppWin *w = user_data;
-  update_tagedit_button(w); /* the selection moved: re-gate the toolbar button */
+  update_tagedit_button(w); /* the selection moved: re-gate the toolbar buttons */
+  update_guess_button(w);
   RowRef *r = row_ref(GTK_WIDGET(row));
   if (!r || r->header) return;
   /* Building a multi-selection (Ctrl+click, RELEASE_GOALS 0.3.0 §2) must not
@@ -2195,8 +2199,22 @@ void build_window(AppWin *w) {
    * child's ::destroy is emitted before its memory is freed, so the NULL
    * guard in update_tagedit_button() then covers the whole window of risk. */
   g_signal_connect(tagedit_btn, "destroy",
-                   G_CALLBACK(on_tagedit_button_destroyed), w);
+                   G_CALLBACK(on_tag_button_destroyed), w);
   w->tagedit_button = tagedit_btn;
+
+  /* Guess tags (RELEASE_GOALS 0.3.0 §2 "Filename guessing"): suggestions
+   * from "Artist - Title"-style filenames for the selection — or the whole
+   * playlist with nothing selected — reviewed row by row before anything
+   * is written. Same writability gate as the editor (update_guess_button
+   * maintains it wherever the selection moves) and the same destroy
+   * handler covers the teardown window above. */
+  GtkWidget *guess_btn =
+      gtk_button_new_with_label(_("Guess tags\342\200\246")); /* … */
+  g_signal_connect_swapped(guess_btn, "clicked",
+                           G_CALLBACK(prompt_filename_guess), w);
+  g_signal_connect(guess_btn, "destroy",
+                   G_CALLBACK(on_tag_button_destroyed), w);
+  w->guess_button = guess_btn;
 
   /* Album grouping is a view option rather than a list action, so a spacer
    * pushes it to the right edge of the toolbar. */
@@ -2213,12 +2231,14 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(toolbar), remove_btn);
   gtk_box_append(GTK_BOX(toolbar), clear_btn);
   gtk_box_append(GTK_BOX(toolbar), w->tagedit_button);
+  gtk_box_append(GTK_BOX(toolbar), w->guess_button);
   gtk_box_append(GTK_BOX(toolbar), spacer);
   gtk_box_append(GTK_BOX(toolbar), w->group_button);
 
   /* Now that both widgets exist, sync the toggle to the persisted state. */
   update_group_button(w);
   update_tagedit_button(w); /* empty library: the gate starts insensitive */
+  update_guess_button(w);
 
   /* Assemble */
   GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);

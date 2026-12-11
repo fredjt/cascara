@@ -31,7 +31,11 @@ full session restore — built on a lean GTK 4 + GStreamer base.
 - **Audio quality:** optional per-track loudness normalization and prewarmed
   next-track transitions for gapless-leaning playback
 - **Metadata:** built-in readers for ID3v2 (MP3), Vorbis comments (OGG/Opus)
-  and FLAC/WAV duration — no extra tag libraries needed
+  and FLAC/WAV duration — no extra tag libraries needed; the Edit Tags dialog
+  writes those formats back (single track or bulk selection), and
+  "Guess tags…" proposes artist/title/track parsed from filename patterns in
+  a review dialog — blanks-only, per-row accept/reject, nothing written
+  silently
 - **Playback engine:** GStreamer pipeline
   `filesrc → decodebin → audioconvert → [rgvolume !] volume → autoaudiosink`,
   so it plays anything your GStreamer plugins decode: MP3, OGG Vorbis, FLAC,

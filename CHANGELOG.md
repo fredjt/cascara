@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Edit Tags dialog (RELEASE_GOALS 0.3.0 §2): single-track and bulk editing
+  of title, artist, album, album artist, track, disc, date, genre and
+  comment over the §1 writers, with a review-first companion "Guess tags…"
+  dialog that proposes artist/title/track parsed from filename patterns
+  ("Artist - Title", "NN - Title", "NN - Artist - Title") for untagged
+  tracks, per-row accept/reject, blanks-only fills, and no silent writes.
+
 ### Fixed
 
 - Smart-playlist editor on the real desktop: dropdown popups keep the
