@@ -81,6 +81,7 @@ add_executable(cascara
   src/smart.c
   src/notify.c
   src/nameguess.c
+  src/crossfade.c
   src/metadata.cpp
   src/tagwrite.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
@@ -244,6 +245,14 @@ target_link_libraries(test_favorites PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
 add_test(NAME favorites
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_favorites)
+
+# Crossfade rules (RELEASE_GOALS 0.3.0 §4): pure decision logic, no GTK/GStreamer.
+add_executable(test_crossfade testaudio/test_crossfade.c src/crossfade.c)
+target_include_directories(test_crossfade PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_crossfade PRIVATE PkgConfig::GLIB2)
+add_test(NAME crossfade
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_crossfade)
 
 add_executable(test_smart testaudio/test_smart.c src/smart.c)
 target_include_directories(test_smart PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

@@ -163,6 +163,21 @@ void player_destroy(Player *p) {
   atomic_fetch_add(&p->prewarm_gen, 1); /* cancel in-flight work */
   for (int i = 0; i < 100 && atomic_load(&p->prewarm_active); i++)
     g_usleep(10 * 1000);
+  /* Crossfade (RELEASE_GOALS 0.3.0 §4): a manual track change, stop or quit
+   * mid-fade drops the incoming pipeline and its ramp timer. crossfade_finish
+   * NULLs xfade_pipe before calling in here, so the hand-over path is
+   * unaffected by this cleanup. */
+  if (p->xfade_tick) {
+    g_source_remove(p->xfade_tick);
+    p->xfade_tick = 0;
+  }
+  if (p->xfade_pipe) {
+    gst_element_set_state(p->xfade_pipe, GST_STATE_NULL);
+    g_object_unref(p->xfade_pipe);
+    p->xfade_pipe = NULL;
+    p->xfade_vol = NULL;
+  }
+  p->xfade_active = FALSE;
   player_detach_bus(p);
   if (p->pipeline) {
     gst_element_set_state(p->pipeline, GST_STATE_NULL);
@@ -200,8 +215,15 @@ gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
        * watch on the main loop, instead of setting a flag and waiting for
        * the next 250 ms UI tick: that wait alone was most of the audible
        * inter-track silence (measured: of a ~400 ms total gap, ~250 ms).
-       * Only while PLAYING — a PAUSED pipeline does not emit EOS. */
-      if (w->player.state == PL_PLAYING)
+       * Only while PLAYING — a PAUSED pipeline does not emit EOS.
+       *
+       * Crossfade (RELEASE_GOALS 0.3.0 §4): when a fade is running, this EOS
+       * is the outgoing track finishing its overlap window — the incoming
+       * track is already playing (at or near full volume), so hand the player
+       * over to it (crossfade_finish) instead of advancing again. */
+      if (w->player.xfade_active)
+        crossfade_finish(w);
+      else if (w->player.state == PL_PLAYING)
         auto_advance(w);
       break;
     default:
@@ -325,12 +347,18 @@ void player_load(AppWin *w, Track *t) {
 void player_play(AppWin *w) {
   if (!w->player.pipeline) return;
   gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
+  /* A running crossfade pauses/resumes as one unit (RELEASE_GOALS 0.3.0 §4):
+   * the incoming track must not keep playing behind a paused outgoing one. */
+  if (w->player.xfade_pipe)
+    gst_element_set_state(w->player.xfade_pipe, GST_STATE_PLAYING);
   w->player.state = PL_PLAYING;
 }
 
 void player_pause(AppWin *w) {
   if (w->player.state != PL_PLAYING) return;
   gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
+  if (w->player.xfade_pipe)
+    gst_element_set_state(w->player.xfade_pipe, GST_STATE_PAUSED);
   w->player.state = PL_PAUSED;
 }
 

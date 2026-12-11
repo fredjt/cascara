@@ -104,6 +104,22 @@ typedef struct {
   _Atomic(GstElement *) prewarm_pipe;  /* one ref, NULL when none ready */
   guint prewarm_index;                 /* track index of the ready pipeline */
   _Atomic gint64 prewarm_start_us;     /* worker start, for gap_debug timing */
+
+  /* Crossfade (RELEASE_GOALS 0.3.0 §4): while a fade window runs, the
+   * incoming track's pipeline plays alongside the outgoing one. p->pipeline
+   * and p->bus stay on the OUTGOING track until its EOS hands over
+   * (crossfade_finish in ui.c), so the EOS branch in player.c can tell the
+   * two cases apart. xfade_pipe is owned; xfade_vol is borrowed from it
+   * (same convention as src/volume); xfade_tick is the ramp timer's source
+   * id (0 = none). The ramp is driven by the outgoing track's position, so
+   * pausing freezes it and a seek unwinds/replays it smoothly. */
+  GstElement *xfade_pipe;  /* owned; the incoming pipeline, NULL when idle */
+  GstElement *xfade_vol;   /* borrowed: its "vol" element */
+  guint xfade_index;       /* track index of xfade_pipe */
+  guint xfade_tick;        /* GSource id of the ramp timer, 0 = none */
+  double xfade_start_pos;  /* outgoing position where the fade began */
+  double xfade_span;       /* ramp length (s): outgoing's remaining at trigger */
+  gboolean xfade_active;
 } Player;
 
 typedef struct {
@@ -153,6 +169,7 @@ typedef struct {
   GtkWidget *seekbar;
   GtkAdjustment *pos_adj;
   GtkWidget *volume_scale;
+  GtkWidget *xfade_spin;    /* crossfade seconds 0-10 (RELEASE_GOALS 0.3.0 §4) */
   GtkWidget *mute_button;
   GtkWidget *mute_icon;      /* image inside mute_button */
   GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */
@@ -219,6 +236,8 @@ typedef struct {
                                * 0.2.0 §3): GNotification now-playing announce;
                                * persisted, ON by default */
   double volume;              /* user's volume level, persisted in settings */
+  double crossfade_s;         /* crossfade overlap 0-10 s, 0 = off (default);
+                               * persisted in settings (RELEASE_GOALS 0.3.0 §4) */
   guint *queue;               /* play-order permutation of track indices (owned) */
   guint queue_len, queue_pos; /* valid only when !queue_dirty && shuffle */
   gboolean queue_dirty;       /* set on add/remove/clear or shuffle toggle */
@@ -490,6 +509,15 @@ void toggle_loudnorm(AppWin *w);
 void notify_track_changed(AppWin *w);
 void update_notify_button(AppWin *w);
 void toggle_notify(AppWin *w);
+
+/* Crossfade (RELEASE_GOALS 0.3.0 §4): engine in ui.c, pure rules in
+ * crossfade.c. crossfade_begin() runs from on_tick once the outgoing track
+ * enters the fade window and claims the prewarmed incoming pipeline; the
+ * ramp timer then fades both "vol" elements linearly. crossfade_finish() is
+ * called from the outgoing track's EOS (player.c's bus watch) and hands the
+ * player over to the incoming track. */
+void crossfade_begin(AppWin *w);
+void crossfade_finish(AppWin *w);
 gboolean on_tick(gpointer user_data);
 void free_track(gpointer p);
 void clear_live_playlist(AppWin *w);

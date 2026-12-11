@@ -178,6 +178,22 @@ jobs:
           sudo apt-get install -y pulseaudio
           bash tests/notify_e2e.sh
 
+      # Crossfade (RELEASE_GOALS 0.3.0 §4): the fade machinery end to end —
+      # seeded crossfade-seconds, both transitions fade and hand over, the
+      # last track stays suppressed, and the setting round-trips through a
+      # real settings_save. See tests/crossfade_e2e.sh for what is asserted;
+      # same pulseaudio null-sink reason as the notification E2E above.
+      - name: Crossfade E2E
+        env:
+          GDK_BACKEND: x11
+          CASCARA_E2E_PULSE: "1"
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio
+          bash tests/crossfade_e2e.sh
+
   # Wayland verification (RELEASE_GOALS 0.2.0 §3): run the app under a
   # headless weston compositor and prove geometry there too — size restore
   # through the same CASCARA_GEOM_PROBE hook the X11 job uses, the

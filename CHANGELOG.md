@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Crossfade (RELEASE_GOALS 0.3.0 §4): overlap the outgoing and incoming
+  tracks by 0–10 s (default off; spin button beside the volume slider).
+  Linear gain ramp on the prewarmed next pipeline — pause freezes the
+  fade, seeking unwinds it smoothly; suppressed on the last track with
+  repeat off, disabled on repeat-one, skipped when the incoming track is
+  too short to cover the window. Persisted in settings.
 - Edit Tags dialog (RELEASE_GOALS 0.3.0 §2): single-track and bulk editing
   of title, artist, album, album artist, track, disc, date, genre and
   comment over the §1 writers, with a review-first companion "Guess tags…"

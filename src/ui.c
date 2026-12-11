@@ -11,6 +11,7 @@
 #include <gio/gio.h>
 #include <gst/gst.h>
 #include "i18n.h"
+#include "crossfade.h" /* crossfade decision rules (RELEASE_GOALS 0.3.0 §4) */
 
 /* X11 window geometry (RELEASE_GOALS §2 "Window remembers size/position");
  * inert on Wayland-only builds, where client-set positions are impossible. */
@@ -831,9 +832,22 @@ gboolean replay_current_cb(gpointer user_data) {
 
 gboolean silent_reflip_cb(gpointer u) {
   AppWin *w = u;
-  if (w->player.state == PL_PLAYING && w->player.pipeline) {
-    gst_element_set_state(w->player.pipeline, GST_STATE_PAUSED);
-    gst_element_set_state(w->player.pipeline, GST_STATE_PLAYING);
+  Player *p = &w->player;
+  if (p->xfade_active) {
+    /* Crossfade (RELEASE_GOALS 0.3.0 §4): the incoming pipeline starts at
+     * volume 0 by definition, so the silent-start quirk the reflip exists
+     * for applies to it unconditionally. The OUTGOING pipeline is left
+     * alone: it is mid-fade and must not hiccup. The state check keeps a
+     * pause inside the 150 ms window from resuming the incoming track. */
+    if (p->xfade_pipe && p->state == PL_PLAYING) {
+      gst_element_set_state(p->xfade_pipe, GST_STATE_PAUSED);
+      gst_element_set_state(p->xfade_pipe, GST_STATE_PLAYING);
+    }
+    return G_SOURCE_REMOVE;
+  }
+  if (p->state == PL_PLAYING && p->pipeline) {
+    gst_element_set_state(p->pipeline, GST_STATE_PAUSED);
+    gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
   }
   return G_SOURCE_REMOVE;
 }
@@ -914,6 +928,157 @@ void auto_advance(AppWin *w) {
    * dropped by save_session, so an EOS moment can never be restored as an
    * immediate re-EOS. */
   save_session(w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Crossfade (RELEASE_GOALS 0.3.0 §4)                                  */
+/* ------------------------------------------------------------------ */
+/* The outgoing track keeps p->pipeline and the bus watch; the incoming
+ * track plays silently alongside it and crossfade_tick_cb ramps both "vol"
+ * elements linearly against the outgoing track's POSITION. The outgoing
+ * track's EOS (player.c's bus watch) calls crossfade_finish to hand over.
+ * A position-driven ramp means pause freezes it and a seek unwinds or
+ * replays it smoothly — no clicks, no wall-clock bookkeeping. */
+
+static gboolean crossfade_tick_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  Player *p = &w->player;
+  if (!p->xfade_active || !p->xfade_pipe)
+    return G_SOURCE_REMOVE;
+
+  double pos = player_position(w); /* p->pipeline is still the outgoing one */
+  if (pos < 0) pos = p->xfade_start_pos; /* query hiccup: hold the ramp */
+  double t = xfade_progress(pos, p->xfade_start_pos, p->xfade_span);
+  if (gap_debug()) {
+    static guint dbg_n = 0;
+    if ((dbg_n++ % 10) == 0) {
+      gint64 ipos = -1;
+      gst_element_query_position(p->xfade_pipe, GST_FORMAT_TIME, &ipos);
+      g_printerr("[xfade] tick: out pos=%.2fs in pos=%.2fs t=%.2f\n",
+                 pos, ipos >= 0 ? (double)ipos / 1e9 : -1.0, t);
+    }
+  }
+  /* Slider and mute are re-read every tick, so mid-fade changes apply at
+   * once (the tick is the single writer within 33 ms of any user change). */
+  double target = w->volume_scale
+                  ? gtk_range_get_value(GTK_RANGE(w->volume_scale))
+                  : w->volume;
+  g_object_set(p->volume, "volume", target * (1.0 - t),
+               "mute", w->muted, NULL);
+  g_object_set(p->xfade_vol, "volume", target * t,
+               "mute", w->muted, NULL);
+  return G_SOURCE_CONTINUE;
+}
+
+void crossfade_begin(AppWin *w) {
+  Player *p = &w->player;
+  if (p->xfade_active || !p->pipeline)
+    return;
+
+  /* Rules (crossfade.h): setting off, a single track, repeat-one, or the
+   * last track with repeat off — no fade. Deliberately does NOT call
+   * pick_next(): that consumes a shuffle-queue entry, and the incoming
+   * index comes from the prewarm request anyway. */
+  if (!xfade_should_run((int)g_list_length(w->tracks), (int)w->current,
+                        (int)w->repeat_mode, (int)w->shuffle, w->crossfade_s))
+    return;
+
+  /* The incoming pipeline must be the pre-rolled one (the 0.1.0 §1 gapless
+   * machinery); when it is not ready yet, this transition simply stays
+   * gapless. */
+  GstElement *warm = atomic_load(&p->prewarm_pipe);
+  if (!warm)
+    return;
+
+  /* The incoming track must cover the whole fade window, or its tail would
+   * run out while the outgoing track is still fading. Skip in that case
+   * (the prewarm stays claimable for the ordinary gapless EOS switch). */
+  double dur = player_duration(w);
+  double pos = player_position(w);
+  if (pos < 0)
+    return;
+  double span = (dur > pos) ? dur - pos : w->crossfade_s;
+  if (span < 0.05) span = 0.05; /* degenerate: the EOS is imminent anyway */
+  gint64 in_dur = 0;
+  if (gst_element_query_duration(warm, GST_FORMAT_TIME, &in_dur) &&
+      in_dur > 0 && (double)in_dur / 1e9 < span) {
+    if (gap_debug())
+      g_printerr("[xfade] skipped: incoming track (%.1fs) is shorter than "
+                 "the %.1fs fade window\n", (double)in_dur / 1e9, span);
+    return;
+  }
+
+  /* Claim it: the index must be the one prewarm_start recorded. */
+  warm = gap_claim_prewarm(w, p->prewarm_index);
+  if (!warm)
+    return;
+  p->xfade_index = p->prewarm_index;
+  p->xfade_start_pos = pos;
+  p->xfade_span = span;
+  p->xfade_active = TRUE;
+
+  /* Start silently, then ramp. The incoming pipeline's bus is not watched
+   * until the hand-over (player.c keeps one bus per Player); an error in
+   * the fade window is vanishingly rare and the track restarts on the next
+   * transition if it is broken. */
+  p->xfade_vol = gst_bin_get_by_name(GST_BIN(warm), "vol");
+  g_object_set(p->xfade_vol, "volume", 0.0, "mute", w->muted, NULL);
+  gst_element_set_state(warm, GST_STATE_PLAYING);
+  p->xfade_pipe = warm;
+  p->xfade_tick = g_timeout_add(33, crossfade_tick_cb, w);
+  /* The incoming track is silent by definition for the whole fade window
+   * (it starts at volume 0): give it the same silent-start reflip the main
+   * pipeline gets, or on stacks with the silent-start quirk it never
+   * actually renders (position frozen, no EOS — seen 2026-12 on this
+   * machine's pulse stack). */
+  g_timeout_add(150, silent_reflip_cb, w);
+  if (gap_debug()) {
+    GstState ost = GST_STATE_VOID_PENDING;
+    gst_element_get_state(p->pipeline, &ost, NULL, GST_CLOCK_TIME_NONE);
+    g_printerr("[xfade] fade began: %.2fs window from position %.2fs, "
+               "incoming track %u (out pipe=%p state=%d, in pipe=%p)\n",
+               span, pos, p->xfade_index, (void *)p->pipeline, (int)ost,
+               (void *)warm);
+  }
+}
+
+void crossfade_finish(AppWin *w) {
+  Player *p = &w->player;
+  if (!p->xfade_active)
+    return;
+  if (p->xfade_tick) {
+    g_source_remove(p->xfade_tick);
+    p->xfade_tick = 0;
+  }
+  /* Take the incoming pipeline before the generic teardown: player_destroy
+   * would otherwise drop it as part of the fade state. */
+  GstElement *incoming = p->xfade_pipe;
+  p->xfade_pipe = NULL;
+  p->xfade_vol = NULL;
+  p->xfade_active = FALSE;
+  guint idx = p->xfade_index;
+  w->current = idx;
+
+  player_destroy(p); /* detach the outgoing bus, tear the outgoing track down */
+  trace_reset(&trace_cur); /* first_us now tracks the incoming track */
+  player_attach(w, incoming, &trace_cur); /* bus watch + volume/mute from UI */
+  p->state = PL_PLAYING; /* incoming has been PLAYING since the fade began */
+  if (gap_debug()) {
+    gint64 qpos = -1; GstState st = GST_STATE_VOID_PENDING;
+    gst_element_query_position(incoming, GST_FORMAT_TIME, &qpos);
+    gst_element_get_state(incoming, &st, NULL, GST_CLOCK_TIME_NONE);
+    g_printerr("[xfade] post-hand-over: pipe=%p state=%d pos=%.2fs\n",
+               (void *)incoming, (int)st, qpos >= 0 ? (double)qpos / 1e9 : -1.0);
+  }
+
+  /* UI selection + labels follow the incoming track (same contract as
+   * auto_advance's EOS path). */
+  select_only_row(w, row_for_track(w->playlist_box, idx));
+  update_now_playing(w);
+  notify_track_changed(w); /* the hand-over counts as a track change (§3) */
+  save_session(w);
+  if (gap_debug())
+    g_printerr("[xfade] hand-over complete: track %u is now current\n", idx);
 }
 
 void toggle_play_pause(AppWin *w) {
@@ -1020,6 +1185,14 @@ void settings_load(AppWin *w) {
       w->notify_tracks = ne ? TRUE : nt;
       g_clear_error(&ne);
     }
+    /* Crossfade (RELEASE_GOALS 0.3.0 §4): overlap in seconds, 0-10, 0 = off
+     * (the default). A missing or out-of-range key reads back as off. */
+    {
+      GError *xe = NULL;
+      double xf = g_key_file_get_double(kf, "playback", "crossfade-seconds", &xe);
+      w->crossfade_s = (!xe && xf >= 0.0 && xf <= 10.0) ? xf : 0.0;
+      g_clear_error(&xe);
+    }
     /* View settings live in their own group: they change what is shown, not
      * how it plays (RELEASE_GOALS §2 album grouping). */
     w->group_by_album = g_key_file_get_boolean(kf, "view", "group-by-album", NULL);
@@ -1069,6 +1242,7 @@ void settings_save(AppWin *w) {
   g_key_file_set_boolean(kf, "playback", "shuffle-enabled", w->shuffle);
   g_key_file_set_boolean(kf, "playback", "loudness-normalization", w->loudnorm);
   g_key_file_set_boolean(kf, "playback", "track-notifications", w->notify_tracks);
+  g_key_file_set_double(kf, "playback", "crossfade-seconds", w->crossfade_s);
   g_key_file_set_boolean(kf, "view", "group-by-album", w->group_by_album);
   g_key_file_set_string(kf, "view", "sort-column", sort_column_ini(w->sort_col));
   g_key_file_set_boolean(kf, "view", "sort-descending", w->sort_desc);
@@ -1170,11 +1344,27 @@ gboolean on_tick(gpointer user_data) {
    * the warm pipeline in instead of cold-rebuilding. The tick's 250 ms
    * granularity is far finer than the preroll takes (~10 ms measured), so
    * triggering from the tick rather than an about-to-finish signal costs
-   * nothing and needs no urisourcebin restructure. */
+   * nothing and needs no urisourcebin restructure.
+   * With crossfade on (RELEASE_GOALS 0.3.0 §4) the margin widens to
+   * crossfade_s + 2 s so the incoming pipeline is pre-rolled before the
+   * fade window opens. */
+  double prewarm_margin = PREWARM_MARGIN;
+  if (w->crossfade_s + 2.0 > prewarm_margin)
+    prewarm_margin = w->crossfade_s + 2.0;
   if (w->player.state == PL_PLAYING && dur > 0 && pos >= 0 &&
-      dur - pos <= PREWARM_MARGIN && !atomic_load(&w->player.prewarm_active) &&
+      dur - pos <= prewarm_margin && !atomic_load(&w->player.prewarm_active) &&
       !gap_prewarm_ready(w))
     prewarm_start(w);
+
+  /* Crossfade trigger (RELEASE_GOALS 0.3.0 §4): once the outgoing track is
+   * inside the fade window, start the incoming track silently beside it and
+   * ramp both gains. crossfade_begin() re-checks the rules and the
+   * prewarm's readiness; when it declines, the transition plays gapless
+   * exactly as before. */
+  if (w->player.state == PL_PLAYING && w->crossfade_s > 0 &&
+      !w->player.xfade_active && dur > 0 && pos >= 0 &&
+      dur - pos <= w->crossfade_s)
+    crossfade_begin(w);
   return G_SOURCE_CONTINUE;
 }
 
@@ -1871,6 +2061,16 @@ void on_volume_changed(GtkRange *range, gpointer user_data) {
   mpris_sync(w); /* Volume push */
 }
 
+/* Crossfade seconds (RELEASE_GOALS 0.3.0 §4): persisted immediately, like
+ * the transport toggles. The engine reads w->crossfade_s when a fade window
+ * opens, so a change applies from the next track transition — a fade
+ * already in flight keeps its window. */
+void on_xfade_changed(GtkSpinButton *sb, gpointer user_data) {
+  AppWin *w = user_data;
+  w->crossfade_s = gtk_spin_button_get_value(sb);
+  settings_save(w);
+}
+
 void apply_css(void) {
   GtkCssProvider *provider = gtk_css_provider_new();
   char exe[PATH_MAX] = {0};
@@ -2088,6 +2288,17 @@ void build_window(AppWin *w) {
   gtk_widget_set_tooltip_text(w->notify_button, _("Track notifications"));
   g_signal_connect(w->notify_button, "clicked", G_CALLBACK(on_notify_clicked), w);
 
+  /* Crossfade (RELEASE_GOALS 0.3.0 §4): overlap seconds 0-10 between tracks;
+   * 0 = off (default). Value is set before the signal connects so startup
+   * does not fire a spurious settings_save. */
+  w->xfade_spin = gtk_spin_button_new_with_range(0, 10, 1);
+  gtk_spin_button_set_digits(GTK_SPIN_BUTTON(w->xfade_spin), 0);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(w->xfade_spin), w->crossfade_s);
+  gtk_widget_set_size_request(w->xfade_spin, 56, -1);
+  gtk_widget_set_tooltip_text(w->xfade_spin,
+      _("Crossfade seconds: overlap the outgoing and incoming tracks (0 = off)"));
+  g_signal_connect(w->xfade_spin, "value-changed", G_CALLBACK(on_xfade_changed), w);
+
   GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(transport), prev_btn);
@@ -2102,6 +2313,9 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(controls), w->loudnorm_button);
   gtk_box_append(GTK_BOX(controls), w->notify_button);
   gtk_box_append(GTK_BOX(controls), w->volume_scale);
+  GtkWidget *xfade_label = gtk_label_new(_("xfade"));
+  gtk_box_append(GTK_BOX(controls), xfade_label);
+  gtk_box_append(GTK_BOX(controls), w->xfade_spin);
   gtk_box_append(GTK_BOX(controls), w->mute_button);
 
   update_mode_buttons(w);
