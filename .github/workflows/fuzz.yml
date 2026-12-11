@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "Parser-fuzz minutes budget (stage 1)"
+        description: "Parser + writer fuzz minutes budget (stage 1)"
         required: false
         default: "10"
       seed:

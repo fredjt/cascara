@@ -23,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discipline, leave every other tag intact, refresh the now-playing tile,
   and export the artwork over MPRIS as `mpris:artUrl` (embedded art is
   mirrored verbatim into the user cache directory).
+- Writer fuzz pass (RELEASE_GOALS 0.3.0 §3): the bounded fuzz job now
+  pushes corpus mutants through the tag writers too — `meta_write_tags`
+  with a random per-field change mix (untouched / delete / adversarial
+  but legal values), and `meta_write_cover` set/remove with the image
+  bytes themselves sometimes mutated, fuzzing the JPEG/PNG sniffer the
+  FLAC picture structure depends on. The CTest smoke and the weekly /
+  on-demand Fuzz workflow exercise the writers, not just the readers.
+  First campaign: a clean 10-minute local pass (379,427 mutants × 8
+  targets under ASan/UBSan/LSan) and a clean 5-minute CI pass (28,282
+  mutants × 8 targets), zero findings —
+  <https://github.com/fredjt/cascara/actions/runs/48735257681>.
 
 ### Fixed
 
