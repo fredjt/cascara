@@ -1,3 +1,12 @@
+cascara (0.3.0-1) unstable; urgency=medium
+
+  * 0.3.0 release: tag editing (single + bulk dialog with filename
+    guessing), tag and cover-art writing (ID3v2, Vorbis/Opus, FLAC),
+    genre field, writer fuzz pass, crossfade and the post-0.2.0
+    smart-playlist desktop fixes (RELEASE_GOALS 0.3.0).
+
+ -- fredjt <fredjt@users.noreply.github.com>  Fri, 11 Dec 2026 17:46:00 -0500
+
 cascara (0.2.0-1) unstable; urgency=medium
 
   * 0.2.0 release: smart playlists (rule core, live picker views, edit
