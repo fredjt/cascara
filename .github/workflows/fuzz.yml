@@ -5,8 +5,12 @@ name: Fuzz
 # stages:
 #   1. tests/fuzz_driver.c — in-process mutation fuzz of the pure parser
 #      trio (metadata.cpp through its C ABI, m3u.c, favorites.c) over the
-#      testaudio corpus. Minutes budget + deterministic seed (inputs or
-#      derived from the run id), so any red run replays exactly.
+#      testaudio corpus, extended with the 0.3.0 §3 writer pass: the same
+#      mutants also go through meta_write_tags() and meta_write_cover()
+#      (into a scratch copy), and the cover targets mutate the image bytes
+#      themselves to fuzz the JPEG/PNG sniffer. Minutes budget +
+#      deterministic seed (inputs or derived from the run id), so any red
+#      run replays exactly.
 #   2. tests/fuzz_config.sh — the config/session keyfile loaders behind
 #      playlist.c, fuzzed through the real binary: private XDG_CONFIG_HOME
 #      per launch, one malformed config file at a time, media mutants
@@ -54,7 +58,7 @@ jobs:
       - name: Build
         run: cmake --build build
 
-      - name: Parser fuzz (in-process, budgeted)
+      - name: Parser + writer fuzz (in-process, budgeted)
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1

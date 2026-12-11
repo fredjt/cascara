@@ -1,4 +1,5 @@
-/* tests/fuzz_driver.c — in-process mutation fuzzer for the parser trio.
+/* tests/fuzz_driver.c — in-process mutation fuzzer for the parsers and
+ * the tag writers.
  *
  * Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): the untrusted-input
  * surfaces reachable without GTK — the tag readers (metadata.cpp through
@@ -7,6 +8,16 @@
  * config/session loaders behind playlist.c get the same treatment through
  * the real binary in tests/fuzz_config.sh; this driver covers the pure
  * parsers at mutation-fuzzer throughput.
+ *
+ * Writer fuzz pass (RELEASE_GOALS 0.3.0 §3): the §1/§2 writers parse
+ * unknown container data in order to preserve it, so the same mutants
+ * also go through meta_write_tags() and meta_write_cover() — into a
+ * scratch copy (fuzz_wslot.bin), because a writer may rename over its
+ * target while the slot must stay the pristine mutant for reproduction.
+ * The cover targets additionally mutate the image bytes themselves
+ * (header-region bit flips / truncations), fuzzing the JPEG/PNG sniffer
+ * the FLAC picture structure depends on — including its JPEG segment
+ * walk, where a corrupted length must not run off the buffer.
  *
  * Built into the sanitizer configuration (the Fuzz workflow, plus the
  * sanitizers job's ctest smoke), so any memory error or UBSan diagnostic
@@ -326,10 +337,129 @@ static void mutate(GByteArray *b, GPtrArray *corpus) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Writer fuzz (RELEASE_GOALS 0.3.0 §3)                                */
+/* ------------------------------------------------------------------ */
+
+/* Cover-image sources for w_cover: the committed fixtures (JPEG first —
+ * it exercises the SOF scan; PNG exercises the IHDR parse), falling back
+ * to a built-in 67-byte 1x1 PNG so the target stays meaningful against a
+ * corpus dir without them. Loaded once in main(); one is drawn per call
+ * from the pass's seeded stream. */
+static const guint8 kTinyPNG[] = {
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x00, 0x00, 0x00, 0x00, 0x3A, 0x7E, 0x9B, 0x55, 0x00, 0x00, 0x00,
+  0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
+  0x02, 0x00, 0x01, 0x48, 0xAF, 0xA4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+};
+static GPtrArray *g_imgs = NULL; /* GByteArray* entries */
+
+static void load_cover_fixtures(const char *corpus_dir) {
+  static const char *const names[] = {"cover_jpg.jpg", "cover_png.png",
+                                      NULL};
+  for (int i = 0; names[i]; i++) {
+    char *p = g_build_filename(corpus_dir, names[i], NULL);
+    gchar *d = NULL;
+    gsize n = 0;
+    if (g_file_get_contents(p, &d, &n, NULL) && n > 0) {
+      GByteArray *img = g_byte_array_new();
+      g_byte_array_append(img, (const guint8 *)d, n);
+      g_ptr_array_add(g_imgs, img);
+    }
+    g_free(d);
+    g_free(p);
+  }
+  if (g_imgs->len == 0) {
+    GByteArray *img = g_byte_array_new();
+    g_byte_array_append(img, kTinyPNG, sizeof(kTinyPNG));
+    g_ptr_array_add(g_imgs, img);
+  }
+}
+
+/* Copy the mutant slot into the writers' scratch target: a writer may
+ * rename over its target, while the slot must stay the pristine mutant
+ * fuzz_last.txt points at. */
+static gboolean slot_to_wslot(const char *slot, const char *wslot) {
+  gchar *data = NULL;
+  gsize n = 0;
+  if (!g_file_get_contents(slot, &data, &n, NULL))
+    return FALSE;
+  gboolean ok = g_file_set_contents(wslot, data, (gssize)n, NULL);
+  g_free(data);
+  return ok;
+}
+
+static void img_free(gpointer p) { g_byte_array_unref((GByteArray *)p); }
+
+/* Lightly mutate an image copy in place: header-region bit flips, or a
+ * truncation near the magic. Most mutants stay valid images (the writer
+ * embeds them); the broken ones exercise the sniffer's refusal paths. */
+static void mutate_image(GByteArray *b) {
+  gsize lim = MIN(b->len, (gsize)64);
+  if (lim == 0)
+    return;
+  if (g_random_int_range(0, 100) < 60) {
+    guint flips = 1 + g_random_int_range(0, 3);
+    for (guint i = 0; i < flips; i++) {
+      gsize p = g_random_int_range(0, lim);
+      b->data[p] ^= (guint8)(1u << g_random_int_range(0, 8));
+    }
+  } else if (b->len > 1) {
+    gsize nl = g_random_int_range(1, lim + 1);
+    if (nl < b->len)
+      g_byte_array_set_size(b, nl);
+  }
+}
+
+/* Long-value blobs for w_tags: mixed printable/control/UTF-8-lead bytes,
+ * NUL-terminated, built once in main() from the seeded stream. */
+static char *g_blob_1k = NULL, *g_blob_64k = NULL;
+
+static void build_blob(char **out, gsize n) {
+  char *s = g_malloc(n + 1);
+  for (gsize i = 0; i < n; i++) {
+    switch (g_random_int_range(0, 6)) {
+    case 0: s[i] = 'A'; break;
+    case 1: s[i] = (char)g_random_int_range(0x20, 0x7F); break;
+    case 2: s[i] = (char)g_random_int_range(1, 32); break; /* control, not NUL */
+    case 3: s[i] = (char)g_random_int_range(0xC2, 0xF5); break; /* UTF-8 leads */
+    case 4: s[i] = (char)g_random_int_range(0x80, 0xC0); break; /* continuations */
+    default: s[i] = 'x'; break;
+    }
+  }
+  s[n] = '\0';
+  *out = s;
+}
+
+/* One field's change for w_tags: ~45% untouched (NULL), ~15% an explicit
+ * delete (""), the rest from the pool — benign to adversarial-but-legal
+ * bytes (the writers take raw strings; frame serialization must not choke
+ * on long runs, control chars, multibyte or invalid UTF-8). Draws from
+ * the pass's seeded stream, so the sequence stays replayable. */
+static const char *const kPool[] = {
+  "", "X", "3/99999", "0", "12", "\t\t", "%s%s%s",
+  "<?xml version=\"1.0\"?>", "héllo→世界", "\xC0\x80\xFF",
+  "a,b=c", " ", "-", "\x01\x02", NULL
+};
+
+static const char *pick_change(void) {
+  gint r = g_random_int_range(0, 100);
+  if (r < 45)
+    return NULL; /* leave this field untouched */
+  if (r < 60)
+    return ""; /* explicit delete */
+  if (r < 88)
+    return kPool[g_random_int_range(0, G_N_ELEMENTS(kPool) - 1)];
+  return (g_random_int_range(0, 2)) ? g_blob_1k : g_blob_64k;
+}
+
+/* ------------------------------------------------------------------ */
 /* Targets                                                             */
 /* ------------------------------------------------------------------ */
 
-static void run_target(const char *slot, const char *target) {
+static void run_target(const char *slot, const char *wslot,
+                       const char *target) {
   if (!strcmp(target, "tags")) {
     MetaTags t;
     meta_read_tags(slot, &t);
@@ -350,11 +480,48 @@ static void run_target(const char *slot, const char *target) {
   } else if (!strcmp(target, "favorites")) {
     GHashTable *h = favorites_load(slot);
     g_hash_table_destroy(h);
+  } else if (!strcmp(target, "w_tags")) {
+    /* The writers rename over their target: they consume a scratch copy,
+     * leaving the slot the pristine mutant fuzz_last.txt points at. */
+    if (!slot_to_wslot(slot, wslot))
+      return;
+    MetaTagChanges ch;
+    memset(&ch, 0, sizeof(ch));
+    ch.title = pick_change();
+    ch.artist = pick_change();
+    ch.album = pick_change();
+    ch.album_artist = pick_change();
+    ch.track = pick_change();
+    ch.disc = pick_change();
+    ch.date = pick_change();
+    ch.genre = pick_change();
+    ch.comment = pick_change();
+    meta_write_tags(wslot, &ch);
+  } else if (!strcmp(target, "w_cover")) {
+    if (!slot_to_wslot(slot, wslot))
+      return;
+    const GByteArray *src =
+        g_ptr_array_index(g_imgs, g_random_int_range(0, g_imgs->len));
+    GByteArray *img = g_byte_array_new();
+    g_byte_array_append(img, src->data, src->len);
+    if (g_random_int_range(0, 100) < 50)
+      mutate_image(img); /* half the draws fuzz the sniffer itself */
+    char *b64 = g_base64_encode((const char *)img->data, img->len);
+    meta_write_cover(wslot, b64, 0);
+    g_free(b64);
+    g_byte_array_unref(img);
+  } else if (!strcmp(target, "w_remove")) {
+    if (!slot_to_wslot(slot, wslot))
+      return;
+    meta_write_cover(wslot, NULL, 1);
   }
 }
 
-static const char *TARGETS[] = {"tags", "cover", "duration", "m3u",
-                                "favorites", NULL};
+/* Read targets first (they must see the pristine slot even if the write
+ * targets' scratch-copy discipline ever changes), writers last. */
+static const char *TARGETS[] = {"tags",     "cover",     "duration", "m3u",
+                                "favorites", "w_tags",  "w_cover",
+                                "w_remove", NULL};
 
 /* ------------------------------------------------------------------ */
 /* Driver                                                              */
@@ -411,6 +578,7 @@ int main(int argc, char **argv) {
   }
   char *slot = g_build_filename(tmp, "fuzz_slot.bin", NULL);
   char *last = g_build_filename(tmp, "fuzz_last.txt", NULL);
+  char *wslot = g_build_filename(tmp, "fuzz_wslot.bin", NULL);
 
   /* Corpus: every media/playlist fixture in the dir, name-sorted so the
    * seed fully determines the run. */
@@ -445,6 +613,12 @@ int main(int argc, char **argv) {
   }
   g_ptr_array_sort(corpus, cmp_corpus);
 
+  /* Writer-fuzz inputs: cover-image fixtures + the long-value blobs. */
+  g_imgs = g_ptr_array_new_with_free_func(img_free);
+  load_cover_fixtures(corpus_dir);
+  build_blob(&g_blob_1k, 1024);
+  build_blob(&g_blob_64k, 65536);
+
   g_printerr("[fuzz] start: %u corpus files, %u iters/file/pass, base seed %u, "
              "budget %us, tmp %s\n",
              corpus->len, iters, base_seed, seconds, tmp);
@@ -469,7 +643,7 @@ int main(int argc, char **argv) {
                             b->len, NULL);
         for (int t = 0; TARGETS[t]; t++) {
           mark(last, pseed, pass, it, cf->name, TARGETS[t], slot);
-          run_target(slot, TARGETS[t]);
+          run_target(slot, wslot, TARGETS[t]);
         }
         total++;
         g_byte_array_unref(b);
@@ -499,12 +673,17 @@ done:
      * gets here, so the slot + pointer survive for the bug report. The
      * Fuzz workflow points FUZZ_TMP at the repo and keeps everything. */
     unlink(slot);
+    unlink(wslot);
     unlink(last);
     rmdir(tmp);
   }
   g_free(slot);
+  g_free(wslot);
   g_free(last);
   g_free(tmp);
   g_ptr_array_free(corpus, TRUE); /* corpus_file_free per entry */
+  g_ptr_array_free(g_imgs, TRUE); /* g_byte_array_unref per entry */
+  g_free(g_blob_1k);
+  g_free(g_blob_64k);
   return 0;
 }

@@ -255,19 +255,21 @@ add_test(NAME smart
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_smart)
 
-# Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4): in-process mutation
-# fuzzer over the three pure parser modules — metadata.cpp through its C
-# ABI, m3u.c and favorites.c — the untrusted-input surfaces reachable
-# without GTK. Under the sanitizers build any memory error aborts, and the
-# driver records the exact mutant + target before every call
-# ($FUZZ_TMP/fuzz_last.txt + fuzz_slot.bin), so a crashing run leaves a
-# reproducible input behind. The config/session loaders behind playlist.c
-# are fuzzed through the real binary by tests/fuzz_config.sh; the Fuzz
-# workflow (workflow_dispatch + weekly cron) runs both with a minutes
-# budget. CTest gets the same binary as a smoke suite: a small iteration
-# count, seconds long, catching regressions on every push.
+# Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4) extended with the
+# writer pass (0.3.0 §3): in-process mutation fuzzer over the pure parser
+# modules — metadata.cpp through its C ABI, m3u.c and favorites.c — plus
+# the tag writers (tagwrite.cpp: meta_write_tags/meta_write_cover over the
+# same mutants, into a scratch copy), the untrusted-input surfaces
+# reachable without GTK. Under the sanitizers build any memory error
+# aborts, and the driver records the exact mutant + target before every
+# call ($FUZZ_TMP/fuzz_last.txt + fuzz_slot.bin), so a crashing run leaves
+# a reproducible input behind. The config/session loaders behind
+# playlist.c are fuzzed through the real binary by tests/fuzz_config.sh;
+# the Fuzz workflow (workflow_dispatch + weekly cron) runs both with a
+# minutes budget. CTest gets the same binary as a smoke suite: a small
+# iteration count, seconds long, catching regressions on every push.
 add_executable(test_fuzz tests/fuzz_driver.c src/metadata.cpp src/m3u.c
-                                              src/favorites.c)
+                                              src/favorites.c src/tagwrite.cpp)
 target_include_directories(test_fuzz PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test_fuzz PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
