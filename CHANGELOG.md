@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+Cascara 0.3.0 is about owning your library's metadata — fix tags,
+cover art and genres in the app instead of reaching for a second tool —
+and it ships crossfade, the carry-over from 0.2.0.
+
 ### Added
 
 - Crossfade (RELEASE_GOALS 0.3.0 §4): overlap the outgoing and incoming
@@ -17,6 +23,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fade, seeking unwinds it smoothly; suppressed on the last track with
   repeat off, disabled on repeat-one, skipped when the incoming track is
   too short to cover the window. Persisted in settings.
+- Tag writing (RELEASE_GOALS 0.3.0 §1): Cascara can now write tags,
+  not just read them — a new atomic writer behind a C ABI. ID3v2.3/.4
+  frames are preserved byte-for-byte, and tag variants it cannot safely
+  rewrite (v2.2, unsynchronisation, extended headers, compressed or
+  encrypted frames) are refused rather than mangled; edits that fit the
+  existing tag region never move the audio, and untagged MP3s get a
+  synthesized v2.3 tag. Ogg (Vorbis/Opus) comment edits are surgical
+  byte overwrites across the packet's page slices when size-neutral and
+  a CRC-correct repack otherwise; FLAC rewrites the comment header with
+  a block-table update. Coverage matches the reader exactly — MP3
+  (ID3v2) and OGG/FLAC (Vorbis comments, incl. Opus); MP4/M4A/MKA, WAV,
+  ID3v1 and APE are out of scope, and the editor stays disabled for
+  files outside the written formats. Cross-checked against mutagen and
+  ffprobe, and pinned by a 16-test round-trip/refusal suite.
+- Genre field (RELEASE_GOALS 0.3.0 §1): readers now surface genre.
+  ID3v2 TCON resolves through the extended ID3v1 genre table — bare,
+  parenthesized, stacked-with-free-text and RX/CR single-letter forms,
+  numeric references mapped to names exactly as mutagen and taglib do —
+  while Vorbis GENRE passes through verbatim. The Edit Tags dialog
+  (§2) is where genre becomes visible and editable.
 - Edit Tags dialog (RELEASE_GOALS 0.3.0 §2): single-track and bulk editing
   of title, artist, album, album artist, track, disc, date, genre and
   comment over the §1 writers, with a review-first companion "Guess tags…"
