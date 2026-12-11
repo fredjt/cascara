@@ -170,6 +170,7 @@ typedef struct {
   GtkAdjustment *pos_adj;
   GtkWidget *volume_scale;
   GtkWidget *xfade_spin;    /* crossfade seconds 0-10 (RELEASE_GOALS 0.3.0 §4) */
+  GtkWidget *xfade_button;  /* menu button opening the crossfade popover */
   GtkWidget *mute_button;
   GtkWidget *mute_icon;      /* image inside mute_button */
   GtkWidget *loudnorm_button; /* loudness normalization toggle (RELEASE_GOALS §1) */

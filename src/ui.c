@@ -1351,7 +1351,12 @@ gboolean on_tick(gpointer user_data) {
   double prewarm_margin = PREWARM_MARGIN;
   if (w->crossfade_s + 2.0 > prewarm_margin)
     prewarm_margin = w->crossfade_s + 2.0;
+  /* Not while a crossfade is active: the claimed incoming track IS the
+   * next track, and re-prewarming it would build a duplicate pipeline that
+   * player_destroy then drops at the hand-over (seen under ASan: the
+   * transition after the hand-over lost its prewarm entirely). */
   if (w->player.state == PL_PLAYING && dur > 0 && pos >= 0 &&
+      !w->player.xfade_active &&
       dur - pos <= prewarm_margin && !atomic_load(&w->player.prewarm_active) &&
       !gap_prewarm_ready(w))
     prewarm_start(w);
@@ -2290,14 +2295,42 @@ void build_window(AppWin *w) {
 
   /* Crossfade (RELEASE_GOALS 0.3.0 §4): overlap seconds 0-10 between tracks;
    * 0 = off (default). Value is set before the signal connects so startup
-   * does not fire a spurious settings_save. */
+   * does not fire a spurious settings_save.
+   *
+   * The spin lives in a popover hung off a small menu button on the controls
+   * row: a GtkSpinButton's minimum width is 142 px on this GTK (and
+   * size_request cannot pull it below its own minimum), while the controls
+   * row sets the window's minimum width — inline, it clamped a restored
+   * 900 px window to ~1025 px and broke the 0.2.0 §3 geometry-restore
+   * probe. A popover surface is anchored to its button and does not
+   * constrain the window's size at all. */
   w->xfade_spin = gtk_spin_button_new_with_range(0, 10, 1);
   gtk_spin_button_set_digits(GTK_SPIN_BUTTON(w->xfade_spin), 0);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(w->xfade_spin), w->crossfade_s);
-  gtk_widget_set_size_request(w->xfade_spin, 56, -1);
-  gtk_widget_set_tooltip_text(w->xfade_spin,
-      _("Crossfade seconds: overlap the outgoing and incoming tracks (0 = off)"));
   g_signal_connect(w->xfade_spin, "value-changed", G_CALLBACK(on_xfade_changed), w);
+
+  GtkWidget *xfade_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+  gtk_widget_set_margin_start(xfade_box, 12);
+  gtk_widget_set_margin_end(xfade_box, 12);
+  gtk_widget_set_margin_top(xfade_box, 12);
+  gtk_widget_set_margin_bottom(xfade_box, 12);
+  GtkWidget *xfade_title = gtk_label_new(_("Crossfade (seconds)"));
+  gtk_label_set_xalign(GTK_LABEL(xfade_title), 0.0);
+  gtk_box_append(GTK_BOX(xfade_box), w->xfade_spin);
+  GtkWidget *xfade_hint = gtk_label_new(
+      _("Overlap the outgoing and incoming tracks. 0 = off."));
+  gtk_label_set_wrap(GTK_LABEL(xfade_hint), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(xfade_hint), 30);
+  gtk_label_set_xalign(GTK_LABEL(xfade_hint), 0.0);
+  gtk_box_append(GTK_BOX(xfade_box), xfade_hint);
+  GtkWidget *xfade_pop = gtk_popover_new();
+  gtk_popover_set_child(GTK_POPOVER(xfade_pop), xfade_box);
+
+  w->xfade_button = gtk_menu_button_new();
+  gtk_menu_button_set_label(GTK_MENU_BUTTON(w->xfade_button), _("xfade"));
+  gtk_menu_button_set_popover(GTK_MENU_BUTTON(w->xfade_button), xfade_pop);
+  gtk_widget_set_tooltip_text(w->xfade_button,
+      _("Crossfade seconds: overlap the outgoing and incoming tracks (0 = off)"));
 
   GtkWidget *transport = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_halign(transport, GTK_ALIGN_CENTER);
@@ -2305,7 +2338,7 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(transport), w->play_button);
   gtk_box_append(GTK_BOX(transport), next_btn);
 
-  GtkWidget *controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+  GtkWidget *controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
   gtk_widget_set_halign(controls, GTK_ALIGN_CENTER);
   gtk_box_append(GTK_BOX(controls), transport);
   gtk_box_append(GTK_BOX(controls), w->repeat_button);
@@ -2313,9 +2346,7 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(controls), w->loudnorm_button);
   gtk_box_append(GTK_BOX(controls), w->notify_button);
   gtk_box_append(GTK_BOX(controls), w->volume_scale);
-  GtkWidget *xfade_label = gtk_label_new(_("xfade"));
-  gtk_box_append(GTK_BOX(controls), xfade_label);
-  gtk_box_append(GTK_BOX(controls), w->xfade_spin);
+  gtk_box_append(GTK_BOX(controls), w->xfade_button);
   gtk_box_append(GTK_BOX(controls), w->mute_button);
 
   update_mode_buttons(w);

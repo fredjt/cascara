@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Crossfade E2E (RELEASE_GOALS 0.3.0 §4): run the player headless over the
-# three short fixtures with crossfade-seconds=3 seeded, and verify the fade
-# machinery actually runs end to end:
+# three 8 s xfade fixtures with crossfade-seconds=3 seeded, and verify the
+# fade machinery actually runs end to end:
 #   - "[xfade] fade began" + "[xfade] hand-over complete" for BOTH track
-#     transitions (the fixtures are ~1.5-2 s, shorter than the 3 s setting,
-#     so the position-driven ramp compresses to the outgoing track's
-#     remaining time — the began -> ramp -> hand-over path is the same one
-#     a real 3 s fade takes);
+#     transitions;
 #   - the hand-over advances the current track (track 2 becomes current);
 #   - no playback errors, no GLib criticals;
 #   - the setting round-trips through a real settings_save.
+# The fixtures are 8 s on purpose: this script also runs in the sanitizer
+# job, where EOS bus handling is measurably late (~0.5 s under ASan). With
+# the original ~1.5 s fixtures the incoming track had already reached its
+# end when the hand-over ran, so the NEXT transition fell back to gapless
+# and no second "hand-over complete" line was ever logged (caught by CI,
+# 2026-12-11). 8 s fixtures leave seconds of tail after each hand-over for
+# the fade window to open again, even with that delay.
 # The last track must NOT fade (repeat off: suppression) — covered by the
 # rules unit suite; here we only require the run to end cleanly.
 #
@@ -33,7 +37,7 @@ if [ -z "${DISPLAY:-}" ]; then
 fi
 export GDK_BACKEND=x11
 
-FIXTURES="testaudio/grp_n01.mp3 testaudio/grp_n02.mp3 testaudio/cov_mp3.mp3"
+FIXTURES="testaudio/xfade_a.mp3 testaudio/xfade_b.mp3 testaudio/xfade_c.mp3"
 
 CFG=$(mktemp -d); mkdir -p "$CFG/cascara"
 printf '[playback]\ncrossfade-seconds=3\ntrack-notifications=false\nvolume=0.0\n' \
@@ -61,8 +65,9 @@ if ! gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedes
   kill $APP 2>/dev/null; exit 1
 fi
 # Both transitions must fade and hand over; the last hand-over puts track 2
-# (the third fixture) in charge. 30 s ceiling: the fixtures are ~5 s total.
-for i in $(seq 1 100); do
+# (the third fixture) in charge. 60 s ceiling: the first hand-over lands
+# ~8 s into playback, the second ~16 s, plus ASan-slow startup.
+for i in $(seq 1 200); do
   grep -q 'hand-over complete: track 2' "$LOG" && break
   sleep 0.3
 done
@@ -82,6 +87,8 @@ grep -q 'crossfade-seconds=3' "$CFG/cascara/settings.ini" \
   || { echo "FAIL: setting did not round-trip"; FAIL=1; }
 if [ "$FAIL" = 0 ]; then
   echo "PASS: $BEGUN fades, $HAND hand-overs, track 2 current, setting persisted"
+else
+  echo "--- app log ---"; cat "$LOG"
 fi
 exit $FAIL
 RUN1

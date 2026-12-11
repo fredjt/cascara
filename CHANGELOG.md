@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Crossfade (RELEASE_GOALS 0.3.0 §4): overlap the outgoing and incoming
-  tracks by 0–10 s (default off; spin button beside the volume slider).
+  tracks by 0–10 s (default off; an "xfade" menu button beside the volume
+  slider opens a popover with the seconds spin button — the spin's 142 px
+  minimum width would otherwise clamp the restored window geometry).
   Linear gain ramp on the prewarmed next pipeline — pause freezes the
   fade, seeking unwinds it smoothly; suppressed on the last track with
   repeat off, disabled on repeat-one, skipped when the incoming track is
