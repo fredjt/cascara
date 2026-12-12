@@ -949,10 +949,13 @@ static void test_scan_plan(void) {
   e = stat_entry(f_ret2);
   seed_store(lib, f_ret2, "Ret2", e->mtime_us - 1000000, e->size, TRUE);
   g_free(e);
-  seed_store(lib, g_build_filename(music, "gone.mp3", NULL), "Gone",
-             111, 1, FALSE);
-  seed_store(lib, g_build_filename(music, "gone2.mp3", NULL), "Gone2",
-             222, 2, TRUE); /* already flagged, still gone → silent */
+  /* seed_store borrows its path — own it here, free after (LSan). */
+  char *g_gone = g_build_filename(music, "gone.mp3", NULL);
+  char *g_gone2 = g_build_filename(music, "gone2.mp3", NULL);
+  seed_store(lib, g_gone, "Gone", 111, 1, FALSE);
+  seed_store(lib, g_gone2, "Gone2", 222, 2, TRUE); /* already flagged, still gone → silent */
+  g_free(g_gone);
+  g_free(g_gone2);
   seed_store(lib, f_out, "Out", 333, 3, FALSE);
 
   /* The stored side: the app's main-thread snapshot of the folder. */
@@ -974,12 +977,21 @@ static void test_scan_plan(void) {
   /* index (sorted by path): c.mp3 (new), ret2.mp3 (stale+flagged),
    * sub/b.mp3 (fingerprint moved). */
   assert(plan->index->len == 3);
-  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[0])->path,
-                    library_normalize_path(f_c)));
-  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[1])->path,
-                    library_normalize_path(f_ret2)));
-  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[2])->path,
-                    library_normalize_path(f_b)));
+  /* Owned expected keys: normalizing inline inside an assert leaks the
+   * realpath buffer (LSan, CI sanitizers job). The (void) casts keep the
+   * NDEBUG release build's unused-variable warnings away. */
+  char *k_c = library_normalize_path(f_c);
+  char *k_ret2 = library_normalize_path(f_ret2);
+  char *k_b = library_normalize_path(f_b);
+  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[0])->path, k_c));
+  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[1])->path, k_ret2));
+  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[2])->path, k_b));
+  g_free(k_c);
+  g_free(k_ret2);
+  g_free(k_b);
+  (void)k_c;
+  (void)k_ret2;
+  (void)k_b;
   /* The found fingerprint rides along for the upsert. */
   {
     LibraryScanFound *fc = plan->index->pdata[0];
@@ -989,12 +1001,18 @@ static void test_scan_plan(void) {
   }
   /* unflag: ret.mp3 only (ret2.mp3's fingerprint moved → index). */
   assert(plan->unflag->len == 1);
-  assert(!g_strcmp0(plan->unflag->pdata[0], library_normalize_path(f_ret)));
+  char *k_ret = library_normalize_path(f_ret);
+  assert(!g_strcmp0(plan->unflag->pdata[0], k_ret));
+  g_free(k_ret);
+  (void)k_ret;
   /* flag: gone.mp3 only (gone2.mp3 is already flagged → silent). */
   assert(plan->flag->len == 1);
-  assert(!g_strcmp0(plan->flag->pdata[0],
-                    library_normalize_path(g_build_filename(music, "gone.mp3",
-                                                            NULL))));
+  char *s_gone = g_build_filename(music, "gone.mp3", NULL);
+  char *k_gone = library_normalize_path(s_gone);
+  g_free(s_gone); /* normalize does not take ownership of its argument */
+  assert(!g_strcmp0(plan->flag->pdata[0], k_gone));
+  g_free(k_gone);
+  (void)k_gone;
   /* a.mp3 is in none of the lists; the outsider never enters the plan. */
   library_scan_plan_free(plan);
 
@@ -1015,6 +1033,7 @@ static void test_scan_plan(void) {
   g_hash_table_destroy(stored);
   library_close(lib);
   rm_rf(dir);
+  g_free(dir);
   g_free(f_a);
   g_free(f_b);
   g_free(f_c);
@@ -1068,6 +1087,7 @@ static void test_scan_snapshot(void) {
 
   library_close(lib);
   rm_rf(dir);
+  g_free(dir);
   g_free(f1);
   g_free(f2);
   g_free(music);
@@ -1172,6 +1192,7 @@ static void test_apply_scan(void) {
   g_ptr_array_free(flag, TRUE);
   library_close(lib);
   rm_rf(dir);
+  g_free(dir);
   g_free(p_exist);
   g_free(p_flag);
   g_free(p_unflag);
