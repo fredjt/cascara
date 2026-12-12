@@ -325,6 +325,13 @@ popover row:selected {
   color: #ffffff;
 }
 
+/* Missing-flagged track (RELEASE_GOALS 0.4.0 §2 "Library view"): the file
+ * was gone at the last scan. Dimmed so a vanished row reads at a glance;
+ * the row tooltip says why, and playing it toasts and skips. */
+.track-missing {
+  opacity: 0.45;
+}
+
 /* Error toast (RELEASE_GOALS section 5): red-tinted banner over the playlist. */
 .toast {
   background-color: alpha(#3a1418, 0.94);

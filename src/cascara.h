@@ -141,6 +141,12 @@ typedef struct {
                       * usable tag or the peak guard capped it to nothing
                       * (RELEASE_GOALS 0.2.0 §2) */
   double duration;/* seconds, -1 if unknown */
+  /* Missing flag (RELEASE_GOALS 0.4.0 §2 "Library view"): the store says the
+   * file was gone at the last scan. Rows draw dimmed with a tooltip, and a
+   * play attempt toasts and skips instead of failing hard. FALSE for every
+   * track built from disk (g_new0 default); library_show() sets it from the
+   * store, and a completed scan mirrors flag changes onto live rows. */
+  gboolean missing;
 } Track;
 
 typedef enum { SORT_NONE = 0, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_LENGTH } SortColumn;
@@ -215,6 +221,12 @@ typedef struct {
    * follows the stars live (un-starring a row removes it). */
   GHashTable *favorites;    /* path -> GINT_TO_POINTER(1); owned, never NULL after favorites_init */
   gboolean favorites_view;
+  /* Library view (RELEASE_GOALS 0.4.0 §2): TRUE while the live list is the
+   * store rendered as a scratch, unbound view — every indexed track, the
+   * missing-flagged ones included. Re-clicking the picker's pinned "♫ Library"
+   * entry re-reads the store, so the view is a live reflection of it; it is
+   * never saved into a playlist, renamed or deleted (the Favorites rules). */
+  gboolean library_view;
   /* Smart playlists (RELEASE_GOALS 0.2.0 §1): saved rule sets (smart.h)
    * evaluated into a live view the way the Favorites view follows the
    * stars. smart_bound names the bound playlist while the view is live. */
@@ -400,6 +412,12 @@ gboolean favorites_is_starred(AppWin *w, const char *path);
 void favorites_toggle_path(AppWin *w, const char *path);
 void favorites_toggle_selected(AppWin *w);
 void favorites_show(AppWin *w);
+/* Library view (RELEASE_GOALS 0.4.0 §2): bind the whole store into the live
+ * list as a scratch, unbound view — the picker's pinned "♫ Library" entry.
+ * Rows come from the store (not a disk re-read), so missing-flagged tracks
+ * are listed with their stored metadata, dimmed. A no-op toast when the
+ * store could not be opened. */
+void library_show(AppWin *w);
 /* Tag editor dialog (RELEASE_GOALS 0.3.0 §2 "Edit Tags dialog"): edits the
  * tags of the selected tracks (the list box is multi-select; Ctrl+click adds
  * rows) or of the current track when nothing is selected. A no-op when the
@@ -419,6 +437,7 @@ void update_tagedit_button(AppWin *w);
 void prompt_filename_guess(AppWin *w);
 void update_guess_button(AppWin *w);
 void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data);
+void on_library_pick_clicked(GtkButton *btn, gpointer user_data);
 void smart_init(AppWin *w);
 void smart_show(AppWin *w, const char *name);
 void smart_filter_view(AppWin *w);

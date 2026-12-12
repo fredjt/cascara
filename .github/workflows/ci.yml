@@ -202,8 +202,10 @@ jobs:
       # rescanned at launch with no session files around (and picks up a
       # file added between restarts), and unregister leaves the folder's
       # tracks out of the store while the config dir and the audio stay
-      # untouched. See tests/library_e2e.sh; no audio needs to flow
-      # (nothing waits for EOS), but runs 1 and 3b start playback, so
+      # untouched. Run 5 covers the §2 Library view through the
+      # CASCARA_LIBVIEW_PROBE hook (lists the store, skips a missing row
+      # with a toast). See tests/library_e2e.sh; no audio needs to flow
+      # (nothing waits for EOS), but runs 1, 3b and 5 start playback, so
       # pulseaudio null-sink like the two E2Es above.
       - name: Library registration E2E
         env:

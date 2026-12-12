@@ -25,6 +25,13 @@
 #     the new ones — and a D-Bus Peer.Ping answered while the scan
 #     runs shows the main loop stayed responsive (§1 "Incremental
 #     scan": scans run in the background, UI stays responsive).
+#   run 5 (library view, §2): an isolated home with three fixture
+#     tracks. 5A indexes them; then one file is deleted and a probe
+#     launch (CASCARA_LIBVIEW_PROBE) waits for the scan to flag it,
+#     binds the Library view and asserts it lists all three rows with
+#     one missing — and that attempting the flagged row toasts and
+#     skips to a present file instead of failing hard. 5C restores the
+#     file: the flag clears and the view lists three undimmed rows.
 # Needs Xvfb + dbus-run-session, like tests/notify_e2e.sh. Audio does
 # not need to flow (nothing waits for EOS), but runs 1 and 3b start
 # playback with the opened files: on a card-less runner set
@@ -310,6 +317,95 @@ n4=$("$TOOL" "$DB" count)
 if grep -q "GLib-CRITICAL" "$T/app4.log" 2>/dev/null; then
   echo "FAIL run4: GLib-CRITICAL in the scan log"; fail=1
 fi
+
+echo "=== run 5: library view — lists the store, skips a missing row (§2) ==="
+# An isolated home of its own (the script's XDG exports above point at the
+# run 1-4 home): three fixture tracks, registered and indexed by a normal
+# launch, so the probe launches below assert against a known store.
+T5="$T/lv"
+mkdir -p "$T5/data/cascara" "$T5/cfg" "$T5/cache" "$T5/state" "$T5/music" || exit 1
+cp testaudio/grp_n01.mp3 "$T5/music/t1.mp3" || exit 1
+cp testaudio/grp_n02.mp3 "$T5/music/t2.mp3" || exit 1
+cp testaudio/cov_mp3.mp3 "$T5/music/t3.mp3" || exit 1
+DB2="$T5/data/cascara/library.db"
+XDG_DATA_HOME="$T5/data" XDG_CONFIG_HOME="$T5/cfg" \
+  "$TOOL" "$DB2" register "$(realpath "$T5/music")" || exit 1
+
+# 5A: normal launch — the launch rescan indexes the three fixture files.
+dbus-run-session -- bash -s "$DB2" "$T5" <<'RUN5A'
+DB="$1"; T5="$2"
+export XDG_DATA_HOME="$T5/data" XDG_CONFIG_HOME="$T5/cfg" \
+       XDG_CACHE_HOME="$T5/cache" XDG_STATE_HOME="$T5/state"
+if [ -n "${CASCARA_E2E_PULSE:-}" ]; then
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+    >/dev/null 2>&1 || true
+  sleep 1
+fi
+./build/cascara > "$T5/app5a.log" 2>&1 &
+APP=$!
+ok=0
+for _ in $(seq 1 60); do
+  gdbus call --session --dest org.freedesktop.DBus \
+    --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.ListNames 2>/dev/null |
+    grep -q "org.mpris.MediaPlayer2.cascara" && { ok=1; break; }
+  sleep 0.5
+done
+[ "$ok" = 1 ] || { echo "FAIL run5A: MPRIS name never appeared"; cat "$T5/app5a.log"; kill $APP 2>/dev/null; exit 1; }
+n=0
+for _ in $(seq 1 60); do
+  n=$("$PWD/build/library_tool" "$DB" count 2>/dev/null || echo 0)
+  [ "$n" -ge 3 ] && break
+  sleep 0.5
+done
+echo "run5A store count: $n"
+sleep 1
+kill $APP 2>/dev/null
+wait 2>/dev/null
+RUN5A
+n=$("$TOOL" "$DB2" count)
+[ "$n" -eq 3 ] || { echo "FAIL run5A: expected 3 tracks, got $n"; fail=1; }
+
+# 5B: t2 vanishes. The probe launch waits for the rescan (which flags it),
+# binds the Library view and reports what it holds: the view must list all
+# three indexed rows with exactly one missing, and attempting the flagged
+# row must toast "File missing" and land on a present file — the §2 DoD's
+# delete-file-then-play fixture. The probe quits the app by itself.
+rm -f "$T5/music/t2.mp3" || exit 1
+dbus-run-session -- bash -s "$DB2" "$T5" <<'RUN5B'
+DB="$1"; T5="$2"
+export XDG_DATA_HOME="$T5/data" XDG_CONFIG_HOME="$T5/cfg" \
+       XDG_CACHE_HOME="$T5/cache" XDG_STATE_HOME="$T5/state"
+if [ -n "${CASCARA_E2E_PULSE:-}" ]; then
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+    >/dev/null 2>&1 || true
+  sleep 1
+fi
+export CASCARA_LIBVIEW_PROBE=1
+timeout 120 ./build/cascara > "$T5/app5b.log" 2>&1
+echo "run5B app exit: $?"
+RUN5B
+grep -q "\[libview\] rows=3 missing=1" "$T5/app5b.log" \
+  || { echo "FAIL run5B: view did not list the store with the missing row"; cat "$T5/app5b.log"; fail=1; }
+line=$(grep "\[libview\]" "$T5/app5b.log" | head -1)
+echo "$line" | grep -q "File missing" \
+  || { echo "FAIL run5B: playing the flagged row did not toast"; fail=1; }
+echo "$line" | grep -q "current=.*t3\.mp3" \
+  || { echo "FAIL run5B: playback did not skip to a present file"; fail=1; }
+
+# 5C: the file comes back — the scan (or the session-restore upsert) clears
+# the flag, and the view lists three undimmed rows with no play attempt.
+cp testaudio/grp_n02.mp3 "$T5/music/t2.mp3" || exit 1
+dbus-run-session -- bash -s "$DB2" "$T5" <<'RUN5C'
+DB="$1"; T5="$2"
+export XDG_DATA_HOME="$T5/data" XDG_CONFIG_HOME="$T5/cfg" \
+       XDG_CACHE_HOME="$T5/cache" XDG_STATE_HOME="$T5/state"
+export CASCARA_LIBVIEW_PROBE=1
+timeout 120 ./build/cascara > "$T5/app5c.log" 2>&1
+echo "run5C app exit: $?"
+RUN5C
+grep -q "\[libview\] rows=3 missing=0 played=none" "$T5/app5c.log" \
+  || { echo "FAIL run5C: flag did not clear when the file came back"; cat "$T5/app5c.log"; fail=1; }
 
 if [ "$fail" = 0 ]; then
   echo "library E2E ok"

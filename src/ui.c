@@ -787,6 +787,36 @@ void gap_cancel(AppWin *w) {
 
 void select_and_play(AppWin *w, guint index) {
   if (index >= g_list_length(w->tracks)) return;
+
+  /* Missing-file guard (RELEASE_GOALS 0.4.0 §2 "Library view"): a row whose
+   * file is gone must not hand the pipeline a path that cannot open. Toast
+   * and skip forward to the next track whose file IS there — wrapping at the
+   * list end, bounded so an all-missing list cannot spin. When nothing is
+   * playable, stay put: the row keeps its flag until the file comes back
+   * (the store clears it on the next scan that finds the file). */
+  {
+    guint n = g_list_length(w->tracks);
+    Track *t0 = g_list_nth_data(w->tracks, index);
+    if (t0 && !g_file_test(t0->path, G_FILE_TEST_IS_REGULAR)) {
+      char *msg = g_strdup_printf(_(("File missing: %s")),
+                                  t0->title[0] ? t0->title : t0->path);
+      show_toast(w, msg);
+      g_free(msg);
+      guint target = G_MAXUINT;
+      for (guint i = 1; i < n; i++) {
+        guint cand = (index + i) % n;
+        Track *tc = g_list_nth_data(w->tracks, cand);
+        if (tc && g_file_test(tc->path, G_FILE_TEST_IS_REGULAR)) {
+          target = cand;
+          break;
+        }
+      }
+      if (target == G_MAXUINT)
+        return; /* nothing playable anywhere: stay put */
+      index = target;
+    }
+  }
+
   seek_cancel(w); /* the new track invalidates any in-flight user seek */
 
   /* Gapless fast path: if this track's pipeline was pre-rolled to PAUSED in
@@ -914,6 +944,30 @@ void auto_advance(AppWin *w) {
    * the prewarm generation, so claim the warm pipeline BEFORE destroying. */
   GstElement *warm = NULL;
   int next = pick_next(w);
+  /* Missing-file guard, same rule as select_and_play (0.4.0 §2): the queue
+   * can hand EOS a flagged-missing row — toast and move on instead of
+   * building a pipeline that cannot open. Nothing left playable falls
+   * through to the stop branch below. */
+  if (next >= 0) {
+    guint n = g_list_length(w->tracks);
+    Track *nt = g_list_nth_data(w->tracks, (guint)next);
+    if (nt && !g_file_test(nt->path, G_FILE_TEST_IS_REGULAR)) {
+      char *msg = g_strdup_printf(_(("File missing: %s")),
+                                  nt->title[0] ? nt->title : nt->path);
+      show_toast(w, msg);
+      g_free(msg);
+      guint target = G_MAXUINT;
+      for (guint i = 1; i < n; i++) {
+        guint cand = ((guint)next + i) % n;
+        Track *tc = g_list_nth_data(w->tracks, cand);
+        if (tc && g_file_test(tc->path, G_FILE_TEST_IS_REGULAR)) {
+          target = cand;
+          break;
+        }
+      }
+      next = (target == G_MAXUINT) ? -1 : (int)target;
+    }
+  }
   if (next == -2) {
     /* repeat-one: replay the current track in place. The seek must be
      * deferred to the next main-loop iteration: doing it synchronously
@@ -1602,9 +1656,10 @@ void clear_live_playlist(AppWin *w) {
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
   w->current = G_MAXUINT;
-  /* Leaving whatever list was showing, the Favorites view goes with it
-   * (favorites_show() re-arms the flag right after its own clear). */
+  /* Leaving whatever list was showing, the Favorites and Library views go
+   * with it (their show functions re-arm the flags right after the clear). */
   w->favorites_view = FALSE;
+  w->library_view = FALSE;
   invalidate_queue(w);
   rebuild_playlist_rows(w); /* empties the listbox, drops the album groups */
   gtk_adjustment_set_value(w->pos_adj, 0);
@@ -1806,9 +1861,14 @@ static gboolean libscan_folder_busy(const char *folder) {
  * re-evaluates, rows rebuild, now-playing labels follow. Duration is
  * only overwritten when the new read actually got one (-1 keeps a known
  * value); strings are replaced even when empty — an externally stripped
- * tag shows the filename, the playlist's existing fallback. */
+ * tag shows the filename, the playlist's existing fallback. The missing
+ * flags mirror too (RELEASE_GOALS 0.4.0 §2 "Library view"): a flagged row
+ * dims, an unflagged one — the file came back — un-dims, and an upsert
+ * clears a stale flag, so an open Library view stays honest without a
+ * rebuild. Flag-only scans (deletions) reach this too: the guard below no
+ * longer requires recs. */
 static void scan_refresh_tracks(AppWin *w, LibScanJob *job) {
-  if (!job->recs || job->recs->len == 0 || !w->tracks)
+  if (!w->tracks)
     return;
   GHashTable *by_path = g_hash_table_new(g_str_hash, g_str_equal);
   for (GList *l = w->tracks; l; l = l->next) {
@@ -1840,7 +1900,22 @@ static void scan_refresh_tracks(AppWin *w, LibScanJob *job) {
     t->rg_gain_db = r->meta.rg_gain_db;
     if (r->meta.duration >= 0)
       t->duration = r->meta.duration;
+    if (t->missing) { /* the scan found the file on disk */
+      t->missing = FALSE;
+    }
     changed = TRUE;
+  }
+  /* Flag lists: no metadata to mirror, just the dim state of the rows. */
+  for (gint s = 0; s < 2; s++) {
+    GPtrArray *paths = s ? job->unflag : job->flag;
+    gboolean miss = (s == 0);
+    for (guint i = 0; paths && i < paths->len; i++) {
+      Track *t = g_hash_table_lookup(by_path, (const char *)paths->pdata[i]);
+      if (t && t->missing != miss) {
+        t->missing = miss;
+        changed = TRUE;
+      }
+    }
   }
   g_hash_table_destroy(by_path);
   if (!changed)
@@ -2904,6 +2979,58 @@ gboolean geom_probe_cb(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+/* Library-view probe (RELEASE_GOALS 0.4.0 §2 E2E): CASCARA_LIBVIEW_PROBE=1
+ * makes the window, once the launch rescan has settled, bind the Library
+ * view and report what it holds — row and missing counts, and the outcome
+ * of attempting to play a missing-flagged row (the toast + skip guard) —
+ * then quit. The headless counterpart of the geometry probe: the line is
+ * what tests/library_e2e.sh asserts on. Polls while scan jobs are in
+ * flight so the view never binds against a half-updated store. */
+static gboolean libview_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  static int ticks = 0;
+  if (++ticks > 150) { /* ~60 s: the scans never settled */
+    g_printerr("[libview] probe timed out waiting for the launch scan\n");
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  if (libscan_running || g_queue_get_length(libscan_queue()) > 0)
+    return G_SOURCE_CONTINUE; /* still scanning: retry */
+
+  library_show(w);
+  guint n_rows = g_list_length(w->tracks);
+  guint n_missing = 0, mi = G_MAXUINT;
+  guint i = 0;
+  for (GList *l = w->tracks; l; l = l->next, i++) {
+    Track *t = l->data;
+    if (t->missing) {
+      n_missing++;
+      if (mi == G_MAXUINT)
+        mi = i;
+    }
+  }
+  if (mi != G_MAXUINT) {
+    /* The DoD's delete-file-then-play fixture: attempting the flagged row
+     * must toast and land on a present file, not fail hard. Read the toast
+     * right after the call: the skip toast is up synchronously, before any
+     * bus message from the newly started pipeline could replace it. */
+    select_and_play(w, mi);
+    const char *toast = w->toast_label
+                            ? gtk_label_get_text(GTK_LABEL(w->toast_label))
+                            : "";
+    Track *cur = w->current != G_MAXUINT
+                     ? g_list_nth_data(w->tracks, w->current) : NULL;
+    g_printerr("[libview] rows=%u missing=%u played=%u current=%s toast=%s\n",
+               n_rows, n_missing, mi, cur ? cur->path : "(none)", toast);
+  } else {
+    g_printerr("[libview] rows=%u missing=0 played=none\n", n_rows);
+  }
+  if (w->app)
+    g_application_quit(G_APPLICATION(w->app));
+  return G_SOURCE_REMOVE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
   /* Position restore and the drift-guard capture are X11-only: on Wayland
@@ -2918,6 +3045,8 @@ void on_window_map(GtkWidget *win, gpointer user_data) {
   }
   if (g_getenv("CASCARA_GEOM_PROBE"))
     g_timeout_add(1500, geom_probe_cb, w);
+  if (g_getenv("CASCARA_LIBVIEW_PROBE"))
+    g_timeout_add(400, libview_probe_cb, w);
 }
 
 void build_window(AppWin *w) {

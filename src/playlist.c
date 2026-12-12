@@ -28,6 +28,7 @@
 #include "nameguess.h"
 #include "m3u.h"
 #include "favorites.h"
+#include "library.h"
 #include "mpris.h"
 
 #ifndef G_FUNC
@@ -437,6 +438,19 @@ GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
   gtk_widget_add_css_class(name, "track-name");
   if (t->artist[0])
     gtk_widget_set_tooltip_text(name, t->artist);
+
+  /* Missing-flagged track (RELEASE_GOALS 0.4.0 §2 "Library view"): the file
+   * was gone at the last scan. The row keeps its stored metadata but draws
+   * dimmed, and the tooltip says why — hovering the labels keeps their own
+   * hints, so the missing note goes on the row and its box (the areas the
+   * labels do not cover). Playing one toasts and skips (select_and_play). */
+  if (t->missing) {
+    gtk_widget_add_css_class(row, "track-missing");
+    gtk_widget_set_tooltip_text(row, _(("File missing — the file is no "
+                                        "longer on disk")));
+    gtk_widget_set_tooltip_text(box, _(("File missing — the file is no "
+                                        "longer on disk")));
+  }
 
   /* Album column (RELEASE_GOALS §2). A fixed-width, end-ellipsized column so
    * the rows stay aligned; an untagged track shows a dash rather than a hole.
@@ -951,7 +965,12 @@ guint write_path_keys(GKeyFile *kf, const char *group, AppWin *w) {
   for (GList *l = w->tracks; l; l = l->next, i++) {
     Track *t = l->data;
     char *key = g_strdup_printf("path%u", i);
-    g_key_file_set_string(kf, group, key, session_store_path(t->path));
+    /* g_key_file_set_string copies; session_store_path() hands back a fresh
+     * allocation (strdup/realpath/build_filename) that would otherwise leak
+     * on every save — caught by LSan on the 0.4.0 §2 library-view probe. */
+    char *stored = session_store_path(t->path);
+    g_key_file_set_string(kf, group, key, stored);
+    g_free(stored);
     g_free(key);
   }
   return i;
@@ -1189,6 +1208,9 @@ void update_playlist_header(AppWin *w) {
   if (w->favorites_view) {
     g_string_append(s, " \342\200\224 "); /* — */
     g_string_append(s, _("\342\230\205 Favorites")); /* ★ Favorites */
+  } else if (w->library_view) {
+    g_string_append(s, " \342\200\224 "); /* — */
+    g_string_append(s, _("\342\231\253 Library")); /* ♫ Library */
   } else if (w->smart_bound && w->smart_bound[0]) {
     g_string_append_printf(s, " \342\200\224 %s", w->smart_bound); /* — */
   } else if (w->playlist_name && w->playlist_name[0]) {
@@ -1248,6 +1270,76 @@ void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data) {
   AppWin *w = user_data;
   gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
   favorites_show(w);
+}
+
+/* ---- the Library view (RELEASE_GOALS 0.4.0 §2) ----------------------- */
+
+/* Bind the whole store into the live list as a scratch, unbound view — what
+ * the picker's pinned "♫ Library" entry does. Unlike favorites_show() the
+ * rows come from the STORE, not from a disk re-read: every indexed track is
+ * listed — missing-flagged ones included, with their stored metadata (the
+ * scans keep it fresh) — so the view works even for files that are gone.
+ * Re-clicking the entry re-reads the store, which is how the view stays a
+ * live reflection of it; a completed scan also mirrors metadata and flag
+ * changes onto the live rows (scan_refresh_tracks). The view is never saved
+ * into a playlist, renamed or deleted (the Favorites rules — and "Library"
+ * is a reserved name too). */
+void library_show(AppWin *w) {
+  if (!w->lib) {
+    /* The store could not be opened at launch: the picker does not offer
+     * the entry, so this is belt-and-braces only. */
+    show_toast(w, _(("The library store is not available")));
+    return;
+  }
+  /* Query BEFORE touching the live list: a failed read must leave whatever
+   * is showing exactly as it was. */
+  GError *err = NULL;
+  GPtrArray *arr = library_list_all(w->lib, &err);
+  if (!arr) {
+    g_warning("[cascara] library list failed: %s",
+              err ? err->message : "unknown error");
+    show_toast(w, _(("Could not read the library")));
+    g_clear_error(&err);
+    return;
+  }
+
+  if (w->playlist_name && w->playlist_name[0])
+    bind_playlist(w, NULL); /* the view must never be poured into a playlist */
+  clear_live_playlist(w); /* also resets favorites_view and library_view */
+  w->library_view = TRUE;
+
+  for (guint i = 0; i < arr->len; i++) {
+    LibraryTrack *lt = arr->pdata[i];
+    Track *t = g_new0(Track, 1);
+    t->path = g_strdup(lt->path);
+    t->title = g_strdup(lt->title);
+    t->artist = g_strdup(lt->artist);
+    t->album = g_strdup(lt->album);
+    t->album_artist = g_strdup(lt->album_artist);
+    t->date = g_strdup(lt->date);
+    t->genre = g_strdup(lt->genre);
+    t->track = lt->track;
+    t->disc = lt->disc;
+    t->rg_gain_db = lt->rg_gain_db;
+    t->duration = lt->duration;
+    t->missing = lt->missing;
+    w->tracks = g_list_append(w->tracks, t);
+  }
+  g_ptr_array_free(arr, TRUE);
+
+  invalidate_queue(w);
+  rebuild_playlist_rows(w);
+  save_session(w); /* the view is session state, like any list (§2 DoD) */
+  update_playlist_header(w); /* "Playlist — ♫ Library" */
+  if (gap_debug())
+    g_printerr("[library] view: %u rows\n", g_list_length(w->tracks));
+}
+
+void on_library_pick_clicked(GtkButton *btn, gpointer user_data) {
+  (void)btn;
+  AppWin *w = user_data;
+  gtk_widget_set_visible(w->playlist_popover, FALSE); /* picker done */
+  library_show(w);
 }
 
 /* ---- Smart playlists (RELEASE_GOALS 0.2.0 §1) ------------------------- */
@@ -1504,12 +1596,14 @@ static void on_smart_editor_save(GtkButton *btn, gpointer user_data) {
     return; /* the dialog stays open to fix the name */
   }
   /* Same reserved-name rule as named playlists: two "Favorites" rows in the
-   * picker would be a lie (RELEASE_GOALS 0.2.0 §1). */
-  if (!g_ascii_strcasecmp(name, "Favorites")) {
+   * picker would be a lie (RELEASE_GOALS 0.2.0 §1), and so would a smart
+   * playlist sharing the pinned view's "Library" name (0.4.0 §2). */
+  if (!g_ascii_strcasecmp(name, "Favorites") ||
+      !g_ascii_strcasecmp(name, "Library")) {
     show_alert_on(dlg, _("Name reserved"),
-                  g_strdup(_(("\342\200\234Favorites\342\200\235 is the built-in "
-                              "favorites view; a smart playlist cannot use that "
-                              "name.")))); /* “ ” */
+                  g_strdup(_(("\342\200\234Favorites\342\200\235 and \342\200\234Library\342\200\235 are the "
+                              "built-in views; a smart playlist cannot use "
+                              "those names.")))); /* “ ” */
     g_free(name);
     return;
   }
@@ -2776,13 +2870,15 @@ void on_name_prompt_ok(GtkButton *b, gpointer user_data) {
     show_alert_on(dlg, _("Invalid playlist name"), error);
     return; /* the prompt stays open to fix the name */
   }
-  /* "Favorites" is the pinned built-in view (RELEASE_GOALS 0.2.0 §1): it
-   * cannot be renamed or deleted, and a saved playlist may not take the
-   * name either — otherwise the picker would show two "Favorites". */
-  if (!g_ascii_strcasecmp(name, "Favorites")) {
+  /* "Favorites" (RELEASE_GOALS 0.2.0 §1) and "Library" (0.4.0 §2) are the
+   * pinned built-in views: they cannot be renamed or deleted, and a saved
+   * playlist may not take either name — otherwise the picker would show two
+   * rows that look like the same thing. */
+  if (!g_ascii_strcasecmp(name, "Favorites") ||
+      !g_ascii_strcasecmp(name, "Library")) {
     show_alert_on(dlg, _("Name reserved"),
-                  g_strdup(_(("\342\200\234Favorites\342\200\235 is the built-in "
-                              "favorites view; a playlist cannot use that name."))));
+                  g_strdup(_(("\342\200\234Favorites\342\200\235 and \342\200\234Library\342\200\235 are the built-in "
+                              "views; a playlist cannot use those names."))));
     g_free(name);
     return;
   }
@@ -3062,6 +3158,45 @@ void refresh_playlist_menu(AppWin *w) {
    * list to a sliver and clipped rows. A minimum height keeps the list and
    * the action buttons at natural sizes; an over-tall popover simply overflows
    * the window edge, which it is free to draw over. */
+
+  /* Pinned Library entry (RELEASE_GOALS 0.4.0 §2 "Library view"): the very
+   * first row, above ★ Favorites — the whole store as a live, unbound view
+   * with its entry count. Hidden when the store could not be opened (the
+   * player never depends on it), never renamable/deletable, and "Library" is
+   * a reserved name just like "Favorites" (on_name_prompt_ok). */
+  if (w->lib) {
+    GError *lerr = NULL;
+    gint64 n_lib = library_count(w->lib, &lerr);
+    if (lerr)
+      g_clear_error(&lerr);
+    if (n_lib < 0)
+      n_lib = 0;
+    char *lib_label = n_lib > 0
+                          ? g_strdup_printf(_("\342\231\253 Library (%" G_GINT64_FORMAT ")"), n_lib) /* ♫ */
+                          : g_strdup(_("\342\231\253 Library")); /* ♫ */
+    GtkWidget *lib_btn = gtk_button_new_with_label(lib_label);
+    g_free(lib_label);
+    gtk_widget_add_css_class(lib_btn, "flat");
+    gtk_widget_add_css_class(lib_btn, "playlist-pick");
+    GtkWidget *lib_lbl = gtk_button_get_child(GTK_BUTTON(lib_btn));
+    if (GTK_IS_LABEL(lib_lbl)) {
+      gtk_label_set_xalign(GTK_LABEL(lib_lbl), 0.0);
+      gtk_label_set_ellipsize(GTK_LABEL(lib_lbl), PANGO_ELLIPSIZE_END);
+    }
+    if (w->library_view)
+      gtk_widget_add_css_class(lib_btn, "mode-active");
+    char *lib_tip = n_lib > 0
+                        ? g_strdup_printf(_(("Show all %" G_GINT64_FORMAT " indexed track%s — the "
+                                             "view follows the library")),
+                                          n_lib, n_lib == 1 ? "" : "s")
+                        : g_strdup(_(("Nothing indexed yet — register a music folder with the "
+                                      "Library button")));
+    gtk_widget_set_tooltip_text(lib_btn, lib_tip);
+    g_free(lib_tip);
+    g_signal_connect(lib_btn, "clicked",
+                     G_CALLBACK(on_library_pick_clicked), w);
+    gtk_box_append(GTK_BOX(box), lib_btn);
+  }
 
   /* Pinned Favorites entry (RELEASE_GOALS 0.2.0 §1): always the first row
    * — even with no saved playlists — with a live count, and never
