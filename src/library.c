@@ -1,0 +1,601 @@
+// Cascara — the persistent track index (RELEASE_GOALS 0.4.0 §1).
+// The contract lives in library.h; this file is the SQLite half.
+
+#include "library.h"
+
+#include <errno.h>
+#include <sqlite3.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct Library {
+  sqlite3 *db;
+  char *path;
+};
+
+/* Private error codes for the cascara-library-error quark. Callers only
+ * need to know "an error was set"; the codes exist for debuggability. */
+enum {
+  CASCARA_LIBRARY_ERR_ARG = 1, /* bad argument (non-absolute folder, …) */
+  CASCARA_LIBRARY_ERR_OPEN,    /* cannot create/open the file; refused store */
+  CASCARA_LIBRARY_ERR_SQL,     /* statement failed on an open store */
+};
+
+GQuark cascara_library_error_quark(void) {
+  static GQuark q = 0; /* single-threaded module (library.h: threading) */
+  if (!q)
+    q = g_quark_from_static_string("cascara-library-error");
+  return q;
+}
+
+static void set_sql_error(GError **error, sqlite3 *db, const char *what) {
+  g_set_error(error, cascara_library_error_quark(), CASCARA_LIBRARY_ERR_SQL,
+              "%s: %s", what, sqlite3_errmsg(db));
+}
+
+char *library_normalize_path(const char *path) {
+  /* The ui.c path_key() rule: realpath when resolvable, the path as given
+   * otherwise (nonexistent files keep their spelling — the scan stats the
+   * file before upserting it, so keys converge on the canonical form). */
+  char *r = realpath(path, NULL);
+  return r ? r : g_strdup(path);
+}
+
+char *library_default_path(void) {
+  const char *xdg = g_getenv("XDG_DATA_HOME");
+  if (xdg && xdg[0])
+    return g_build_filename(xdg, "cascara", "library.db", NULL);
+  return g_build_filename(g_get_user_data_dir(), "cascara", "library.db",
+                          NULL);
+}
+
+/* Schema version 1 (PRAGMA user_version). Idempotent: IF NOT EXISTS lets an
+ * existing store reopen untouched and a fresh file materialize whole. The
+ * secondary indexes back the §2 browse aggregations (Artists → Albums,
+ * Genres); the PRIMARY KEY index serves by-path and folder-prefix lookups. */
+#define LIBRARY_SCHEMA_VERSION 1
+static const char *SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS tracks ("
+    "  path         TEXT PRIMARY KEY NOT NULL,"
+    "  title        TEXT NOT NULL DEFAULT '',"
+    "  artist       TEXT NOT NULL DEFAULT '',"
+    "  album        TEXT NOT NULL DEFAULT '',"
+    "  album_artist TEXT NOT NULL DEFAULT '',"
+    "  date         TEXT NOT NULL DEFAULT '',"
+    "  genre        TEXT NOT NULL DEFAULT '',"
+    "  trackno      INTEGER NOT NULL DEFAULT 0,"
+    "  discno       INTEGER NOT NULL DEFAULT 0,"
+    "  rg_gain_db   REAL NOT NULL DEFAULT 0,"
+    "  duration     REAL NOT NULL DEFAULT -1,"
+    "  mtime_us     INTEGER NOT NULL DEFAULT 0,"
+    "  size         INTEGER NOT NULL DEFAULT 0,"
+    "  missing      INTEGER NOT NULL DEFAULT 0,"
+    "  date_added   INTEGER NOT NULL DEFAULT 0,"
+    "  play_count   INTEGER NOT NULL DEFAULT 0,"
+    "  last_played  INTEGER NOT NULL DEFAULT 0,"
+    "  star         INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS tracks_artist_album ON tracks(artist, album);"
+    "CREATE INDEX IF NOT EXISTS tracks_album ON tracks(album);"
+    "CREATE INDEX IF NOT EXISTS tracks_genre ON tracks(genre);";
+
+static gboolean exec_sql(Library *lib, const char *sql, const char *what,
+                         GError **error) {
+  char *msg = NULL;
+  int rc = sqlite3_exec(lib->db, sql, NULL, NULL, &msg);
+  if (msg)
+    sqlite3_free(msg);
+  if (rc != SQLITE_OK) {
+    set_sql_error(error, lib->db, what);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void discard(Library *lib) {
+  sqlite3_close_v2(lib->db);
+  g_free(lib->path);
+  g_free(lib);
+}
+
+Library *library_open(const char *path, GError **error) {
+  g_return_val_if_fail(path != NULL && path[0] != '\0', NULL);
+
+  char *dir = g_path_get_dirname(path);
+  if (g_mkdir_with_parents(dir, 0755) < 0 &&
+      !g_file_test(path, G_FILE_TEST_EXISTS)) {
+    g_set_error(error, cascara_library_error_quark(),
+                CASCARA_LIBRARY_ERR_OPEN, "cannot create %s: %s", dir,
+                g_strerror(errno));
+    g_free(dir);
+    return NULL;
+  }
+  g_free(dir);
+
+  Library *lib = g_new0(Library, 1);
+  lib->path = g_strdup(path);
+  int rc = sqlite3_open_v2(path, &lib->db,
+                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+  if (rc != SQLITE_OK) {
+    g_set_error(error, cascara_library_error_quark(),
+                CASCARA_LIBRARY_ERR_OPEN, "cannot open %s: %s", path,
+                sqlite3_errmsg(lib->db));
+    discard(lib);
+    return NULL;
+  }
+
+  /* First real access: forces the header parse, so a corrupt or foreign
+   * file is refused here (SQLITE_NOTADB) instead of misbehaving later —
+   * the §2 manager's "corrupt store" path wants a clean error to report. */
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(lib->db, "SELECT count(*) FROM sqlite_master", -1,
+                         &st, NULL) != SQLITE_OK ||
+      sqlite3_step(st) != SQLITE_ROW) {
+    g_set_error(error, cascara_library_error_quark(), CASCARA_LIBRARY_ERR_OPEN,
+                "%s is not a usable Cascara library database (corrupt or "
+                "foreign file): %s",
+                path, sqlite3_errmsg(lib->db));
+    if (st)
+      sqlite3_finalize(st);
+    discard(lib);
+    return NULL;
+  }
+  sqlite3_finalize(st);
+
+  /* Durability setup (0.4.0 scope note): WAL so readers never block the
+   * writer, busy_timeout so a second opener waits instead of failing, and
+   * synchronous=NORMAL — with WAL that is still crash-safe (only the last
+   * checkpoints' worth of durability window widens, which the kill tests
+   * below exercise). */
+  if (!exec_sql(lib, "PRAGMA journal_mode=WAL", "enabling WAL mode", error) ||
+      !exec_sql(lib, "PRAGMA busy_timeout=5000", "setting busy_timeout",
+                error) ||
+      !exec_sql(lib, "PRAGMA synchronous=NORMAL", "setting synchronous",
+                error) ||
+      !exec_sql(lib, SCHEMA_SQL, "creating schema", error)) {
+    discard(lib);
+    return NULL;
+  }
+
+  /* Schema-version guard: refuse a store written by a newer Cascara rather
+   * than guessing at its layout; stamp fresh stores. */
+  gint64 ver = 0;
+  if (sqlite3_prepare_v2(lib->db, "PRAGMA user_version", -1, &st, NULL) ==
+      SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW)
+      ver = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+  if (ver > LIBRARY_SCHEMA_VERSION) {
+    g_set_error(error, cascara_library_error_quark(),
+                CASCARA_LIBRARY_ERR_OPEN,
+                "%s was written by a newer Cascara (schema version %" G_GINT64_FORMAT
+                "); refusing to touch it",
+                path, ver);
+    discard(lib);
+    return NULL;
+  }
+  if (ver < LIBRARY_SCHEMA_VERSION &&
+      !exec_sql(lib, "PRAGMA user_version=" G_STRINGIFY(LIBRARY_SCHEMA_VERSION),
+                "stamping schema version", error)) {
+    discard(lib);
+    return NULL;
+  }
+  return lib;
+}
+
+void library_close(Library *lib) {
+  if (!lib)
+    return;
+  /* Best effort: fold the WAL back in so the .db file is self-contained
+   * for backups and copies. The store works even if this fails. */
+  sqlite3_exec(lib->db, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, NULL);
+  discard(lib);
+}
+
+void library_track_free(LibraryTrack *t) {
+  if (!t)
+    return;
+  g_free(t->path);
+  g_free(t->title);
+  g_free(t->artist);
+  g_free(t->album);
+  g_free(t->album_artist);
+  g_free(t->date);
+  g_free(t->genre);
+  g_free(t);
+}
+
+void library_group_count_free(LibraryGroupCount *g) {
+  if (!g)
+    return;
+  g_free(g->key_a);
+  g_free(g->key_b);
+  g_free(g);
+}
+
+gboolean library_upsert(Library *lib, const char *path,
+                        const LibraryMeta *meta, GError **error) {
+  g_return_val_if_fail(lib != NULL && path != NULL && meta != NULL, FALSE);
+  char *key = library_normalize_path(path);
+  /* One statement: insert-or-update is atomic by itself, and the DO UPDATE
+   * arm deliberately never touches the state columns — date_added, star,
+   * play_count and last_played survive a metadata refresh. missing=0: an
+   * upsert means the file is present right now, so the flag clears (§1
+   * "Incremental scan": reappearing files unflag on the next scan). */
+  static const char *SQL =
+      "INSERT INTO tracks (path, title, artist, album, album_artist, date,"
+      "                    genre, trackno, discno, rg_gain_db, duration,"
+      "                    mtime_us, size, missing, date_added)"
+      " VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14)"
+      " ON CONFLICT(path) DO UPDATE SET"
+      "   title=excluded.title, artist=excluded.artist,"
+      "   album=excluded.album, album_artist=excluded.album_artist,"
+      "   date=excluded.date, genre=excluded.genre,"
+      "   trackno=excluded.trackno, discno=excluded.discno,"
+      "   rg_gain_db=excluded.rg_gain_db, duration=excluded.duration,"
+      "   mtime_us=excluded.mtime_us, size=excluded.size, missing=0";
+  sqlite3_stmt *st = NULL;
+  gboolean ok = FALSE;
+  if (sqlite3_prepare_v2(lib->db, SQL, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "upsert");
+    g_free(key);
+    return FALSE;
+  }
+  sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 2, meta->title ? meta->title : "", -1,
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 3, meta->artist ? meta->artist : "", -1,
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 4, meta->album ? meta->album : "", -1,
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 5, meta->album_artist ? meta->album_artist : "",
+                    -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 6, meta->date ? meta->date : "", -1,
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 7, meta->genre ? meta->genre : "", -1,
+                    SQLITE_TRANSIENT);
+  sqlite3_bind_int(st, 8, meta->track);
+  sqlite3_bind_int(st, 9, meta->disc);
+  sqlite3_bind_double(st, 10, meta->rg_gain_db);
+  sqlite3_bind_double(st, 11, meta->duration);
+  sqlite3_bind_int64(st, 12, meta->mtime_us);
+  sqlite3_bind_int64(st, 13, meta->size);
+  sqlite3_bind_int64(st, 14, g_get_real_time()); /* date_added on insert */
+  int rc = sqlite3_step(st);
+  if (rc == SQLITE_DONE) {
+    ok = TRUE;
+  } else {
+    set_sql_error(error, lib->db, "upsert");
+  }
+  sqlite3_finalize(st);
+  g_free(key);
+  return ok;
+}
+
+/* remove / set_missing / set_star: one-row updates keyed by path; TRUE only
+ * when a row was actually affected (a path outside the store is not an
+ * error, just nothing to do). */
+static gboolean one_row_update(Library *lib, const char *sql,
+                               const char *path, gint64 flag, GError **error,
+                               const char *what) {
+  g_return_val_if_fail(lib != NULL && path != NULL, FALSE);
+  char *key = library_normalize_path(path);
+  sqlite3_stmt *st = NULL;
+  gboolean ok = FALSE;
+  if (sqlite3_prepare_v2(lib->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, what);
+    g_free(key);
+    return FALSE;
+  }
+  sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, flag);
+  int rc = sqlite3_step(st);
+  if (rc == SQLITE_DONE) {
+    ok = sqlite3_changes(lib->db) > 0;
+  } else {
+    set_sql_error(error, lib->db, what);
+  }
+  sqlite3_finalize(st);
+  g_free(key);
+  return ok;
+}
+
+gboolean library_remove(Library *lib, const char *path, GError **error) {
+  return one_row_update(lib, "DELETE FROM tracks WHERE path=?1", path, 0,
+                        error, "remove");
+}
+
+gboolean library_set_missing(Library *lib, const char *path, gboolean missing,
+                             GError **error) {
+  return one_row_update(lib,
+                        "UPDATE tracks SET missing=?2 WHERE path=?1", path,
+                        missing ? 1 : 0, error, "set missing flag");
+}
+
+gboolean library_set_star(Library *lib, const char *path, gboolean star,
+                          GError **error) {
+  return one_row_update(lib,
+                        "UPDATE tracks SET star=?2 WHERE path=?1", path,
+                        star ? 1 : 0, error, "set star");
+}
+
+gboolean library_mark_played(Library *lib, const char *path, gint64 when_us,
+                             GError **error) {
+  return one_row_update(
+      lib,
+      "UPDATE tracks SET play_count=play_count+1, last_played=?2 "
+      "WHERE path=?1",
+      path, when_us, error, "mark played");
+}
+
+static const char *SELECT_ALL =
+    "SELECT path, title, artist, album, album_artist, date, genre, trackno,"
+    " discno, rg_gain_db, duration, mtime_us, size, missing, date_added,"
+    " play_count, last_played, star FROM tracks";
+
+static LibraryTrack *row_to_track(sqlite3_stmt *st) {
+  LibraryTrack *t = g_new0(LibraryTrack, 1);
+  t->path = g_strdup((const char *)sqlite3_column_text(st, 0));
+  t->title = g_strdup((const char *)sqlite3_column_text(st, 1));
+  t->artist = g_strdup((const char *)sqlite3_column_text(st, 2));
+  t->album = g_strdup((const char *)sqlite3_column_text(st, 3));
+  t->album_artist = g_strdup((const char *)sqlite3_column_text(st, 4));
+  t->date = g_strdup((const char *)sqlite3_column_text(st, 5));
+  t->genre = g_strdup((const char *)sqlite3_column_text(st, 6));
+  t->track = sqlite3_column_int(st, 7);
+  t->disc = sqlite3_column_int(st, 8);
+  t->rg_gain_db = sqlite3_column_double(st, 9);
+  t->duration = sqlite3_column_double(st, 10);
+  t->mtime_us = sqlite3_column_int64(st, 11);
+  t->size = sqlite3_column_int64(st, 12);
+  t->missing = sqlite3_column_int(st, 13) != 0;
+  t->date_added = sqlite3_column_int64(st, 14);
+  t->play_count = sqlite3_column_int64(st, 15);
+  t->last_played = sqlite3_column_int64(st, 16);
+  t->star = sqlite3_column_int(st, 17) != 0;
+  return t;
+}
+
+gboolean library_get(Library *lib, const char *path, LibraryTrack **out,
+                     GError **error) {
+  g_return_val_if_fail(lib != NULL && path != NULL && out != NULL, FALSE);
+  *out = NULL;
+  char *key = library_normalize_path(path);
+  char *sql = g_strdup_printf("%s WHERE path=?1", SELECT_ALL);
+  sqlite3_stmt *st = NULL;
+  gboolean found = FALSE;
+  if (sqlite3_prepare_v2(lib->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "get");
+  } else {
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      *out = row_to_track(st);
+      found = TRUE;
+    }
+    /* SQLITE_DONE: simply not in the store — not an error. */
+  }
+  if (st)
+    sqlite3_finalize(st);
+  g_free(sql);
+  g_free(key);
+  return found;
+}
+
+gint64 library_count(Library *lib, GError **error) {
+  g_return_val_if_fail(lib != NULL, -1);
+  sqlite3_stmt *st = NULL;
+  gint64 n = -1;
+  if (sqlite3_prepare_v2(lib->db, "SELECT count(*) FROM tracks", -1, &st,
+                         NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "count");
+  } else if (sqlite3_step(st) == SQLITE_ROW) {
+    n = sqlite3_column_int64(st, 0);
+  } else {
+    set_sql_error(error, lib->db, "count");
+  }
+  if (st)
+    sqlite3_finalize(st);
+  return n;
+}
+
+/* GLOB escaping: GLOB's wildcards are * ? [ ]; a backslash is literal in
+ * GLOB, so only those four need bracket-quoting. (LIKE would be wrong here:
+ * it is case-insensitive for ASCII and paths are not.) */
+static char *glob_escape(const char *s) {
+  GString *g = g_string_sized_new(strlen(s) + 8);
+  for (; *s; s++) {
+    switch (*s) {
+    case '[':
+      g_string_append(g, "[[]");
+      break;
+    case ']':
+      g_string_append(g, "[]]");
+      break;
+    case '*':
+      g_string_append(g, "[*]");
+      break;
+    case '?':
+      g_string_append(g, "[?]");
+      break;
+    default:
+      g_string_append_c(g, *s);
+    }
+  }
+  return g_string_free(g, FALSE);
+}
+
+/* "folder/*" with folder validated (absolute, non-empty) and trimmed of
+ * trailing slashes; the root maps to "/*". NULL + GError when unusable. */
+static char *prefix_pattern(const char *folder, GError **error) {
+  if (!folder || folder[0] != '/') {
+    g_set_error(error, cascara_library_error_quark(), CASCARA_LIBRARY_ERR_ARG,
+                "folder '%s' is not an absolute path", folder ? folder : "");
+    return NULL;
+  }
+  char *trimmed = g_strdup(folder);
+  gsize len = strlen(trimmed);
+  while (len > 1 && trimmed[len - 1] == '/')
+    trimmed[--len] = '\0';
+  char *pat;
+  if (g_str_equal(trimmed, "/")) {
+    pat = g_strdup("/*");
+  } else {
+    char *esc = glob_escape(trimmed);
+    pat = g_strdup_printf("%s/*", esc);
+    g_free(esc);
+  }
+  g_free(trimmed);
+  return pat;
+}
+
+static GPtrArray *list_with_pattern(Library *lib, const char *pattern,
+                                    GError **error) {
+  char *sql = g_strdup_printf("%s WHERE path GLOB ?1 ORDER BY path",
+                              SELECT_ALL);
+  sqlite3_stmt *st = NULL;
+  GPtrArray *arr = NULL;
+  if (sqlite3_prepare_v2(lib->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "list");
+    g_free(sql);
+    return NULL;
+  }
+  g_free(sql);
+  sqlite3_bind_text(st, 1, pattern, -1, SQLITE_TRANSIENT);
+  arr = g_ptr_array_new_with_free_func((GDestroyNotify)library_track_free);
+  for (;;) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      g_ptr_array_add(arr, row_to_track(st));
+      continue;
+    }
+    if (rc == SQLITE_DONE)
+      break;
+    set_sql_error(error, lib->db, "list");
+    g_ptr_array_free(arr, TRUE);
+    sqlite3_finalize(st);
+    return NULL;
+  }
+  sqlite3_finalize(st);
+  return arr;
+}
+
+GPtrArray *library_list_all(Library *lib, GError **error) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  char *sql = g_strdup_printf("%s ORDER BY path", SELECT_ALL);
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(lib->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "list all");
+    g_free(sql);
+    return NULL;
+  }
+  g_free(sql);
+  GPtrArray *arr =
+      g_ptr_array_new_with_free_func((GDestroyNotify)library_track_free);
+  for (;;) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      g_ptr_array_add(arr, row_to_track(st));
+      continue;
+    }
+    if (rc == SQLITE_DONE)
+      break;
+    set_sql_error(error, lib->db, "list all");
+    g_ptr_array_free(arr, TRUE);
+    sqlite3_finalize(st);
+    return NULL;
+  }
+  sqlite3_finalize(st);
+  return arr;
+}
+
+GPtrArray *library_list_prefix(Library *lib, const char *folder,
+                               GError **error) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  char *pat = prefix_pattern(folder, error);
+  if (!pat)
+    return NULL;
+  GPtrArray *arr = list_with_pattern(lib, pat, error);
+  g_free(pat);
+  return arr;
+}
+
+gint64 library_count_prefix(Library *lib, const char *folder,
+                            GError **error) {
+  g_return_val_if_fail(lib != NULL, -1);
+  char *pat = prefix_pattern(folder, error);
+  if (!pat)
+    return -1;
+  sqlite3_stmt *st = NULL;
+  gint64 n = -1;
+  if (sqlite3_prepare_v2(lib->db,
+                         "SELECT count(*) FROM tracks WHERE path GLOB ?1",
+                         -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "count prefix");
+  } else {
+    sqlite3_bind_text(st, 1, pat, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW)
+      n = sqlite3_column_int64(st, 0);
+    else
+      set_sql_error(error, lib->db, "count prefix");
+  }
+  if (st)
+    sqlite3_finalize(st);
+  g_free(pat);
+  return n;
+}
+
+static const char *const GROUPABLE[] = {"artist", "album", "album_artist",
+                                        "genre",  "date",  NULL};
+
+static gboolean groupable(const char *col) {
+  for (int i = 0; GROUPABLE[i]; i++)
+    if (g_strcmp0(col, GROUPABLE[i]) == 0)
+      return TRUE;
+  return FALSE;
+}
+
+GPtrArray *library_group_counts(Library *lib, const char *col_a,
+                                const char *col_b, GError **error) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  if (!groupable(col_a) || !groupable(col_b)) {
+    g_set_error(error, cascara_library_error_quark(),
+                CASCARA_LIBRARY_ERR_ARG,
+                "cannot group by '%s' / '%s' (allowed: artist, album, "
+                "album_artist, genre, date)",
+                col_a ? col_a : "", col_b ? col_b : "");
+    return NULL;
+  }
+  /* Both names come from the whitelist above, so interpolation is safe. */
+  char *sql = g_strdup_printf(
+      "SELECT %s, %s, COUNT(*) FROM tracks GROUP BY %s, %s ORDER BY %s, %s",
+      col_a, col_b, col_a, col_b, col_a, col_b);
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(lib->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "group counts");
+    g_free(sql);
+    return NULL;
+  }
+  g_free(sql);
+  GPtrArray *arr =
+      g_ptr_array_new_with_free_func((GDestroyNotify)library_group_count_free);
+  for (;;) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      LibraryGroupCount *g = g_new0(LibraryGroupCount, 1);
+      g->key_a = g_strdup((const char *)sqlite3_column_text(st, 0));
+      g->key_b = g_strdup((const char *)sqlite3_column_text(st, 1));
+      g->count = sqlite3_column_int64(st, 2);
+      g_ptr_array_add(arr, g);
+      continue;
+    }
+    if (rc == SQLITE_DONE)
+      break;
+    set_sql_error(error, lib->db, "group counts");
+    g_ptr_array_free(arr, TRUE);
+    sqlite3_finalize(st);
+    return NULL;
+  }
+  sqlite3_finalize(st);
+  return arr;
+}

@@ -24,6 +24,7 @@ jobs:
             build-essential devscripts debhelper fakeroot dpkg-dev \
             cmake ninja-build pkg-config \
             libgtk-4-dev \
+            libsqlite3-dev \
             libgstreamer1.0-dev libglib2.0-dev libx11-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav

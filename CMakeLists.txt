@@ -26,6 +26,13 @@ pkg_check_modules(X11 IMPORTED_TARGET x11)
 # metadata.cpp pulls in glib (GString helpers); the test harnesses link it too.
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(GIO2 REQUIRED IMPORTED_TARGET gio-2.0)
+# Persistent library store (RELEASE_GOALS 0.4.0 §1 "Track index store"):
+# SQLite — the first dependency beyond GTK/GStreamer/GLib. Native builds and
+# the .deb get libsqlite3-dev from debian/control and the CI install steps;
+# the Flatpak side is verified by the CI flatpak job against org.gnome.Sdk
+# 51 (0.4.0 scope note: if the SDK lacks sqlite3, a small sqlite module goes
+# into the manifest).
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 
 # Optional runtime decoders (RELEASE_GOALS §6 "Optional dependencies"): the
 # .desktop entry claims M4A/AAC/WMA, but decoding those needs a libav-based
@@ -82,6 +89,7 @@ add_executable(cascara
   src/notify.c
   src/nameguess.c
   src/crossfade.c
+  src/library.c
   src/metadata.cpp
   src/tagwrite.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
@@ -90,6 +98,7 @@ add_executable(cascara
 target_link_libraries(cascara PRIVATE
   PkgConfig::GTK4
   PkgConfig::GSTREAMER
+  PkgConfig::SQLITE3
 )
 if(X11_FOUND)
   target_link_libraries(cascara PRIVATE PkgConfig::X11)
@@ -245,6 +254,23 @@ target_link_libraries(test_favorites PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
 add_test(NAME favorites
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_favorites)
+
+# Library store (RELEASE_GOALS 0.4.0 §1 "Track index store"): the pure
+# GLib + SQLite module — full-field round-trips, state preservation across
+# re-upserts, prefix and browse-aggregation queries, corrupt/future-store
+# refusals, the forked mid-write kills (uncommitted transactions never land;
+# committed data always survives), and the 10k-entry insert+query benchmark
+# the DoD asks to have measured (--bench mode, own CTest entry).
+add_executable(test_library testaudio/test_library.c src/library.c)
+target_include_directories(test_library PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_library PRIVATE PkgConfig::GLIB2 PkgConfig::SQLITE3)
+add_test(NAME library
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_library)
+add_test(NAME library_bench
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_library --bench)
+set_tests_properties(library_bench PROPERTIES TIMEOUT 300)
 
 # Crossfade rules (RELEASE_GOALS 0.3.0 §4): pure decision logic, no GTK/GStreamer.
 add_executable(test_crossfade testaudio/test_crossfade.c src/crossfade.c)

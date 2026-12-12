@@ -1,0 +1,8 @@
+# ninja log v7
+1	943	1797036419309170515	CMakeFiles/test_library.dir/src/library.c.o	700428018dd52f6a
+1	1314	1797036419308387795	CMakeFiles/test_library.dir/testaudio/test_library.c.o	d003223fc84def64
+1314	1504	1797036420621774230	test_library	4f696d05dfd58b7e
+1	1255	1797036632428823729	CMakeFiles/test_library.dir/testaudio/test_library.c.o	d003223fc84def64
+1255	1419	1797036633682888001	test_library	4f696d05dfd58b7e
+1	1208	1797036935120342351	CMakeFiles/test_library.dir/testaudio/test_library.c.o	d003223fc84def64
+1208	1379	1797036936327300126	test_library	4f696d05dfd58b7e
