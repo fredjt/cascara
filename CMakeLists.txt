@@ -272,6 +272,14 @@ add_test(NAME library_bench
          COMMAND test_library --bench)
 set_tests_properties(library_bench PROPERTIES TIMEOUT 300)
 
+# Library store CLI (RELEASE_GOALS 0.4.0 §1 "Folder registration"):
+# register/unregister/list/dump/count a store from the command line.
+# tests/library_e2e.sh seeds and inspects the store around real app runs
+# with it; it doubles as a debugging aid for a user's library.db.
+add_executable(library_tool tests/library_tool.c src/library.c)
+target_include_directories(library_tool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(library_tool PRIVATE PkgConfig::GLIB2 PkgConfig::SQLITE3)
+
 # Crossfade rules (RELEASE_GOALS 0.3.0 §4): pure decision logic, no GTK/GStreamer.
 add_executable(test_crossfade testaudio/test_crossfade.c src/crossfade.c)
 target_include_directories(test_crossfade PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

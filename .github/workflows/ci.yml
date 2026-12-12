@@ -196,6 +196,26 @@ jobs:
           sudo apt-get install -y pulseaudio
           bash tests/crossfade_e2e.sh
 
+      # Library folder registration (RELEASE_GOALS 0.4.0 §1): the store
+      # end to end against the real app on an isolated XDG home — a
+      # CLI-opened file lands in the store, a registered folder is
+      # rescanned at launch with no session files around (and picks up a
+      # file added between restarts), and unregister leaves the folder's
+      # tracks out of the store while the config dir and the audio stay
+      # untouched. See tests/library_e2e.sh; no audio needs to flow
+      # (nothing waits for EOS), but runs 1 and 3b start playback, so
+      # pulseaudio null-sink like the two E2Es above.
+      - name: Library registration E2E
+        env:
+          GDK_BACKEND: x11
+          CASCARA_E2E_PULSE: "1"
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio
+          bash tests/library_e2e.sh
+
   # Wayland verification (RELEASE_GOALS 0.2.0 §3): run the app under a
   # headless weston compositor and prove geometry there too — size restore
   # through the same CASCARA_GEOM_PROBE hook the X11 job uses, the

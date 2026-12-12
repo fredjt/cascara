@@ -258,6 +258,10 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   init_named_playlists(w);
 
   w->mpris = mpris_new(&mpris_hooks, w);
+
+  /* Library (0.4.0 §1): rescan the registered folders once the main loop
+   * is up — store-only, so session semantics are unchanged. */
+  library_rescan_schedule(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -312,6 +316,7 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
     }
     init_named_playlists(w);
     w->mpris = mpris_new(&mpris_hooks, w);
+    library_rescan_schedule(w); /* first launch came through ::open */
     gtk_window_present(GTK_WINDOW(w->window));
     return;
   }
@@ -406,6 +411,22 @@ int main(int argc, char **argv) {
 
   settings_load(w); /* repeat/shuffle modes + volume persist across launches */
 
+  /* Library store (RELEASE_GOALS 0.4.0 §1 "Folder registration"): the
+   * persistent track index and the registered-folders list, created on
+   * first run. A refused store (corrupt file, unwritable disk) disables
+   * the library features but never the player: every library call site
+   * tolerates w->lib == NULL. */
+  {
+    GError *liberr = NULL;
+    w->lib = library_open(library_default_path(), &liberr);
+    if (!w->lib) {
+      g_warning("[cascara] library store unavailable (%s) — running "
+                "without the library",
+                liberr ? liberr->message : "unknown error");
+      g_clear_error(&liberr);
+    }
+  }
+
   rgvolume_available = gst_element_factory_find("rgvolume") != NULL;
   if (!rgvolume_available) {
     if (w->loudnorm)
@@ -423,6 +444,8 @@ int main(int argc, char **argv) {
 
   if (w->window)
     save_session(w);
+
+  library_close(w->lib); /* NULL-safe; checkpoints the WAL */
 
   mpris_unref(w->mpris); /* drop the bus name before the window dies */
   w->mpris = NULL;

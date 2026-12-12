@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/stat.h> /* stat: the library fingerprint (0.4.0 §1) */
 #include <limits.h>
 #include <stdatomic.h>
 #include <math.h>
@@ -570,6 +571,39 @@ char *path_key(const char *p) {
   return r ? r : g_strdup(p);
 }
 
+/* Upsert one freshly-read track into the library store (RELEASE_GOALS
+ * 0.4.0 §1 "Folder registration": anything Cascara is shown is remembered,
+ * playlist membership unchanged). The fingerprint comes from a stat; a
+ * file that vanished between enumeration and here is simply not indexed —
+ * the store keeps whatever it knew. Errors warn, never block the add. */
+static void library_index_track(AppWin *w, Track *t) {
+  if (!w->lib)
+    return;
+  struct stat st;
+  if (stat(t->path, &st) != 0)
+    return;
+  LibraryMeta m;
+  memset(&m, 0, sizeof m);
+  m.title = t->title;
+  m.artist = t->artist;
+  m.album = t->album;
+  m.album_artist = t->album_artist;
+  m.date = t->date;
+  m.genre = t->genre;
+  m.track = t->track;
+  m.disc = t->disc;
+  m.rg_gain_db = t->rg_gain_db;
+  m.duration = t->duration;
+  m.mtime_us =
+      (gint64)st.st_mtim.tv_sec * 1000000LL + st.st_mtim.tv_nsec / 1000;
+  m.size = (gint64)st.st_size;
+  GError *err = NULL;
+  if (!library_upsert(w->lib, t->path, &m, &err))
+    g_warning("[cascara] library upsert failed for %s: %s", t->path,
+              err ? err->message : "unknown error");
+  g_clear_error(&err);
+}
+
 /* add_tracks with per-path #EXTINF overrides (RELEASE_GOALS 0.2.0 §1):
  * `extinf` maps path_key() -> M3uEntry* (borrowed; NULL = no overrides).
  * A file with no title tag takes the EXTINF title as its row label; an
@@ -642,6 +676,9 @@ static void add_tracks_ext(AppWin *w, GList *paths,
     t->duration = meta_duration_seconds(p);
     if (t->duration < 0 && ov && ov->duration >= 0)
       t->duration = ov->duration;
+    /* 0.4.0 §1: every ingest path — adds, folder scans, M3U imports,
+     * drops, CLI opens, session restores — lands in the store here. */
+    library_index_track(w, t);
     w->tracks = g_list_append(w->tracks, t);
   }
   g_list_free(fresh);
@@ -1667,6 +1704,301 @@ gboolean collect_audio_files(GFile *dir, GList **paths) {
   return TRUE;
 }
 
+/* ------------------------------------------------------------------ */
+/* Library scan (RELEASE_GOALS 0.4.0 §1 "Folder registration")        */
+/* ------------------------------------------------------------------ */
+
+/* Store-only rescan of one folder: enumerate its audio files and index
+ * the ones the store has not seen yet (metadata read + fingerprint from a
+ * stat). Files already stored are left untouched — refreshing metadata
+ * for changed files and flagging vanished ones is §1 "Incremental scan",
+ * which also moves scans onto a background worker with progress and
+ * batched saves (the store handle is main-thread-only by construction,
+ * library.h — that worker will hand finished metadata back through the
+ * app's existing worker→main handoff). The playlist is never touched
+ * here, so session semantics are unchanged. Returns the number of newly
+ * indexed files, or -1 when the folder cannot be read. */
+static gint library_rescan_folder(AppWin *w, const char *folder) {
+  if (!w->lib)
+    return 0;
+  GFile *dir = g_file_new_for_path(folder);
+  GList *paths = NULL;
+  gboolean readable = collect_audio_files(dir, &paths);
+  g_object_unref(dir);
+  if (!readable)
+    return -1;
+  gint added = 0;
+  for (GList *l = paths; l; l = l->next) {
+    const char *p = l->data;
+    LibraryTrack *have = NULL;
+    if (library_get(w->lib, p, &have, NULL)) {
+      library_track_free(have);
+      continue; /* already known: the incremental scan owns updates */
+    }
+    struct stat st;
+    if (stat(p, &st) != 0)
+      continue; /* vanished between enumeration and here */
+    MetaTags tags;
+    meta_read_tags(p, &tags);
+    LibraryMeta m;
+    memset(&m, 0, sizeof m);
+    m.title = tags.title;
+    m.artist = tags.artist;
+    m.album = tags.album;
+    m.album_artist = tags.album_artist;
+    m.date = tags.date;
+    m.genre = tags.genre;
+    m.track = tags.track;
+    m.disc = tags.disc;
+    m.rg_gain_db = tags.rg_gain_db;
+    m.duration = meta_duration_seconds(p);
+    m.mtime_us =
+        (gint64)st.st_mtim.tv_sec * 1000000LL + st.st_mtim.tv_nsec / 1000;
+    m.size = (gint64)st.st_size;
+    GError *err = NULL;
+    if (library_upsert(w->lib, p, &m, &err))
+      added++;
+    else
+      g_warning("[cascara] library upsert failed for %s: %s", p,
+                err ? err->message : "unknown error");
+    g_clear_error(&err);
+    meta_tags_free(&tags);
+  }
+  g_list_free_full(paths, g_free);
+  return added;
+}
+
+/* The launch rescan: one idle callback that walks the registered folders.
+ * Scheduled from on_activate and the ::open first launch, so the window
+ * is up before any scanning happens. */
+static gboolean library_rescan_idle(gpointer user_data) {
+  AppWin *w = user_data;
+  guint total = 0;
+  GPtrArray *folders = library_list_folders(w->lib, NULL);
+  if (folders) {
+    for (guint i = 0; i < folders->len; i++) {
+      gint n = library_rescan_folder(w, folders->pdata[i]);
+      if (n > 0)
+        total += (guint)n;
+    }
+    g_ptr_array_free(folders, TRUE);
+  }
+  if (gap_debug() && total)
+    g_printerr("[library] launch rescan indexed %u new track(s)\n", total);
+  return G_SOURCE_REMOVE;
+}
+
+void library_rescan_schedule(AppWin *w) {
+  if (!w->lib)
+    return;
+  g_idle_add(library_rescan_idle, w);
+}
+
+/* ------------------------------------------------------------------ */
+/* The Library dialog (RELEASE_GOALS 0.4.0 §1): the registered-folders */
+/* manager — rescan one folder or all, unregister. A transient dialog  */
+/* window for the same reason the playlists picker is one: a popover   */
+/* anchored mid-window is height-capped and collapses its scrolled     */
+/* list (see the picker's comment in build_window).                    */
+/* ------------------------------------------------------------------ */
+
+static void library_dialog_populate(AppWin *w, GtkWidget *win);
+
+static void library_dialog_status(GtkWidget *win, const char *text) {
+  GtkWidget *lb = g_object_get_data(G_OBJECT(win), "lib-status");
+  if (lb)
+    gtk_label_set_text(GTK_LABEL(lb), text);
+}
+
+static void on_lib_rescan_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
+  const char *folder = g_object_get_data(G_OBJECT(b), "lib-folder");
+  gint n = library_rescan_folder(w, folder);
+  char *msg;
+  if (n < 0)
+    msg = g_strdup_printf(_("Could not read %s"), folder);
+  else if (n == 1)
+    msg = g_strdup_printf(_("Indexed 1 new track from %s"), folder);
+  else
+    msg = g_strdup_printf(_("Indexed %u new tracks from %s"), (guint)n,
+                          folder);
+  library_dialog_status(win, msg);
+  g_free(msg);
+}
+
+static void on_lib_unregister_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
+  const char *folder = g_object_get_data(G_OBJECT(b), "lib-folder");
+  GError *err = NULL;
+  gboolean ok = w->lib && library_unregister_folder(w->lib, folder, &err);
+  if (!ok && err) {
+    g_warning("[cascara] unregister failed for %s: %s", folder,
+              err->message);
+    g_clear_error(&err);
+  }
+  char *msg =
+      ok ? g_strdup_printf(
+               _("Unregistered %s — its tracks left the library; "
+                 "playlists keep their rows."),
+               folder)
+         : g_strdup(_("Unregister failed"));
+  library_dialog_status(win, msg);
+  g_free(msg);
+  library_dialog_populate(w, win); /* the row is gone */
+}
+
+static void on_lib_rescan_all_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
+  GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
+  guint total = 0;
+  gboolean unreadable = FALSE;
+  if (folders) {
+    for (guint i = 0; i < folders->len; i++) {
+      gint n = library_rescan_folder(w, folders->pdata[i]);
+      if (n > 0)
+        total += (guint)n;
+      if (n < 0)
+        unreadable = TRUE;
+    }
+    g_ptr_array_free(folders, TRUE);
+  }
+  char *msg;
+  if (unreadable)
+    msg = g_strdup(_("Rescanned — one or more folders could not be read"));
+  else if (total == 1)
+    msg = g_strdup(_("Rescan done: 1 new track"));
+  else
+    msg = g_strdup_printf(_("Rescan done: %u new tracks"), total);
+  library_dialog_status(win, msg);
+  g_free(msg);
+}
+
+static void library_dialog_populate(AppWin *w, GtkWidget *win) {
+  GtkWidget *rows = g_object_get_data(G_OBJECT(win), "lib-rows");
+  /* Container remove is the disposal (the playlist rows' pattern in
+   * playlist.c): this GTK build (4.25) has no gtk_widget_destroy. */
+  for (GtkWidget *c = gtk_widget_get_first_child(rows); c;) {
+    GtkWidget *next = gtk_widget_get_next_sibling(c);
+    gtk_box_remove(GTK_BOX(rows), c);
+    c = next;
+  }
+  GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
+  if (!folders || folders->len == 0) {
+    gtk_box_append(GTK_BOX(rows),
+                   gtk_label_new(w->lib
+                       ? _("No registered folders yet — “Add folder…” "
+                          "registers one.")
+                       : _("Library store unavailable.")));
+    if (folders)
+      g_ptr_array_free(folders, TRUE);
+    return;
+  }
+  for (guint i = 0; i < folders->len; i++) {
+    const char *folder = folders->pdata[i];
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *label = gtk_label_new(folder);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_widget_set_hexpand(label, TRUE);
+    gtk_box_append(GTK_BOX(row), label);
+    GtkWidget *rescan = gtk_button_new_with_label(_("Rescan"));
+    g_object_set_data_full(G_OBJECT(rescan), "lib-folder",
+                           g_strdup(folder), g_free);
+    g_object_set_data(G_OBJECT(rescan), "lib-win", win);
+    g_signal_connect(rescan, "clicked", G_CALLBACK(on_lib_rescan_clicked), w);
+    gtk_box_append(GTK_BOX(row), rescan);
+    GtkWidget *unreg = gtk_button_new_with_label(_("Unregister"));
+    g_object_set_data_full(G_OBJECT(unreg), "lib-folder",
+                           g_strdup(folder), g_free);
+    g_object_set_data(G_OBJECT(unreg), "lib-win", win);
+    g_signal_connect(unreg, "clicked",
+                     G_CALLBACK(on_lib_unregister_clicked), w);
+    gtk_box_append(GTK_BOX(row), unreg);
+    gtk_box_append(GTK_BOX(rows), row);
+  }
+  g_ptr_array_free(folders, TRUE);
+}
+
+static gboolean on_library_win_close(GtkWindow *win, gpointer user_data) {
+  (void)user_data;
+  gtk_window_destroy(win);
+  return TRUE;
+}
+
+static void on_library_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  (void)b;
+  if (!w->window)
+    return;
+  GtkWidget *win = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(win), _("Library"));
+  gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+  gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(w->window));
+  gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_start(box, 12);
+  gtk_widget_set_margin_end(box, 12);
+  gtk_widget_set_margin_top(box, 12);
+  gtk_widget_set_margin_bottom(box, 12);
+  GtkWidget *title = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(title),
+                       g_markup_printf_escaped("<b>%s</b>",
+                                               _("Registered folders")));
+  gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+  gtk_box_append(GTK_BOX(box), title);
+
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_max_content_height(
+      GTK_SCROLLED_WINDOW(scroll), 240);
+  gtk_scrolled_window_set_propagate_natural_height(
+      GTK_SCROLLED_WINDOW(scroll), TRUE);
+  GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), rows);
+  gtk_box_append(GTK_BOX(box), scroll);
+
+  GtkWidget *hint = gtk_label_new(_("Unregister removes the folder's "
+                                    "tracks from the library. Playlists "
+                                    "keep their rows and stay playable."));
+  gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(hint), 44);
+  gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+  gtk_widget_add_css_class(hint, "dim-label");
+  gtk_box_append(GTK_BOX(box), hint);
+
+  GtkWidget *status = gtk_label_new("");
+  gtk_label_set_wrap(GTK_LABEL(status), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(status), 44);
+  gtk_label_set_xalign(GTK_LABEL(status), 0.0);
+  gtk_box_append(GTK_BOX(box), status);
+
+  GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  GtkWidget *all = gtk_button_new_with_label(_("Rescan all"));
+  g_object_set_data(G_OBJECT(all), "lib-win", win);
+  g_signal_connect(all, "clicked",
+                   G_CALLBACK(on_lib_rescan_all_clicked), w);
+  gtk_box_append(GTK_BOX(btns), all);
+  GtkWidget *close_btn = gtk_button_new_with_label(_("Close"));
+  g_signal_connect_swapped(close_btn, "clicked",
+                           G_CALLBACK(gtk_window_destroy), win);
+  gtk_box_append(GTK_BOX(btns), close_btn);
+  gtk_box_append(GTK_BOX(box), btns);
+
+  gtk_window_set_child(GTK_WINDOW(win), box);
+  g_object_set_data(G_OBJECT(win), "lib-rows", rows);
+  g_object_set_data(G_OBJECT(win), "lib-status", status);
+  g_signal_connect(win, "close-request",
+                   G_CALLBACK(on_library_win_close), NULL);
+  library_dialog_populate(w, win);
+  gtk_window_present(GTK_WINDOW(win));
+}
+
 void on_add_opened(GObject *obj, GAsyncResult *res, gpointer user_data) {
   AppWin *w = user_data;
   GListModel *lm = gtk_file_dialog_open_multiple_finish(
@@ -1752,6 +2084,19 @@ void on_add_folder_opened(GObject *obj, GAsyncResult *res,
     show_alert_on(w->window, _("Could not scan folder"), detail);
     g_free(path);
     return;
+  }
+  /* 0.4.0 §1 "Folder registration": a folder chosen through Add folder…
+   * is registered for the library — persisted in the store, rescanned at
+   * launch and on demand, independent of session.ini. Even a folder with
+   * no audio in it registers: files that appear under it are indexed by
+   * the next rescan. Registration never changes what lands in the
+   * playlist — the add below is the only playlist effect. */
+  if (w->lib) {
+    GError *regerr = NULL;
+    if (!library_register_folder(w->lib, path, &regerr))
+      g_warning("[cascara] could not register folder %s: %s", path,
+                regerr ? regerr->message : "unknown error");
+    g_clear_error(&regerr);
   }
   if (!paths) {
     char *list = audio_ext_list();
@@ -2421,6 +2766,17 @@ void build_window(AppWin *w) {
   gtk_widget_set_halign(header_row, GTK_ALIGN_FILL);
   gtk_box_append(GTK_BOX(header_row), w->playlist_header_label);
   gtk_box_append(GTK_BOX(header_row), w->playlist_menu_button);
+
+  /* Library (RELEASE_GOALS 0.4.0 §1 "Folder registration"): the
+   * registered-folders manager — rescan one folder or all, unregister. */
+  GtkWidget *library_btn = gtk_button_new_with_label(_("Library"));
+  gtk_widget_set_tooltip_text(library_btn,
+                              _("Registered library folders: rescan, "
+                                "unregister"));
+  gtk_widget_set_valign(library_btn, GTK_ALIGN_CENTER);
+  g_signal_connect(library_btn, "clicked",
+                   G_CALLBACK(on_library_clicked), w);
+  gtk_box_append(GTK_BOX(header_row), library_btn);
 
   /* Search / filter (RELEASE_GOALS §2): a live filter on its own row above
    * the playlist. The entry's secondary icon doubles as the clear button;

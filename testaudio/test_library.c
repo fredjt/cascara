@@ -728,6 +728,149 @@ static int bench(void) {
   return 0;
 }
 
+/* ---- folder registration (RELEASE_GOALS 0.4.0 §1) -------------------- */
+
+static void test_folders(void) {
+  char *dir = scratch("folders");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  char *fa = g_build_filename(canon, "a", NULL);
+  char *fb = g_build_filename(canon, "b", NULL);
+  assert(g_mkdir_with_parents(fa, 0755) == 0);
+  assert(g_mkdir_with_parents(fb, 0755) == 0);
+
+  Library *lib = library_open(db, NULL);
+  assert(lib);
+  /* Register both, then re-register 'a' and its trailing-slash spelling:
+   * normalization folds them onto one key, so the list stays at two. */
+  assert(library_register_folder(lib, fa, NULL));
+  assert(library_register_folder(lib, fb, NULL));
+  assert(library_register_folder(lib, fa, NULL));
+  char *fa_slash = g_strdup_printf("%s/", fa);
+  assert(library_register_folder(lib, fa_slash, NULL));
+  g_free(fa_slash);
+  /* A relative path is refused with a GError and changes nothing. */
+  GError *err = NULL;
+  assert(!library_register_folder(lib, "relative/folder", &err));
+  assert(err);
+  g_error_free(err);
+
+  GPtrArray *f = library_list_folders(lib, NULL);
+  assert(f && f->len == 2);
+  assert(g_strcmp0(f->pdata[0], fa) == 0);
+  assert(g_strcmp0(f->pdata[1], fb) == 0);
+  g_ptr_array_free(f, TRUE);
+
+  /* The registration list round-trips through save/reload: a restart with
+   * no session around sees exactly the same folders. */
+  library_close(lib);
+  lib = library_open(db, NULL);
+  assert(lib);
+  f = library_list_folders(lib, NULL);
+  assert(f && f->len == 2);
+  assert(g_strcmp0(f->pdata[0], fa) == 0);
+  assert(g_strcmp0(f->pdata[1], fb) == 0);
+  g_ptr_array_free(f, TRUE);
+
+  /* Unregistering something never registered: FALSE, no error. */
+  err = NULL;
+  assert(!library_unregister_folder(lib, "/nowhere/special", &err));
+  assert(!err);
+  assert(!library_unregister_folder(lib, "rel", &err));
+  assert(err);
+  g_error_free(err);
+
+  library_close(lib);
+  rm_rf(dir);
+  g_free(db);
+  g_free(fa);
+  g_free(fb);
+  g_free(canon);
+  g_free(dir);
+  printf("folders ok\n");
+}
+
+static void test_unregister_semantics(void) {
+  char *dir = scratch("unreg");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  char *fa = g_build_filename(canon, "a", NULL);
+  char *fb = g_build_filename(canon, "b", NULL);
+  char *fa10 = g_build_filename(canon, "a10", NULL);
+  assert(g_mkdir_with_parents(fa, 0755) == 0);
+  assert(g_mkdir_with_parents(fb, 0755) == 0);
+  assert(g_mkdir_with_parents(fa10, 0755) == 0);
+
+  LibraryMeta m = meta_sample();
+  Library *lib = library_open(db, NULL);
+  assert(lib);
+  char *p1 = g_build_filename(fa, "1.mp3", NULL);
+  char *p2 = g_build_filename(fa, "sub", "2.mp3", NULL); /* nested deep */
+  char *p3 = g_build_filename(fb, "3.mp3", NULL);
+  char *p4 = g_build_filename(fa10, "4.mp3", NULL); /* prefix boundary */
+  assert(library_upsert(lib, p1, &m, NULL));
+  assert(library_upsert(lib, p2, &m, NULL));
+  assert(library_upsert(lib, p3, &m, NULL));
+  assert(library_upsert(lib, p4, &m, NULL));
+  assert(library_register_folder(lib, fa, NULL));
+  assert(library_register_folder(lib, fb, NULL));
+
+  /* Unregister 'a': the nested track goes with it; the a10 boundary track
+   * and everything under 'b' stay; the registration is gone. */
+  assert(library_unregister_folder(lib, fa, NULL));
+  assert(library_count_prefix(lib, fa, NULL) == 0);
+  assert(library_count_prefix(lib, fa10, NULL) == 1);
+  assert(library_count_prefix(lib, fb, NULL) == 1);
+  assert(library_count(lib, NULL) == 2);
+  LibraryTrack *t = NULL;
+  assert(!library_get(lib, p1, &t, NULL));
+  assert(!library_get(lib, p2, &t, NULL));
+  assert(library_get(lib, p4, &t, NULL));
+  library_track_free(t);
+  t = NULL;
+  GPtrArray *f = library_list_folders(lib, NULL);
+  assert(f && f->len == 1 && g_strcmp0(f->pdata[0], fb) == 0);
+  g_ptr_array_free(f, TRUE);
+  /* A second unregister: FALSE, no error, nothing lost. */
+  GError *err = NULL;
+  assert(!library_unregister_folder(lib, fa, &err));
+  assert(!err);
+
+  /* Glob metacharacters in a folder name match literally: unregistering
+   * "[weird]*name" removes its own track but not the near-miss one. */
+  char *weird = g_build_filename(canon, "[weird]*name", NULL);
+  char *near = g_build_filename(canon, "weirdXname", NULL);
+  assert(g_mkdir_with_parents(weird, 0755) == 0);
+  assert(g_mkdir_with_parents(near, 0755) == 0);
+  char *wp = g_build_filename(weird, "w.mp3", NULL);
+  char *np = g_build_filename(near, "n.mp3", NULL);
+  assert(library_upsert(lib, wp, &m, NULL));
+  assert(library_upsert(lib, np, &m, NULL));
+  assert(library_register_folder(lib, weird, NULL));
+  assert(library_unregister_folder(lib, weird, NULL));
+  assert(!library_get(lib, wp, &t, NULL));
+  assert(library_get(lib, np, &t, NULL)); /* escaped: stays */
+  library_track_free(t);
+
+  library_close(lib);
+  rm_rf(dir);
+  g_free(db);
+  g_free(canon);
+  g_free(fa);
+  g_free(fb);
+  g_free(fa10);
+  g_free(p1);
+  g_free(p2);
+  g_free(p3);
+  g_free(p4);
+  g_free(weird);
+  g_free(near);
+  g_free(wp);
+  g_free(np);
+  g_free(dir);
+  printf("unregister semantics ok\n");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && g_strcmp0(argv[1], "--bench") == 0)
     return bench();
@@ -739,6 +882,8 @@ int main(int argc, char **argv) {
   test_list_prefix();
   test_group_counts();
   test_normalize_and_symlinks();
+  test_folders();
+  test_unregister_semantics();
   test_corrupt_refused();
   test_future_version_refused();
   test_kill_mid_transaction();

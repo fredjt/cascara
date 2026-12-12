@@ -168,6 +168,41 @@ gint64 library_count_prefix(Library *lib, const char *folder,
 GPtrArray *library_group_counts(Library *lib, const char *col_a,
                                 const char *col_b, GError **error);
 
+/* Folder registration (0.4.0 §1 "Folder registration"): the persisted list
+ * of library folders, kept in the same store (the `folders` table) keyed by
+ * the normalized absolute path — the path_key() rule again, so a folder
+ * registered through a symlinked path still matches the realpath'd track
+ * keys under it. Registration survives restarts independently of
+ * session.ini; the app rescans registered folders at launch and on demand,
+ * and anything it is shown (added files, imports, drops, CLI opens) is
+ * upserted into the store regardless of registration.
+ *
+ * Unregistration is a store-only operation: it removes the folder's
+ * registration and its tracks (recursively) from the library, and never
+ * touches playlists, which are path lists by design — a playlist keeps its
+ * rows and stays playable after its folder is unregistered (documented
+ * behavior, not a bug). */
+
+/* Register `folder` (normalized internally; must be absolute, like the
+ * prefix queries). Idempotent: registering an already-registered folder is
+ * a no-op success. FALSE + GError only on a bad argument or SQL failure. */
+gboolean library_register_folder(Library *lib, const char *folder,
+                                 GError **error);
+
+/* Unregister `folder`: atomically removes the registration and every track
+ * under it (the same recursive prefix rule as library_list_prefix, glob
+ * metacharacters matched literally). Tracks of other folders and all
+ * per-track state stay untouched. FALSE — no error — when the folder was
+ * not registered (nothing to undo); FALSE + GError on a bad argument or
+ * SQL failure. */
+gboolean library_unregister_folder(Library *lib, const char *folder,
+                                   GError **error);
+
+/* All registered folders, sorted by path. NULL + GError on failure;
+ * otherwise a GPtrArray of owned strings, freed with
+ * g_ptr_array_free(arr, TRUE). */
+GPtrArray *library_list_folders(Library *lib, GError **error);
+
 G_END_DECLS
 
 #endif /* CASCARA_LIBRARY_H */

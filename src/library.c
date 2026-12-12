@@ -77,7 +77,15 @@ static const char *SCHEMA_SQL =
     ");"
     "CREATE INDEX IF NOT EXISTS tracks_artist_album ON tracks(artist, album);"
     "CREATE INDEX IF NOT EXISTS tracks_album ON tracks(album);"
-    "CREATE INDEX IF NOT EXISTS tracks_genre ON tracks(genre);";
+    "CREATE INDEX IF NOT EXISTS tracks_genre ON tracks(genre);"
+    /* Folder registration (0.4.0 §1): the persisted list of library
+     * folders. Additive at the same schema version — a store written
+     * before this bullet picks the table up on reopen (IF NOT EXISTS),
+     * so no migration and no version bump are needed. */
+    "CREATE TABLE IF NOT EXISTS folders ("
+    "  path       TEXT PRIMARY KEY NOT NULL,"
+    "  date_added INTEGER NOT NULL DEFAULT 0"
+    ");";
 
 static gboolean exec_sql(Library *lib, const char *sql, const char *what,
                          GError **error) {
@@ -592,6 +600,151 @@ GPtrArray *library_group_counts(Library *lib, const char *col_a,
     if (rc == SQLITE_DONE)
       break;
     set_sql_error(error, lib->db, "group counts");
+    g_ptr_array_free(arr, TRUE);
+    sqlite3_finalize(st);
+    return NULL;
+  }
+  sqlite3_finalize(st);
+  return arr;
+}
+
+/* ------------------------------------------------------------------ */
+/* Folder registration (0.4.0 §1 "Folder registration")               */
+/* ------------------------------------------------------------------ */
+
+/* Validate + normalize a folder for registration and prefix operations:
+ * absolute (the prefix_pattern rule), stored and compared in normalized
+ * form so a folder chosen through a symlink matches the realpath'd track
+ * keys under it. Caller frees; NULL + GError when unusable. */
+static char *folder_key(const char *folder, GError **error) {
+  if (!folder || folder[0] != '/') {
+    g_set_error(error, cascara_library_error_quark(), CASCARA_LIBRARY_ERR_ARG,
+                "folder '%s' is not an absolute path", folder ? folder : "");
+    return NULL;
+  }
+  return library_normalize_path(folder);
+}
+
+gboolean library_register_folder(Library *lib, const char *folder,
+                                 GError **error) {
+  g_return_val_if_fail(lib != NULL, FALSE);
+  char *key = folder_key(folder, error);
+  if (!key)
+    return FALSE;
+  /* INSERT OR IGNORE shape: re-registering is a no-op success, and the
+   * original date_added survives. */
+  static const char *SQL =
+      "INSERT INTO folders (path, date_added) VALUES (?1, ?2)"
+      " ON CONFLICT(path) DO NOTHING";
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(lib->db, SQL, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "register folder");
+    g_free(key);
+    return FALSE;
+  }
+  sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, g_get_real_time());
+  gboolean ok = sqlite3_step(st) == SQLITE_DONE;
+  if (!ok)
+    set_sql_error(error, lib->db, "register folder");
+  sqlite3_finalize(st);
+  g_free(key);
+  return ok;
+}
+
+gboolean library_unregister_folder(Library *lib, const char *folder,
+                                   GError **error) {
+  g_return_val_if_fail(lib != NULL, FALSE);
+  char *key = folder_key(folder, error);
+  if (!key)
+    return FALSE;
+  /* Registered? If not, there is nothing to undo — the same "FALSE, no
+   * error" semantics library_remove has for a path outside the store.
+   * (Tracks can exist under an unregistered folder — everything added is
+   * indexed — and they stay: unregister only acts on registrations.) */
+  sqlite3_stmt *st = NULL;
+  gboolean registered = FALSE;
+  if (sqlite3_prepare_v2(lib->db, "SELECT 1 FROM folders WHERE path=?1", -1,
+                         &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "unregister folder lookup");
+    g_free(key);
+    return FALSE;
+  }
+  sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+  if (sqlite3_step(st) == SQLITE_ROW)
+    registered = TRUE;
+  sqlite3_finalize(st);
+  if (!registered) {
+    g_free(key);
+    return FALSE;
+  }
+  /* One transaction: the folder row and every track under it disappear
+   * together — a crash mid-way leaves either both or neither (the
+   * failure-injection discipline of §1 "Track index store"). Playlists
+   * live in other files and are never touched here: a playlist keeps its
+   * rows and stays playable after its folder is unregistered, by design. */
+  char *pattern = prefix_pattern(key, error);
+  if (!pattern) {
+    g_free(key);
+    return FALSE;
+  }
+  gboolean ok = exec_sql(lib, "BEGIN IMMEDIATE", "unregister begin", error);
+  if (ok) {
+    sqlite3_stmt *del = NULL;
+    if (sqlite3_prepare_v2(lib->db,
+                           "DELETE FROM tracks WHERE path GLOB ?1", -1, &del,
+                           NULL) != SQLITE_OK) {
+      set_sql_error(error, lib->db, "unregister tracks");
+      ok = FALSE;
+    } else {
+      sqlite3_bind_text(del, 1, pattern, -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(del) != SQLITE_DONE) {
+        set_sql_error(error, lib->db, "unregister tracks");
+        ok = FALSE;
+      }
+      sqlite3_finalize(del);
+    }
+    if (ok) {
+      if (sqlite3_prepare_v2(lib->db, "DELETE FROM folders WHERE path=?1", -1,
+                             &del, NULL) != SQLITE_OK) {
+        set_sql_error(error, lib->db, "unregister folder");
+        ok = FALSE;
+      } else {
+        sqlite3_bind_text(del, 1, key, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(del) != SQLITE_DONE) {
+          set_sql_error(error, lib->db, "unregister folder");
+          ok = FALSE;
+        }
+        sqlite3_finalize(del);
+      }
+    }
+    exec_sql(lib, ok ? "COMMIT" : "ROLLBACK", "unregister end", NULL);
+  }
+  g_free(pattern);
+  g_free(key);
+  return ok;
+}
+
+GPtrArray *library_list_folders(Library *lib, GError **error) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(lib->db,
+                         "SELECT path FROM folders ORDER BY path", -1, &st,
+                         NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "list folders");
+    return NULL;
+  }
+  GPtrArray *arr = g_ptr_array_new_with_free_func(g_free);
+  for (;;) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      const char *p = (const char *)sqlite3_column_text(st, 0);
+      g_ptr_array_add(arr, g_strdup(p ? p : ""));
+      continue;
+    }
+    if (rc == SQLITE_DONE)
+      break;
+    set_sql_error(error, lib->db, "list folders");
     g_ptr_array_free(arr, TRUE);
     sqlite3_finalize(st);
     return NULL;

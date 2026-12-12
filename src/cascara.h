@@ -37,6 +37,9 @@
  * ABI between the two, so main.c and metadata.cpp cannot drift apart. */
 #include "meta_c.h"
 #include "mpris.h"
+/* The persistent track index (RELEASE_GOALS 0.4.0 §1): pure GLib + SQLite,
+ * no GTK — AppWin carries the handle. */
+#include "library.h"
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -290,6 +293,13 @@ typedef struct {
    * bus or the bus name is taken; every export call tolerates NULL, so the
    * UI code never checks it. */
   Mpris *mpris;
+
+  /* Library store (RELEASE_GOALS 0.4.0 §1): the persistent track index and
+   * the registered-folders list ($XDG_DATA_HOME/cascara/library.db). NULL
+   * when the store could not be opened — every library call site tolerates
+   * that and the player behaves exactly as before 0.4.0 (the library is
+   * additive, never load-bearing). Main-thread only (library.h). */
+  Library *lib;
 } AppWin;
 
 typedef struct {
@@ -524,6 +534,10 @@ void free_track(gpointer p);
 void clear_live_playlist(AppWin *w);
 void on_volume_changed(GtkRange *range, gpointer user_data);
 void build_window(AppWin *w);
+/* Library (RELEASE_GOALS 0.4.0 §1 "Folder registration"): schedule the
+ * one-shot launch rescan of every registered folder (store-only; the
+ * playlist is untouched). No-op when the store is unavailable. */
+void library_rescan_schedule(AppWin *w);
 extern gboolean sort_cmp_desc;
 
 /* Cross-module file-scope variables (defined once, in their module). */
