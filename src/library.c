@@ -81,10 +81,16 @@ static const char *SCHEMA_SQL =
     /* Folder registration (0.4.0 §1): the persisted list of library
      * folders. Additive at the same schema version — a store written
      * before this bullet picks the table up on reopen (IF NOT EXISTS),
-     * so no migration and no version bump are needed. */
+     * so no migration and no version bump are needed.
+     * last_scan (0.4.0 §2 "Library manager": the per-folder last-scan
+     * time) is NOT additive this way — IF NOT EXISTS never touches an
+     * existing table — so old stores get the column through the
+     * column-presence check in ensure_folder_last_scan() below, still at
+     * the same schema version. */
     "CREATE TABLE IF NOT EXISTS folders ("
     "  path       TEXT PRIMARY KEY NOT NULL,"
-    "  date_added INTEGER NOT NULL DEFAULT 0"
+    "  date_added INTEGER NOT NULL DEFAULT 0,"
+    "  last_scan  INTEGER NOT NULL DEFAULT 0"
     ");";
 
 static gboolean exec_sql(Library *lib, const char *sql, const char *what,
@@ -104,6 +110,37 @@ static void discard(Library *lib) {
   sqlite3_close_v2(lib->db);
   g_free(lib->path);
   g_free(lib);
+}
+
+/* Column-presence migration (additive, same schema version): stores
+ * written before folders grew last_scan (0.4.0 §2 "Library manager")
+ * keep their registration rows and pick the column up here —
+ * CREATE TABLE IF NOT EXISTS never alters an existing table, so the
+ * check is explicit. A store whose folders table predates last_scan is
+ * still a version-1 store: nothing is lost, the stamp simply starts at
+ * "never scanned". */
+static gboolean ensure_folder_last_scan(Library *lib, GError **error) {
+  sqlite3_stmt *st = NULL;
+  gboolean has = FALSE;
+  if (sqlite3_prepare_v2(lib->db, "PRAGMA table_info(folders)", -1, &st,
+                         NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "folders table_info");
+    return FALSE;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const char *name = (const char *)sqlite3_column_text(st, 1);
+    if (name && g_strcmp0(name, "last_scan") == 0) {
+      has = TRUE;
+      break;
+    }
+  }
+  sqlite3_finalize(st);
+  if (has)
+    return TRUE;
+  return exec_sql(lib,
+                  "ALTER TABLE folders ADD COLUMN last_scan INTEGER"
+                  " NOT NULL DEFAULT 0",
+                  "adding folders.last_scan", error);
 }
 
 Library *library_open(const char *path, GError **error) {
@@ -160,7 +197,8 @@ Library *library_open(const char *path, GError **error) {
                 error) ||
       !exec_sql(lib, "PRAGMA synchronous=NORMAL", "setting synchronous",
                 error) ||
-      !exec_sql(lib, SCHEMA_SQL, "creating schema", error)) {
+      !exec_sql(lib, SCHEMA_SQL, "creating schema", error) ||
+      !ensure_folder_last_scan(lib, error)) {
     discard(lib);
     return NULL;
   }
@@ -954,4 +992,121 @@ GPtrArray *library_list_folders(Library *lib, GError **error) {
   }
   sqlite3_finalize(st);
   return arr;
+}
+
+/* ------------------------------------------------------------------ */
+/* The Library manager (0.4.0 §2 "Library manager")                    */
+/* ------------------------------------------------------------------ */
+
+const char *library_path(Library *lib) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  return lib->path ? lib->path : NULL;
+}
+
+gboolean library_stats(Library *lib, LibraryStats *out, GError **error) {
+  g_return_val_if_fail(lib != NULL, FALSE);
+  if (out)
+    memset(out, 0, sizeof *out);
+  /* The duration sum skips unknowns (-1) rather than counting them: the
+   * manager shows a total, and a total that goes negative for untagged
+   * rips would be a lie. SUM over an empty table is NULL — COALESCE
+   * keeps the out fields at 0. */
+  static const char *SQL =
+      "SELECT COUNT(*),"
+      " COALESCE(SUM(CASE WHEN duration >= 0 THEN duration END), 0),"
+      " COALESCE(SUM(missing), 0)"
+      " FROM tracks";
+  sqlite3_stmt *st = NULL;
+  gboolean ok = FALSE;
+  if (sqlite3_prepare_v2(lib->db, SQL, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "library stats");
+  } else if (sqlite3_step(st) == SQLITE_ROW) {
+    if (out) {
+      out->count = sqlite3_column_int64(st, 0);
+      out->duration = sqlite3_column_double(st, 1);
+      out->missing = sqlite3_column_int64(st, 2);
+    }
+    ok = TRUE;
+  } else {
+    set_sql_error(error, lib->db, "library stats");
+  }
+  if (st)
+    sqlite3_finalize(st);
+  return ok;
+}
+
+gint64 library_remove_missing(Library *lib, GError **error) {
+  g_return_val_if_fail(lib != NULL, -1);
+  sqlite3_stmt *st = NULL;
+  gint64 n = -1;
+  if (sqlite3_prepare_v2(lib->db, "DELETE FROM tracks WHERE missing=1", -1,
+                         &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "remove missing");
+  } else if (sqlite3_step(st) == SQLITE_DONE) {
+    /* changes() after the step: the exact number of purged rows, which
+     * the DoD checks against the fixture's flagged set. */
+    n = sqlite3_changes64(lib->db);
+  } else {
+    set_sql_error(error, lib->db, "remove missing");
+  }
+  if (st)
+    sqlite3_finalize(st);
+  return n;
+}
+
+gboolean library_note_scan(Library *lib, const char *folder, gint64 when_us,
+                           GError **error) {
+  g_return_val_if_fail(lib != NULL, FALSE);
+  char *key = folder_key(folder, error);
+  if (!key)
+    return FALSE;
+  sqlite3_stmt *st = NULL;
+  gboolean ok = FALSE;
+  if (sqlite3_prepare_v2(lib->db,
+                         "UPDATE folders SET last_scan=?2 WHERE path=?1", -1,
+                         &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "note scan");
+  } else {
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, when_us);
+    ok = sqlite3_step(st) == SQLITE_DONE;
+    if (!ok)
+      set_sql_error(error, lib->db, "note scan");
+    /* Unregistered folder: no row to stamp — the same "FALSE, no error"
+     * semantics library_unregister_folder has for an unknown folder. */
+    if (ok && sqlite3_changes64(lib->db) == 0) {
+      ok = FALSE;
+      g_clear_error(error);
+    }
+  }
+  if (st)
+    sqlite3_finalize(st);
+  g_free(key);
+  return ok;
+}
+
+gint64 library_last_scan(Library *lib, const char *folder, GError **error) {
+  g_return_val_if_fail(lib != NULL, -1);
+  char *key = folder_key(folder, error);
+  if (!key)
+    return -1;
+  sqlite3_stmt *st = NULL;
+  gint64 when = -1;
+  if (sqlite3_prepare_v2(lib->db, "SELECT last_scan FROM folders WHERE path=?1",
+                         -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "last scan");
+  } else {
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW)
+      when = sqlite3_column_int64(st, 0);
+    else if (rc == SQLITE_DONE)
+      when = 0; /* not registered: reads as "never scanned" */
+    else
+      set_sql_error(error, lib->db, "last scan");
+  }
+  if (st)
+    sqlite3_finalize(st);
+  g_free(key);
+  return when;
 }

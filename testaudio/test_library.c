@@ -1201,6 +1201,251 @@ static void test_apply_scan(void) {
   g_free(db);
 }
 
+/* ---- The Library manager (0.4.0 §2 "Library manager") ---------------- */
+
+static void test_manager_stats(void) {
+  char *dir = scratch("mstats");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  char *pa = g_build_filename(canon, "a.wav", NULL);
+  char *pb = g_build_filename(canon, "b.wav", NULL);
+  char *pc = g_build_filename(canon, "c.wav", NULL);
+  GError *err = NULL;
+  Library *lib = library_open(db, &err);
+  assert(lib);
+
+  /* Empty store: all zeros, no error. */
+  LibraryStats st;
+  assert(library_stats(lib, &st, &err));
+  assert(st.count == 0 && st.duration == 0 && st.missing == 0);
+
+  LibraryMeta m = meta_sample(); /* duration 245.5 */
+  assert(library_upsert(lib, pa, &m, &err));
+  m.duration = 100.0;
+  assert(library_upsert(lib, pb, &m, &err));
+  m.duration = -1; /* unknown: contributes 0, never subtracts */
+  assert(library_upsert(lib, pc, &m, &err));
+  assert(library_set_missing(lib, pc, TRUE, &err));
+
+  /* The DoD: totals match the store's own counts. Cross-checked here
+   * against the independent primitives (library_count) and the exact
+   * expected sums — the dialog reads the same query, so agreement here
+   * is agreement there. */
+  assert(library_stats(lib, &st, &err));
+  assert(st.count == 3);
+  assert(st.count == library_count(lib, &err));
+  assert(st.missing == 1);
+  assert(st.duration == 345.5); /* 245.5 + 100.0 + 0 (-1 skipped) */
+
+  /* Unknown-only store: the duration total stays 0, never negative. */
+  char *pd = g_build_filename(canon, "d.wav", NULL);
+  m.duration = -1;
+  assert(library_upsert(lib, pd, &m, &err));
+  assert(library_stats(lib, &st, &err));
+  assert(st.duration == 345.5 && st.count == 4);
+  g_free(pd);
+
+  /* The numbers are queries, but confirm they survive a reopen. */
+  library_close(lib);
+  lib = library_open(db, &err);
+  assert(lib);
+  assert(library_stats(lib, &st, &err));
+  assert(st.count == 4 && st.missing == 1 && st.duration == 345.5);
+
+  /* Out fields may be NULL (skipped) — still a success. */
+  assert(library_stats(lib, NULL, &err));
+  library_close(lib);
+  g_free(pa);
+  g_free(pb);
+  g_free(pc);
+  g_free(db);
+  g_free(canon);
+  g_free(dir);
+  printf("manager stats ok\n");
+}
+
+static void test_remove_missing(void) {
+  char *dir = scratch("mremove");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  char *fa = g_build_filename(canon, "a", NULL);
+  char *pa = g_build_filename(canon, "a.wav", NULL);
+  char *pb = g_build_filename(canon, "b", "b.wav", NULL);
+  char *pc = g_build_filename(canon, "c.wav", NULL);
+  char *pd = g_build_filename(canon, "d.wav", NULL);
+  GError *err = NULL;
+  char *da = g_build_filename(canon, "a", NULL);
+  char *db_ = g_build_filename(canon, "b", NULL);
+  assert(g_mkdir_with_parents(da, 0755) == 0);
+  assert(g_mkdir_with_parents(db_, 0755) == 0);
+  g_free(da);
+  g_free(db_);
+  Library *lib = library_open(db, &err);
+  assert(lib);
+  /* Register the folders so the store looks like a real library: the
+   * cleanup is folder-agnostic, but the fixtures should read true. */
+  char *fb = g_path_get_dirname(pb);
+  assert(library_register_folder(lib, fa, NULL));
+  assert(library_register_folder(lib, fb, NULL));
+  g_free(fb);
+
+  LibraryMeta m = meta_sample();
+  assert(library_upsert(lib, pa, &m, &err));
+  assert(library_upsert(lib, pb, &m, &err));
+  assert(library_upsert(lib, pc, &m, &err));
+  assert(library_upsert(lib, pd, &m, &err));
+  /* Two of four vanish: flagged, never deleted (the §1 rule). */
+  assert(library_set_missing(lib, pa, TRUE, &err));
+  assert(library_set_missing(lib, pd, TRUE, &err));
+
+  /* The manager's manual action: purge exactly the flagged entries. */
+  assert(library_remove_missing(lib, &err) == 2);
+  GPtrArray *all = library_list_all(lib, &err);
+  assert(all && all->len == 2);
+  assert(g_strcmp0(((LibraryTrack *)all->pdata[0])->path, pb) == 0);
+  assert(g_strcmp0(((LibraryTrack *)all->pdata[1])->path, pc) == 0);
+  g_ptr_array_free(all, TRUE);
+  LibraryStats st;
+  assert(library_stats(lib, &st, &err));
+  assert(st.count == 2 && st.missing == 0);
+
+  /* Nothing left to remove: 0, no error (the button's "nothing to
+   * remove" report). */
+  assert(library_remove_missing(lib, &err) == 0);
+  assert(err == NULL);
+
+  /* Registrations survive the cleanup — it touches tracks only. */
+  GPtrArray *f = library_list_folders(lib, &err);
+  assert(f && f->len == 2);
+  g_ptr_array_free(f, TRUE);
+
+  library_close(lib);
+  g_free(pa);
+  g_free(pb);
+  g_free(pc);
+  g_free(pd);
+  g_free(fa);
+  g_free(db);
+  g_free(canon);
+  g_free(dir);
+  printf("remove missing ok\n");
+}
+
+static void test_last_scan(void) {
+  char *dir = scratch("mlast");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  char *fa = g_build_filename(canon, "a", NULL);
+  char *fb = g_build_filename(canon, "b", NULL);
+  assert(g_mkdir_with_parents(fa, 0755) == 0);
+  assert(g_mkdir_with_parents(fb, 0755) == 0);
+  GError *err = NULL;
+  Library *lib = library_open(db, &err);
+  assert(lib);
+  assert(library_register_folder(lib, fa, NULL));
+  assert(library_register_folder(lib, fb, NULL));
+
+  /* Never scanned: 0, no error. */
+  assert(library_last_scan(lib, fa, &err) == 0);
+  assert(err == NULL);
+
+  /* The scan completion stamp (§2): note → read back → overwrite. */
+  gint64 when = 1765000000000000LL;
+  assert(library_note_scan(lib, fa, when, &err));
+  assert(library_last_scan(lib, fa, &err) == when);
+  assert(library_note_scan(lib, fa, when + 1, &err));
+  assert(library_last_scan(lib, fa, &err) == when + 1);
+  /* One folder's scan never touches another's stamp. */
+  assert(library_last_scan(lib, fb, &err) == 0);
+
+  /* Unregistered folder: FALSE, no error (nothing to stamp); reads 0. */
+  assert(!library_note_scan(lib, "/nowhere/here", 5, &err));
+  assert(!err);
+  assert(library_last_scan(lib, "/nowhere/here", &err) == 0);
+  /* Relative path: refused with a GError, like every folder call.
+   * (g_error_free does not NULL the pointer — clearing it here keeps
+   * the next call's error slot clean, or g_set_error warns over a
+   * dangling GError.) */
+  assert(!library_note_scan(lib, "rel/folder", when, &err));
+  assert(err);
+  g_error_free(err);
+  err = NULL;
+  assert(library_last_scan(lib, "rel/folder", &err) == -1);
+  assert(err);
+  g_error_free(err);
+  err = NULL;
+
+  /* The stamp persists across restarts — that is the point of storing it. */
+  library_close(lib);
+  lib = library_open(db, &err);
+  assert(lib);
+  assert(library_last_scan(lib, fa, &err) == when + 1);
+
+  /* Unregistering takes the stamp with it (the row is gone). */
+  assert(library_unregister_folder(lib, fa, &err));
+  assert(library_last_scan(lib, fa, &err) == 0);
+  library_close(lib);
+  g_free(fa);
+  g_free(fb);
+  g_free(db);
+  g_free(canon);
+  g_free(dir);
+  printf("last scan ok\n");
+}
+
+static void test_last_scan_migration(void) {
+  /* A store written before folders grew last_scan (the §1-era shape):
+   * reopening must add the column additively — same schema version,
+   * registration rows kept — and stamping works from there on. This is
+   * the manager's only schema dependency, and it has to survive every
+   * store the earlier bullets shipped. */
+  char *dir = scratch("mig");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  char *fa = g_build_filename(canon, "a", NULL);
+  assert(g_mkdir_with_parents(fa, 0755) == 0);
+
+  sqlite3 *raw = NULL;
+  assert(sqlite3_open(db, &raw) == SQLITE_OK);
+  assert(sqlite3_exec(
+      raw,
+      "CREATE TABLE folders (path TEXT PRIMARY KEY NOT NULL,"
+      " date_added INTEGER NOT NULL DEFAULT 0);",
+      NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_prepare_v2(raw,
+                            "INSERT INTO folders (path, date_added)"
+                            " VALUES (?1, ?2)",-1, &st, NULL) == SQLITE_OK);
+  sqlite3_bind_text(st, 1, fa, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, 123);
+  assert(sqlite3_step(st) == SQLITE_DONE);
+  sqlite3_finalize(st);
+  assert(sqlite3_close(raw) == SQLITE_OK);
+
+  GError *err = NULL;
+  Library *lib = library_open(db, &err);
+  assert(lib);
+  /* The registration survived the migration untouched. */
+  GPtrArray *f = library_list_folders(lib, &err);
+  assert(f && f->len == 1 && g_strcmp0(f->pdata[0], fa) == 0);
+  g_ptr_array_free(f, TRUE);
+  /* Old world never stamped it: reads "never scanned", then works. */
+  assert(library_last_scan(lib, fa, &err) == 0);
+  assert(library_note_scan(lib, fa, 999, &err));
+  assert(library_last_scan(lib, fa, &err) == 999);
+  /* One-time: a second reopen sees the column and keeps the stamp. */
+  library_close(lib);
+  lib = library_open(db, &err);
+  assert(lib);
+  assert(library_last_scan(lib, fa, &err) == 999);
+  library_close(lib);
+  g_free(fa);
+  g_free(db);
+  g_free(canon);
+  g_free(dir);
+  printf("last-scan migration ok\n");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && g_strcmp0(argv[1], "--bench") == 0)
     return bench();
@@ -1219,6 +1464,10 @@ int main(int argc, char **argv) {
   test_scan_plan();
   test_scan_snapshot();
   test_apply_scan();
+  test_manager_stats();
+  test_remove_missing();
+  test_last_scan();
+  test_last_scan_migration();
   test_kill_mid_transaction();
   test_kill_between_writes();
   printf("library store ok\n");

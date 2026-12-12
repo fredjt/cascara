@@ -1814,6 +1814,8 @@ static _Atomic int libscan_quit;     /* shutdown requested */
 static guint libscan_progress_timer; /* main-context source, 0 = none */
 
 static void library_dialog_status(GtkWidget *win, const char *text);
+static void library_dialog_populate(AppWin *w, GtkWidget *win);
+static void library_dialog_update_totals(AppWin *w, GtkWidget *win);
 static gboolean libscan_apply(gpointer data);
 static gpointer libscan_worker(gpointer data);
 static gboolean libscan_progress_cb(gpointer data);
@@ -2003,7 +2005,17 @@ static gboolean libscan_apply(gpointer data) {
                job->folder);
   if (discarded)
     n_new = n_upd = n_flag = n_unflag = 0;
+  /* The manager (§2 "Library manager") shows each folder's last-scan
+   * time: stamp it when the scan ran to completion — a failed or
+   * discarded scan leaves the previous stamp alone, and a scan with no
+   * changes still counts as having run (its stamp moves). */
+  if (!failed && !discarded && !job->cancelled && w->lib)
+    library_note_scan(w->lib, job->folder, g_get_real_time(), NULL);
   libscan_report(w, job->folder, failed, n_new, n_upd, n_flag, n_unflag);
+  /* Refresh the open dialog's per-folder counts and the totals: the
+   * scan may have added, flagged or restored rows since it opened. */
+  if (w->lib_dialog)
+    library_dialog_populate(w, w->lib_dialog);
   libscan_job_finish(job);
   return G_SOURCE_REMOVE;
 }
@@ -2261,14 +2273,108 @@ void library_rescan_schedule(AppWin *w) {
 }
 
 /* ------------------------------------------------------------------ */
-/* The Library dialog (RELEASE_GOALS 0.4.0 §1): the registered-folders */
-/* manager — rescan one folder or all, unregister. A transient dialog  */
-/* window for the same reason the playlists picker is one: a popover   */
-/* anchored mid-window is height-capped and collapses its scrolled     */
-/* list (see the picker's comment in build_window).                    */
+/* The Library manager (RELEASE_GOALS 0.4.0 §2 "Library manager"):      */
+/* the registered-folders dialog — per-folder track count and last-    */
+/* scan time, rescan one folder or all, add, unregister, remove        */
+/* missing entries, library totals, and the store's location + size.   */
+/* A transient dialog window for the same reason the playlists picker  */
+/* is one: a popover anchored mid-window is height-capped and collapses */
+/* its scrolled list (see the picker's comment in build_window).        */
 /* ------------------------------------------------------------------ */
 
-static void library_dialog_populate(AppWin *w, GtkWidget *win);
+/* The toolbar's Add folder… handler: the dialog's button reuses it, so
+ * registration + ingest are identical wherever the folder came from. */
+void on_add_folder_clicked(GtkButton *b, gpointer user_data);
+
+/* Human-readable byte size for the store line ("1.4 MB"). */
+static char *fmt_size(gint64 bytes) {
+  if (bytes < 0)
+    return g_strdup("?");
+  if (bytes < 1024)
+    return g_strdup_printf(G_GINT64_FORMAT " B", bytes);
+  if (bytes < 1024 * 1024)
+    return g_strdup_printf("%.1f KB", (double)bytes / 1024.0);
+  if (bytes < 1024LL * 1024 * 1024)
+    return g_strdup_printf("%.1f MB",
+                           (double)bytes / (1024.0 * 1024.0));
+  return g_strdup_printf("%.1f GB",
+                         (double)bytes / (1024.0 * 1024.0 * 1024.0));
+}
+
+/* Drop live-Library-view rows a store-side action just removed. The
+ * Library view is the store's reflection, so when the manager
+ * unregisters a folder or purges missing entries, an open view must lose
+ * exactly those rows too — otherwise it would keep showing tracks the
+ * store no longer has (§2 DoD). Only the bound Library view is touched:
+ * named playlists keep their rows (the documented semantics), and every
+ * other view is left alone. `pred` decides per Track; user_data is its
+ * context. Mirrors on_remove_clicked's bookkeeping: unlink-then-free,
+ * current-index repair, queue invalidation, session save. */
+typedef gboolean (*ViewDropPred)(const Track *t, gpointer user_data);
+
+static void library_view_drop(AppWin *w, ViewDropPred pred,
+                              gpointer user_data) {
+  if (!w->library_view)
+    return;
+  Track *cur = w->current != G_MAXUINT
+                 ? g_list_nth_data(w->tracks, w->current)
+                 : NULL;
+  gboolean cur_removed = FALSE;
+  gboolean any = FALSE;
+  for (GList *l = w->tracks; l;) {
+    GList *next = l->next;
+    Track *t = l->data;
+    if (pred(t, user_data)) {
+      /* Unlink first, then free (the Remove button's pattern — the list
+       * walk never compares freed pointers). */
+      w->tracks = g_list_delete_link(w->tracks, l);
+      if (t == cur)
+        cur_removed = TRUE;
+      free_track(t);
+      any = TRUE;
+    }
+    l = next;
+  }
+  if (!any)
+    return;
+  if (cur_removed) {
+    /* The playing row itself is gone: stop it, exactly like Remove. */
+    seek_cancel(w);
+    player_destroy(&w->player);
+    if (w->current >= g_list_length(w->tracks))
+      w->current = g_list_length(w->tracks) ? w->current - 1 : G_MAXUINT;
+  } else if (cur) {
+    /* Indices shifted: follow the same Track by pointer. */
+    w->current = g_list_index(w->tracks, cur);
+  }
+  invalidate_queue(w);
+  rebuild_playlist_rows(w);
+  save_session(w); /* the view is session state, like any list (§2) */
+}
+
+static gboolean pred_missing(const Track *t, gpointer user_data) {
+  (void)user_data;
+  return t->missing;
+}
+
+static gboolean pred_under_folder(const Track *t, gpointer user_data) {
+  const char *folder = user_data;
+  if (!t->path || !folder)
+    return FALSE;
+  gsize flen = strlen(folder);
+  /* The store's recursive prefix rule: the file sits under folder + '/'.
+   * Both sides are normalized keys, so a symlinked registration matches
+   * the realpath'd track keys exactly. */
+  return g_str_has_prefix(t->path, folder) && t->path[flen] == '/';
+}
+
+static void library_view_drop_missing(AppWin *w) {
+  library_view_drop(w, pred_missing, NULL);
+}
+
+static void library_view_drop_prefix(AppWin *w, const char *folder) {
+  library_view_drop(w, pred_under_folder, (gpointer)folder);
+}
 
 static void library_dialog_status(GtkWidget *win, const char *text) {
   GtkWidget *lb = g_object_get_data(G_OBJECT(win), "lib-status");
@@ -2309,6 +2415,15 @@ static void on_lib_unregister_clicked(GtkButton *b, gpointer user_data) {
          : g_strdup(_("Unregister failed"));
   library_dialog_status(win, msg);
   g_free(msg);
+  if (ok) {
+    /* §2 DoD: unregistering empties the folder's tracks from the Library
+     * view when that view is open — the view reflects the store, and the
+     * store just lost them. Named playlists keep their rows (documented
+     * in library.h and the dialog's hint). */
+    char *key = library_normalize_path(folder);
+    library_view_drop_prefix(w, key);
+    g_free(key);
+  }
   library_dialog_populate(w, win); /* the row is gone */
 }
 
@@ -2335,6 +2450,86 @@ static void on_lib_rescan_all_clicked(GtkButton *b, gpointer user_data) {
   g_free(msg);
 }
 
+/* "Remove missing entries" (§2 DoD): the one manual deletion the scan
+ * machinery deliberately never does — vanished files are only FLAGGED
+ * until the user decides. Purges exactly the flagged rows (the store's
+ * library_remove_missing returns the count) and mirrors the removal onto
+ * an open Library view, which would otherwise keep showing dimmed rows
+ * the store no longer has. */
+static void on_lib_remove_missing_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
+  GError *err = NULL;
+  gint64 n = w->lib ? library_remove_missing(w->lib, &err) : -1;
+  if (n < 0 && err) {
+    g_warning("[cascara] remove-missing failed: %s", err->message);
+    g_clear_error(&err);
+  }
+  char *msg;
+  if (n < 0)
+    msg = g_strdup(_("Could not remove missing entries"));
+  else if (n == 0)
+    msg = g_strdup(_("No missing entries — nothing to remove"));
+  else
+    msg = g_strdup_printf(
+        _("Removed %" G_GINT64_FORMAT " missing "
+          "entries from the library"),
+        n);
+  library_dialog_status(win, msg);
+  g_free(msg);
+  if (n > 0)
+    library_view_drop_missing(w);
+  library_dialog_populate(w, win); /* counts + totals follow the store */
+}
+
+/* The manager's two summary lines: whole-store totals and the store's
+ * location + size. The totals come from ONE library_stats() query — the
+ * same numbers the store itself answers with, so the dialog cannot drift
+ * from it (the §2 DoD's "totals match the store's own counts"). The
+ * duration sum skips unknown-duration entries inside the store. */
+static void library_dialog_update_totals(AppWin *w, GtkWidget *win) {
+  GtkWidget *totals = g_object_get_data(G_OBJECT(win), "lib-totals");
+  GtkWidget *store = g_object_get_data(G_OBJECT(win), "lib-store");
+  if (totals) {
+    if (!w->lib) {
+      gtk_label_set_text(GTK_LABEL(totals), _("Library store unavailable."));
+    } else {
+      LibraryStats st;
+      GError *err = NULL;
+      if (library_stats(w->lib, &st, &err)) {
+        char dur[32];
+        fmt_time(st.duration, dur, sizeof dur);
+        char *txt = g_strdup_printf(
+            _("Library: %" G_GINT64_FORMAT " tracks · %s total · %"
+              G_GINT64_FORMAT " missing"),
+            st.count, dur, st.missing);
+        gtk_label_set_text(GTK_LABEL(totals), txt);
+        g_free(txt);
+      } else {
+        gtk_label_set_text(GTK_LABEL(totals),
+                           _("Library totals unavailable."));
+        g_clear_error(&err);
+      }
+    }
+  }
+  if (store) {
+    const char *p = w->lib ? library_path(w->lib) : NULL;
+    if (p) {
+      struct stat sb;
+      char *size_txt = NULL;
+      if (stat(p, &sb) == 0)
+        size_txt = fmt_size((gint64)sb.st_size);
+      char *txt = size_txt ? g_strdup_printf(_("Store: %s (%s)"), p, size_txt)
+                           : g_strdup_printf(_("Store: %s"), p);
+      gtk_label_set_text(GTK_LABEL(store), txt);
+      g_free(txt);
+      g_free(size_txt);
+    } else {
+      gtk_label_set_text(GTK_LABEL(store), "");
+    }
+  }
+}
+
 static void library_dialog_populate(AppWin *w, GtkWidget *win) {
   GtkWidget *rows = g_object_get_data(G_OBJECT(win), "lib-rows");
   /* Container remove is the disposal (the playlist rows' pattern in
@@ -2353,32 +2548,70 @@ static void library_dialog_populate(AppWin *w, GtkWidget *win) {
                        : _("Library store unavailable.")));
     if (folders)
       g_ptr_array_free(folders, TRUE);
+    library_dialog_update_totals(w, win);
     return;
   }
   for (guint i = 0; i < folders->len; i++) {
     const char *folder = folders->pdata[i];
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    /* Per-folder stats (§2): the count and the last-scan stamp ARE the
+     * store's own answers (library_count_prefix / library_last_scan),
+     * so the row cannot disagree with the database. -1 = the query
+     * failed: show what we have rather than a wrong number. */
+    gint64 count = library_count_prefix(w->lib, folder, NULL);
+    gint64 last = library_last_scan(w->lib, folder, NULL);
+    char *when_txt = NULL;
+    if (last > 0) {
+      GDateTime *dt =
+          g_date_time_new_from_unix_local((gint64)(last / 1000000));
+      if (dt) {
+        when_txt = g_date_time_format(dt, "%Y-%m-%d %H:%M");
+        g_date_time_unref(dt);
+      }
+    }
+    char *info;
+    if (count < 0) {
+      info = g_strdup(when_txt ? when_txt : _("Scan state unavailable"));
+    } else {
+      char *tc = count == 1 ? g_strdup(_("1 track"))
+                            : g_strdup_printf(G_GINT64_FORMAT " tracks", count);
+      info = when_txt ? g_strdup_printf(_("%s · last scan %s"), tc, when_txt)
+                      : g_strdup_printf(_("%s · never scanned"), tc);
+      g_free(tc);
+    }
+    g_free(when_txt);
+
+    GtkWidget *entry = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *label = gtk_label_new(folder);
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
     gtk_label_set_xalign(GTK_LABEL(label), 0.0);
     gtk_widget_set_hexpand(label, TRUE);
-    gtk_box_append(GTK_BOX(row), label);
+    gtk_box_append(GTK_BOX(top), label);
     GtkWidget *rescan = gtk_button_new_with_label(_("Rescan"));
     g_object_set_data_full(G_OBJECT(rescan), "lib-folder",
                            g_strdup(folder), g_free);
     g_object_set_data(G_OBJECT(rescan), "lib-win", win);
     g_signal_connect(rescan, "clicked", G_CALLBACK(on_lib_rescan_clicked), w);
-    gtk_box_append(GTK_BOX(row), rescan);
+    gtk_box_append(GTK_BOX(top), rescan);
     GtkWidget *unreg = gtk_button_new_with_label(_("Unregister"));
     g_object_set_data_full(G_OBJECT(unreg), "lib-folder",
                            g_strdup(folder), g_free);
     g_object_set_data(G_OBJECT(unreg), "lib-win", win);
     g_signal_connect(unreg, "clicked",
                      G_CALLBACK(on_lib_unregister_clicked), w);
-    gtk_box_append(GTK_BOX(row), unreg);
-    gtk_box_append(GTK_BOX(rows), row);
+    gtk_box_append(GTK_BOX(top), unreg);
+    gtk_box_append(GTK_BOX(entry), top);
+    GtkWidget *info_lb = gtk_label_new(info);
+    gtk_label_set_xalign(GTK_LABEL(info_lb), 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(info_lb), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(info_lb, GTK_ALIGN_START);
+    gtk_widget_add_css_class(info_lb, "dim-label");
+    gtk_box_append(GTK_BOX(entry), info_lb);
+    g_free(info);
+    gtk_box_append(GTK_BOX(rows), entry);
   }
   g_ptr_array_free(folders, TRUE);
+  library_dialog_update_totals(w, win);
 }
 
 static gboolean on_library_win_close(GtkWindow *win, gpointer user_data) {
@@ -2435,8 +2668,17 @@ static void on_library_clicked(GtkButton *b, gpointer user_data) {
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), rows);
   gtk_box_append(GTK_BOX(box), scroll);
 
+  /* Totals line (§2): tracks · total duration · missing, straight from
+   * library_stats — refreshed by populate after every action/scan. */
+  GtkWidget *totals = gtk_label_new("");
+  gtk_label_set_wrap(GTK_LABEL(totals), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(totals), 44);
+  gtk_label_set_xalign(GTK_LABEL(totals), 0.0);
+  gtk_box_append(GTK_BOX(box), totals);
+
   GtkWidget *hint = gtk_label_new(_("Unregister removes the folder's "
-                                    "tracks from the library. Playlists "
+                                    "tracks from the library, and so does "
+                                    "“Remove missing entries”. Playlists "
                                     "keep their rows and stay playable."));
   gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
   gtk_label_set_max_width_chars(GTK_LABEL(hint), 44);
@@ -2457,8 +2699,28 @@ static void on_library_clicked(GtkButton *b, gpointer user_data) {
   gtk_widget_set_visible(bar, FALSE);
   gtk_box_append(GTK_BOX(box), bar);
 
+  /* Store location + size (§2 "supportability"): selectable so the path
+   * can be copied into a bug report; refreshed with the totals. */
+  GtkWidget *store = gtk_label_new("");
+  gtk_label_set_selectable(GTK_LABEL(store), TRUE);
+  gtk_label_set_wrap(GTK_LABEL(store), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(store), 44);
+  gtk_label_set_xalign(GTK_LABEL(store), 0.0);
+  gtk_widget_add_css_class(store, "dim-label");
+  gtk_box_append(GTK_BOX(box), store);
+
   GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  GtkWidget *add = gtk_button_new_with_label(_("Add folder…"));
+  g_signal_connect(add, "clicked",
+                   G_CALLBACK(on_add_folder_clicked), w);
+  gtk_box_append(GTK_BOX(btns), add);
+  GtkWidget *rmmiss =
+      gtk_button_new_with_label(_("Remove missing entries"));
+  g_object_set_data(G_OBJECT(rmmiss), "lib-win", win);
+  g_signal_connect(rmmiss, "clicked",
+                   G_CALLBACK(on_lib_remove_missing_clicked), w);
+  gtk_box_append(GTK_BOX(btns), rmmiss);
   GtkWidget *all = gtk_button_new_with_label(_("Rescan all"));
   g_object_set_data(G_OBJECT(all), "lib-win", win);
   g_signal_connect(all, "clicked",
@@ -2475,6 +2737,8 @@ static void on_library_clicked(GtkButton *b, gpointer user_data) {
   g_object_set_data(G_OBJECT(win), "lib-rows", rows);
   g_object_set_data(G_OBJECT(win), "lib-status", status);
   g_object_set_data(G_OBJECT(win), "lib-bar", bar);
+  g_object_set_data(G_OBJECT(win), "lib-totals", totals);
+  g_object_set_data(G_OBJECT(win), "lib-store", store);
   w->lib_dialog = win;
   g_signal_connect(win, "close-request",
                    G_CALLBACK(on_library_win_close), w);
@@ -2580,6 +2844,11 @@ void on_add_folder_opened(GObject *obj, GAsyncResult *res,
       g_warning("[cascara] could not register folder %s: %s", path,
                 regerr ? regerr->message : "unknown error");
     g_clear_error(&regerr);
+    /* The manager dialog, when open (its “Add folder…” button lands
+     * here), shows the registration right away — count and scan stamp
+     * follow from the store and the next scan. */
+    if (w->lib_dialog)
+      library_dialog_populate(w, w->lib_dialog);
   }
   if (!paths) {
     char *list = audio_ext_list();

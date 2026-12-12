@@ -204,6 +204,52 @@ gboolean library_unregister_folder(Library *lib, const char *folder,
 GPtrArray *library_list_folders(Library *lib, GError **error);
 
 /* ------------------------------------------------------------------ */
+/* The Library manager (0.4.0 §2 "Library manager")                   */
+/* ------------------------------------------------------------------ */
+/*
+ * The manager dialog shows, per registered folder, its track count and
+ * last-scan time, plus library-wide totals and the store's own location
+ * and size. Everything below is read-only bookkeeping or the one manual
+ * deletion scans deliberately do NOT do (the §1 rule: vanished files are
+ * flagged, deletion stays a manual action) — remove_missing is that
+ * action, and the only bulk delete in the store besides unregistration. */
+
+/* Whole-store totals for the manager: count = every entry; duration =
+ * the sum of KNOWN durations in seconds (entries with duration -1 —
+ * unknown — contribute 0, so the total never goes negative); missing =
+ * entries carrying the missing flag. Any out field may be NULL (skip it).
+ * TRUE unless the SQL itself failed. */
+typedef struct {
+  gint64 count;
+  double duration;
+  gint64 missing;
+} LibraryStats;
+
+gboolean library_stats(Library *lib, LibraryStats *out, GError **error);
+
+/* Delete every missing-flagged entry — the manager's "Remove missing
+ * entries" cleanup. Returns the number of rows removed (0 when nothing
+ * is flagged); -1 on failure (GError set). Entries without the flag are
+ * never touched, and playlists live in other files: both keep their rows
+ * (the documented unregister semantics apply here too). */
+gint64 library_remove_missing(Library *lib, GError **error);
+
+/* Stamp `folder`'s last-scan time (µs epoch) after a scan of it completed
+ * — the manager shows when each folder was last seen. FALSE — no error —
+ * when the folder is not registered (nothing to stamp); FALSE + GError on
+ * a bad argument or SQL failure. Re-scanning overwrites the stamp. */
+gboolean library_note_scan(Library *lib, const char *folder, gint64 when_us,
+                           GError **error);
+
+/* The last-scan time (µs epoch) recorded for `folder`; 0 when never
+ * scanned (or not registered), -1 on failure. */
+gint64 library_last_scan(Library *lib, const char *folder, GError **error);
+
+/* The open store's file path — the manager's "store location" line for
+ * supportability (size is the caller's stat() of it). Borrowed. */
+const char *library_path(Library *lib);
+
+/* ------------------------------------------------------------------ */
 /* Incremental scan (0.4.0 §1 "Incremental scan & change detection")  */
 /* ------------------------------------------------------------------ */
 /*
