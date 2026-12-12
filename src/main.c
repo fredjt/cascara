@@ -455,6 +455,15 @@ int main(int argc, char **argv) {
   g_free(w->queue);
   g_list_free_full(w->tracks, free_track);
   w->tracks = NULL;
+
+  /* Library browser (0.4.0 §2): the tree and the bound node's header
+   * label are AppWin-owned state — free them so shutdown leaves nothing
+   * for the leak checker. browser_bound borrows from the tree, so it
+   * goes first. */
+  w->browser_bound = NULL;
+  browser_tree_free(w->browser_tree);
+  w->browser_tree = NULL;
+  g_clear_pointer(&w->browser_desc, g_free);
   g_clear_object(&w->cover_pixbuf);
   g_free(w->cover_for_path);
   g_free(w->filter);

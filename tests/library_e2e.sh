@@ -32,6 +32,14 @@
 #     one missing — and that attempting the flagged row toasts and
 #     skips to a present file instead of failing hard. 5C restores the
 #     file: the flag clears and the view lists three undimmed rows.
+#   run 6 (library browser, §2): four ffmpeg-generated fixtures put one
+#     album title, "Album One", under two artists. Probe launches
+#     (CASCARA_BROWSER_PROBE, node via CASCARA_BROWSER_ARTIST/ALBUM)
+#     build the tree and bind nodes: the Alpha node lists its two tracks
+#     in disc/track order and plays the first; the Beta node lists
+#     exactly its own track under the same title; a third file joining
+#     the folder is picked up by the restart rescan and the node
+#     refreshes (counts and rows). Skipped without ffmpeg.
 # Needs Xvfb + dbus-run-session, like tests/notify_e2e.sh. Audio does
 # not need to flow (nothing waits for EOS), but runs 1 and 3b start
 # playback with the opened files: on a card-less runner set
@@ -406,6 +414,79 @@ echo "run5C app exit: $?"
 RUN5C
 grep -q "\[libview\] rows=3 missing=0 played=none" "$T5/app5c.log" \
   || { echo "FAIL run5C: flag did not clear when the file came back"; cat "$T5/app5c.log"; fail=1; }
+
+echo "=== run 6: library browser — multi-artist tree, node views, rescan refresh (§2) ==="
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "run 6 skipped — ffmpeg missing (the §2 browser fixtures are generated)"
+else
+  # Four small generated tracks. "Album One" exists under two artists
+  # (Alpha ×2, Beta ×1) — the §2 DoD's multi-artist library, where an
+  # album node must list exactly its own artist's tracks — plus a third
+  # Alpha track that joins later for the refresh check. Same date and
+  # mostly one genre, so the tree's facet counts are exact.
+  T6="$T/browser"
+  mkdir -p "$T6/data/cascara" "$T6/cfg" "$T6/cache" "$T6/state" "$T6/music" || exit 1
+  gen_track() { # outfile artist album genre track total
+    ffmpeg -hide_banner -loglevel error -y \
+      -f lavfi -i "sine=frequency=440:duration=0.3" \
+      -metadata title="$(basename "$1")" -metadata artist="$2" \
+      -metadata album="$3" -metadata album_artist="$2" -metadata date="2001" \
+      -metadata genre="$4" -metadata track="$5/$6" \
+      -codec:a libmp3lame -b:a 32k "$1" || exit 1
+  }
+  gen_track "$T6/music/a1.mp3" "Alpha" "Album One" "Rock" 1 2 || exit 1
+  gen_track "$T6/music/a2.mp3" "Alpha" "Album One" "Rock" 2 2 || exit 1
+  gen_track "$T6/music/b1.mp3" "Beta" "Album One" "Jazz" 1 1 || exit 1
+  DB3="$T6/data/cascara/library.db"
+  XDG_DATA_HOME="$T6/data" XDG_CONFIG_HOME="$T6/cfg" \
+    "$TOOL" "$DB3" register "$(realpath "$T6/music")" || exit 1
+
+  # One probe launch per assertion: the probe waits for the launch scan,
+  # builds the tree, binds the node the env names, prints the facet
+  # counts, the bound rows in playback order and the play outcome, then
+  # quits. Extra args are env assignments handed to the app.
+  run6_probe() { # logfile [VAR=value...]
+    local log="$1"; shift
+    dbus-run-session -- bash -s "$DB3" "$T6" "$log" "$@" <<'RUN6'
+DB="$1"; T6="$2"; LOG="$3"; shift 3
+export XDG_DATA_HOME="$T6/data" XDG_CONFIG_HOME="$T6/cfg" \
+       XDG_CACHE_HOME="$T6/cache" XDG_STATE_HOME="$T6/state"
+if [ -n "${CASCARA_E2E_PULSE:-}" ]; then
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+    >/dev/null 2>&1 || true
+  sleep 1
+fi
+export CASCARA_BROWSER_PROBE=1
+env "$@" timeout 120 ./build/cascara > "$LOG" 2>&1
+echo "run6 app exit: $?"
+RUN6
+  }
+
+  # 6A: the tree over the three-file store, and the Alpha node: exactly
+  # its two tracks in disc/track order, playing the first.
+  run6_probe "$T6/app6a.log" CASCARA_BROWSER_ARTIST=Alpha CASCARA_BROWSER_ALBUM="Album One"
+  grep -q "\[browser\] artists=2 albums=2 genres=2 years=1 total=3" "$T6/app6a.log" \
+    || { echo "FAIL run6A: tree counts do not match the store"; cat "$T6/app6a.log"; fail=1; }
+  grep -q "node=Album One · Alpha rows=2 order=a1.mp3,a2.mp3" "$T6/app6a.log" \
+    || { echo "FAIL run6A: Alpha's Album One node did not list its tracks in order"; cat "$T6/app6a.log"; fail=1; }
+  grep -q "played=0 current=.*a1\.mp3" "$T6/app6a.log" \
+    || { echo "FAIL run6A: play-from-node did not start the first track"; cat "$T6/app6a.log"; fail=1; }
+
+  # 6B: the same album title under another artist lists exactly that
+  # artist's track — the node keys, not the title, decide membership.
+  run6_probe "$T6/app6b.log" CASCARA_BROWSER_ARTIST=Beta CASCARA_BROWSER_ALBUM="Album One"
+  grep -q "node=Album One · Beta rows=1 order=b1\.mp3" "$T6/app6b.log" \
+    || { echo "FAIL run6B: Beta's Album One node is not its own"; cat "$T6/app6b.log"; fail=1; }
+
+  # 6C: a third file joins the folder; the restart's launch rescan must
+  # refresh the node — counts and rows — without any panel interaction.
+  gen_track "$T6/music/a3.mp3" "Alpha" "Album One" "Rock" 3 3 || exit 1
+  run6_probe "$T6/app6c.log" CASCARA_BROWSER_ARTIST=Alpha CASCARA_BROWSER_ALBUM="Album One"
+  grep -q "\[browser\] artists=2 albums=2 genres=2 years=1 total=4" "$T6/app6c.log" \
+    || { echo "FAIL run6C: the rescan did not refresh the tree's counts"; cat "$T6/app6c.log"; fail=1; }
+  grep -q "rows=3 order=a1\.mp3,a2\.mp3,a3\.mp3" "$T6/app6c.log" \
+    || { echo "FAIL run6C: the node view did not pick up the new file"; cat "$T6/app6c.log"; fail=1; }
+fi
 
 if [ "$fail" = 0 ]; then
   echo "library E2E ok"

@@ -1211,6 +1211,13 @@ void update_playlist_header(AppWin *w) {
   } else if (w->library_view) {
     g_string_append(s, " \342\200\224 "); /* — */
     g_string_append(s, _("\342\231\253 Library")); /* ♫ Library */
+  } else if (w->browser_view) {
+    /* A browser node view: the ♫ marks the store-backed views, and the
+     * node's own label says which one is bound. */
+    g_string_append(s, " \342\200\224 "); /* — */
+    g_string_append_printf(s, "\342\231\253 %s", /* ♫ */
+                           w->browser_desc ? w->browser_desc
+                                           : _(("Browser")));
   } else if (w->smart_bound && w->smart_bound[0]) {
     g_string_append_printf(s, " \342\200\224 %s", w->smart_bound); /* — */
   } else if (w->playlist_name && w->playlist_name[0]) {
@@ -1284,6 +1291,27 @@ void on_favorites_pick_clicked(GtkButton *btn, gpointer user_data) {
  * changes onto the live rows (scan_refresh_tracks). The view is never saved
  * into a playlist, renamed or deleted (the Favorites rules — and "Library"
  * is a reserved name too). */
+/* One live row from one store entry — the copy every store-backed view
+ * (the Library view, a browser node view) builds its list from. The row
+ * owns its strings, so the view outlives the query array and any tree
+ * rebuild. */
+static Track *row_from_library(const LibraryTrack *lt) {
+  Track *t = g_new0(Track, 1);
+  t->path = g_strdup(lt->path);
+  t->title = g_strdup(lt->title);
+  t->artist = g_strdup(lt->artist);
+  t->album = g_strdup(lt->album);
+  t->album_artist = g_strdup(lt->album_artist);
+  t->date = g_strdup(lt->date);
+  t->genre = g_strdup(lt->genre);
+  t->track = lt->track;
+  t->disc = lt->disc;
+  t->rg_gain_db = lt->rg_gain_db;
+  t->duration = lt->duration;
+  t->missing = lt->missing;
+  return t;
+}
+
 void library_show(AppWin *w) {
   if (!w->lib) {
     /* The store could not be opened at launch: the picker does not offer
@@ -1305,26 +1333,11 @@ void library_show(AppWin *w) {
 
   if (w->playlist_name && w->playlist_name[0])
     bind_playlist(w, NULL); /* the view must never be poured into a playlist */
-  clear_live_playlist(w); /* also resets favorites_view and library_view */
+  clear_live_playlist(w); /* resets every live-view flag (incl. browser) */
   w->library_view = TRUE;
 
-  for (guint i = 0; i < arr->len; i++) {
-    LibraryTrack *lt = arr->pdata[i];
-    Track *t = g_new0(Track, 1);
-    t->path = g_strdup(lt->path);
-    t->title = g_strdup(lt->title);
-    t->artist = g_strdup(lt->artist);
-    t->album = g_strdup(lt->album);
-    t->album_artist = g_strdup(lt->album_artist);
-    t->date = g_strdup(lt->date);
-    t->genre = g_strdup(lt->genre);
-    t->track = lt->track;
-    t->disc = lt->disc;
-    t->rg_gain_db = lt->rg_gain_db;
-    t->duration = lt->duration;
-    t->missing = lt->missing;
-    w->tracks = g_list_append(w->tracks, t);
-  }
+  for (guint i = 0; i < arr->len; i++)
+    w->tracks = g_list_append(w->tracks, row_from_library(arr->pdata[i]));
   g_ptr_array_free(arr, TRUE);
 
   invalidate_queue(w);
@@ -1333,6 +1346,57 @@ void library_show(AppWin *w) {
   update_playlist_header(w); /* "Playlist — ♫ Library" */
   if (gap_debug())
     g_printerr("[library] view: %u rows\n", g_list_length(w->tracks));
+}
+
+/* The Library browser's node views (RELEASE_GOALS 0.4.0 §2): bind exactly
+ * the tracks one tree node selects, in the node's playback order
+ * (browser_sort_tracks — album nodes strict disc/track, the §2 DoD),
+ * through the same scratch-unbound machinery library_show uses. The rows
+ * are copies, so the view outlives a tree rebuild; the borrowed node
+ * pointer is kept only so the UI can skip a redundant rebind. */
+void browser_bind_node(AppWin *w, const BrowserNode *node) {
+  if (!w->lib || !node)
+    return;
+  /* Query BEFORE touching the live list, exactly like library_show: a
+   * failed read leaves whatever is showing as it was. */
+  GError *err = NULL;
+  GPtrArray *arr = library_list_all(w->lib, &err);
+  if (!arr) {
+    g_warning("[cascara] library list failed: %s",
+              err ? err->message : "unknown error");
+    show_toast(w, _(("Could not read the library")));
+    g_clear_error(&err);
+    return;
+  }
+  GPtrArray *sel = g_ptr_array_new();
+  for (guint i = 0; i < arr->len; i++)
+    if (browser_node_matches(node, arr->pdata[i]))
+      g_ptr_array_add(sel, arr->pdata[i]); /* borrowed rows */
+  browser_sort_tracks(sel, node);
+
+  if (w->playlist_name && w->playlist_name[0])
+    bind_playlist(w, NULL); /* the view must never be poured into a playlist */
+  clear_live_playlist(w); /* resets every live-view flag (incl. browser) */
+  w->browser_view = TRUE;
+  w->browser_bound = node;
+  g_free(w->browser_desc);
+  w->browser_desc = browser_node_desc(node);
+
+  for (guint i = 0; i < sel->len; i++)
+    w->tracks = g_list_append(w->tracks, row_from_library(sel->pdata[i]));
+  /* TRUE frees the array's own pdata buffer as well — the rows are
+   * borrowed from `arr` and carry no free func, so nothing of theirs is
+   * touched (FALSE would leak the buffer; ASan caught exactly that). */
+  g_ptr_array_free(sel, TRUE);
+  g_ptr_array_free(arr, TRUE);
+
+  invalidate_queue(w);
+  rebuild_playlist_rows(w);
+  save_session(w); /* the view is session state, like any list (§2 DoD) */
+  update_playlist_header(w); /* "Playlist — ♫ <node>" */
+  if (gap_debug())
+    g_printerr("[browser] view: %s — %u rows\n", w->browser_desc,
+               g_list_length(w->tracks));
 }
 
 void on_library_pick_clicked(GtkButton *btn, gpointer user_data) {

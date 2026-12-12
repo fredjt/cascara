@@ -341,3 +341,41 @@ popover row:selected {
   padding: 10px 16px;
   font-weight: 600;
 }
+
+/* Library browser (RELEASE_GOALS 0.4.0 §2): the side pane. Section
+ * headers, node counts and the expand triangles; the pane is separated
+ * from the playlist column by a hairline, the same alpha the playlist
+ * header's border uses. */
+.browser-panel {
+  border-right: 1px solid alpha(#ffffff, 0.12);
+  padding-right: 6px;
+}
+
+.browser-title {
+  color: alpha(currentColor, 0.7);
+  font-size: 13px;
+  font-weight: bold;
+}
+
+.browser-section {
+  color: alpha(currentColor, 0.55);
+  font-size: 12px;
+  font-weight: bold;
+}
+
+.browser-count {
+  color: alpha(currentColor, 0.55);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.browser-triangle {
+  padding: 0 2px;
+  min-width: 14px;
+  min-height: 14px;
+}
+
+.browser-empty {
+  color: alpha(currentColor, 0.55);
+  font-style: italic;
+}

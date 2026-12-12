@@ -1660,6 +1660,11 @@ void clear_live_playlist(AppWin *w) {
    * with it (their show functions re-arm the flags right after the clear). */
   w->favorites_view = FALSE;
   w->library_view = FALSE;
+  /* The browser node view goes with it (0.4.0 §2). browser_bound dies the
+   * same way: the view's rows are copies, the tree itself is untouched. */
+  w->browser_view = FALSE;
+  g_clear_pointer(&w->browser_desc, g_free);
+  w->browser_bound = NULL;
   invalidate_queue(w);
   rebuild_playlist_rows(w); /* empties the listbox, drops the album groups */
   gtk_adjustment_set_value(w->pos_adj, 0);
@@ -1760,6 +1765,316 @@ gboolean collect_audio_files(GFile *dir, GList **paths) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Library browser (RELEASE_GOALS 0.4.0 §2)                           */
+/* ------------------------------------------------------------------ */
+
+/* The two decisions the goal item asks to be made and recorded:
+ *
+ * - SIDE PANE, not a popover. The playlists picker already learned the
+ *   hard way that a popover anchored mid-window is height-capped (its
+ *   comment in build_window), and a browser tree is exactly the kind of
+ *   list that collapses under that cap. The pane is a fixed-width column
+ *   beside the playlist area (an HBox, not a GtkPaned — the goal asks for
+ *   a toggle, not drag-resize, and a fixed width keeps the window's
+ *   minimum-size story honest the way the controls row does), toggled by
+ *   the header row's "Browser" button with the mode-active pattern.
+ *
+ * - EXPANDER LIST, not GtkColumnView. GTK4 has no tree widget, but the
+ *   house list pattern is a GtkListBox of GtkListBoxRows (the playlist
+ *   itself, the picker, every dialog list), and the browser needs none of
+ *   ColumnView's machinery — one text column plus a count, one selection,
+ *   one pointer of per-node data. Artist rows carry a pan-end/pan-down
+ *   triangle button; expanding inserts that artist's album rows (one
+ *   indent step in) right after it in the same list box, so there is a
+ *   single selection model, a single scroll, and the existing row CSS.
+ *   Rebuilding the tree collapses every artist (the old expansion state
+ *   points at freed nodes).
+ *
+ * The tree itself (browser.c) is pure data over library_list_all — the
+ * same rows the Library view binds — so node counts cannot drift from the
+ * store, and the album-artist-preferred grouping matches the grouped
+ * playlist by construction. Refresh points: the first show (lazy build),
+ * every applied scan job, and the manager's unregister / remove-missing
+ * actions (the store's other write paths). A bound node view is NOT
+ * re-bound on refresh — the scan's row mirroring (scan_refresh_tracks)
+ * keeps live rows honest, and re-binding would stop playback. */
+
+static void browser_populate(AppWin *w);
+static GtkWidget *browser_node_row(const BrowserNode *node, gboolean artist,
+                                   int indent, AppWin *w);
+
+/* Synthetic bucket labels, translated at display time (browser.c keeps
+ * plain literals — it is pure data, out of xgettext's reach). */
+static const char *browser_synthetic_label(BrowserNodeKind kind) {
+  switch (kind) {
+    case BROWSE_ARTIST:
+      return _(("(no artist)"));
+    case BROWSE_ALBUM:
+      return _(("(no album)"));
+    case BROWSE_GENRE:
+      return _(("(no genre)"));
+    case BROWSE_YEAR:
+      return _(("(no year)"));
+  }
+  return "";
+}
+
+static const char *browser_node_label(const BrowserNode *n) {
+  return n->synthetic ? browser_synthetic_label(n->kind) : n->name;
+}
+
+/* Triangle click: expand inserts the artist's album rows right after the
+ * artist row; collapse removes them again. The inserted set is tracked on
+ * the artist row so collapse finds exactly what expand added. */
+static void on_browser_expand_clicked(GtkButton *tri, gpointer user_data) {
+  AppWin *w = user_data;
+  GtkWidget *row = g_object_get_data(G_OBJECT(tri), "browser-row");
+  if (!row || !w->browser_box)
+    return;
+  gboolean expanded =
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "browser-expanded"));
+  if (!expanded) {
+    BrowserNode *node = g_object_get_data(G_OBJECT(row), "browser-node");
+    GList *kids = NULL;
+    guint idx = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(row)) + 1;
+    for (guint i = 0; node && i < node->children->len; i++) {
+      GtkWidget *kid = browser_node_row(node->children->pdata[i], FALSE, 22, w);
+      gtk_list_box_insert(GTK_LIST_BOX(w->browser_box), kid, idx++);
+      kids = g_list_prepend(kids, kid);
+    }
+    g_object_set_data(G_OBJECT(row), "browser-kids", kids);
+    g_object_set_data(G_OBJECT(row), "browser-expanded", GINT_TO_POINTER(TRUE));
+    gtk_button_set_icon_name(GTK_BUTTON(tri), "pan-down-symbolic");
+  } else {
+    GList *kids = g_object_get_data(G_OBJECT(row), "browser-kids");
+    for (GList *l = kids; l; l = l->next)
+      gtk_list_box_remove(GTK_LIST_BOX(w->browser_box), GTK_WIDGET(l->data));
+    g_list_free(kids);
+    g_object_set_data(G_OBJECT(row), "browser-kids", NULL);
+    g_object_set_data(G_OBJECT(row), "browser-expanded", GINT_TO_POINTER(FALSE));
+    gtk_button_set_icon_name(GTK_BUTTON(tri), "pan-end-symbolic");
+  }
+}
+
+/* A non-selectable section header ("Artists", "Genres", "Years"). */
+static GtkWidget *browser_section_row(const char *title) {
+  GtkWidget *row = gtk_list_box_row_new();
+  gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+  GtkWidget *lbl = gtk_label_new(title);
+  gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
+  gtk_widget_add_css_class(lbl, "browser-section");
+  gtk_widget_set_margin_start(lbl, 10);
+  gtk_widget_set_margin_top(lbl, 10);
+  gtk_widget_set_margin_bottom(lbl, 2);
+  gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), lbl);
+  return row;
+}
+
+/* A non-selectable message row (empty store, unreadable store). */
+static void browser_message_row(GtkWidget *box, const char *text) {
+  GtkWidget *row = gtk_list_box_row_new();
+  gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+  GtkWidget *lbl = gtk_label_new(text);
+  gtk_widget_add_css_class(lbl, "browser-empty");
+  gtk_label_set_wrap(GTK_LABEL(lbl), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
+  gtk_widget_set_margin_start(lbl, 10);
+  gtk_widget_set_margin_end(lbl, 10);
+  gtk_widget_set_margin_top(lbl, 8);
+  gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), lbl);
+  gtk_list_box_append(GTK_LIST_BOX(box), row);
+}
+
+/* A node row: [triangle][name][count]. Artists carry the pan-end button
+ * that inserts/removes their album rows; album, genre and year rows are
+ * the same row without the triangle (albums sit one indent step in). The
+ * borrowed node pointer rides on the row as its selection payload. */
+static GtkWidget *browser_node_row(const BrowserNode *node, gboolean artist,
+                                   int indent, AppWin *w) {
+  GtkWidget *row = gtk_list_box_row_new();
+  g_object_set_data(G_OBJECT(row), "browser-node", (gpointer)node);
+  GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_widget_set_margin_start(hb, 8 + indent);
+  gtk_widget_set_margin_top(hb, 2);
+  gtk_widget_set_margin_bottom(hb, 2);
+  gtk_widget_set_margin_end(hb, 8);
+  if (artist) {
+    GtkWidget *tri = gtk_button_new();
+    gtk_button_set_icon_name(GTK_BUTTON(tri), "pan-end-symbolic");
+    gtk_widget_add_css_class(tri, "browser-triangle");
+    gtk_widget_set_valign(tri, GTK_ALIGN_CENTER);
+    gtk_widget_set_focusable(tri, FALSE); /* one tab stop for the panel, not
+                                            * one per artist */
+    gtk_widget_set_tooltip_text(tri, _(("Show the albums under this artist")));
+    g_object_set_data(G_OBJECT(tri), "browser-row", row);
+    g_signal_connect(tri, "clicked", G_CALLBACK(on_browser_expand_clicked), w);
+    gtk_box_append(GTK_BOX(hb), tri);
+  }
+  GtkWidget *name = gtk_label_new(browser_node_label(node));
+  gtk_label_set_xalign(GTK_LABEL(name), 0.0);
+  gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand(name, TRUE);
+  char *tip =
+      g_strdup_printf(_(("Bind the playlist to this node — %" G_GINT64_FORMAT
+                         " track%s")),
+                      node->count, node->count == 1 ? "" : "s");
+  gtk_widget_set_tooltip_text(name, tip);
+  g_free(tip);
+  gtk_box_append(GTK_BOX(hb), name);
+  GtkWidget *count = gtk_label_new(NULL);
+  char *ctxt = g_strdup_printf(G_GINT64_FORMAT, node->count);
+  gtk_label_set_text(GTK_LABEL(count), ctxt);
+  g_free(ctxt);
+  gtk_widget_add_css_class(count, "browser-count");
+  gtk_box_append(GTK_BOX(hb), count);
+  gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), hb);
+  return row;
+}
+
+/* Selecting a node binds the main list to that node's tracks — the §2
+ * core. Selecting the already-bound node is a no-op: the rebind would
+ * restart playback for nothing (row-activated lands here too, so a
+ * double-click on the bound node does nothing either). */
+static void on_browser_row_selected(GtkListBox *box, GtkListBoxRow *row,
+                                    gpointer user_data) {
+  (void)box;
+  AppWin *w = user_data;
+  const BrowserNode *node =
+      row ? g_object_get_data(G_OBJECT(row), "browser-node") : NULL;
+  if (!node)
+    return; /* a section header or message row carries none */
+  if (w->browser_view && w->browser_bound == node)
+    return;
+  browser_bind_node(w, node);
+}
+
+static void on_browser_toggled(GtkButton *btn, gpointer user_data) {
+  AppWin *w = user_data;
+  gboolean show = !gtk_widget_get_visible(w->browser_panel);
+  gtk_widget_set_visible(w->browser_panel, show);
+  if (show && !w->browser_tree)
+    browser_populate(w); /* the first show builds; refresh hooks keep it
+                          * current from then on (see browser_refresh) */
+  if (show)
+    gtk_widget_add_css_class(GTK_WIDGET(btn), "mode-active");
+  else
+    gtk_widget_remove_css_class(GTK_WIDGET(btn), "mode-active");
+}
+
+/* (Re)build the panel's rows from the store. Collapses every artist: the
+ * tree is new, so the old expansion state points at freed nodes. */
+static void browser_populate(AppWin *w) {
+  GtkWidget *box = w->browser_box;
+  if (!box)
+    return;
+  /* Dispose the old rows first — their "browser-node" data points into
+   * the tree that is about to be freed. (This GTK dropped
+   * gtk_container_get_children: iterate with the widget API, the same way
+   * rebuild_playlist_rows does.) */
+  for (GtkWidget *c = gtk_widget_get_first_child(box); c;) {
+    GtkWidget *next = gtk_widget_get_next_sibling(c);
+    gtk_list_box_remove(GTK_LIST_BOX(box), c);
+    c = next;
+  }
+  gtk_list_box_unselect_all(GTK_LIST_BOX(box));
+  BrowserTree *old = w->browser_tree;
+  w->browser_tree = NULL;
+  w->browser_bound = NULL; /* the old node pointers died with the tree */
+  browser_tree_free(old);
+
+  GError *err = NULL;
+  GPtrArray *arr = w->lib ? library_list_all(w->lib, &err) : NULL;
+  if (!arr) {
+    browser_message_row(box,
+                        w->lib ? _(("Could not read the library"))
+                               : _(("Library store unavailable.")));
+    g_clear_error(&err);
+    return;
+  }
+  w->browser_tree = browser_build(arr);
+  g_ptr_array_free(arr, TRUE);
+  BrowserTree *tree = w->browser_tree;
+
+  gint64 total = 0;
+  for (guint i = 0; i < tree->artists->len; i++)
+    total += ((BrowserNode *)tree->artists->pdata[i])->count;
+  if (!total) {
+    browser_message_row(
+        box, _(("Nothing indexed yet — register a music folder with the "
+                "Library button")));
+    return;
+  }
+
+  /* Empty facets get no header — a "Genres" title over nothing reads as
+   * broken, and the store says which facets exist. */
+  if (tree->artists->len) {
+    gtk_list_box_append(GTK_LIST_BOX(box), browser_section_row(_(("Artists"))));
+    for (guint i = 0; i < tree->artists->len; i++)
+      gtk_list_box_append(GTK_LIST_BOX(box), browser_node_row(tree->artists->pdata[i], TRUE,
+                                                0, w));
+  }
+  if (tree->genres->len) {
+    gtk_list_box_append(GTK_LIST_BOX(box), browser_section_row(_(("Genres"))));
+    for (guint i = 0; i < tree->genres->len; i++)
+      gtk_list_box_append(GTK_LIST_BOX(box), browser_node_row(tree->genres->pdata[i], FALSE,
+                                                0, w));
+  }
+  if (tree->years->len) {
+    gtk_list_box_append(GTK_LIST_BOX(box), browser_section_row(_(("Years"))));
+    for (guint i = 0; i < tree->years->len; i++)
+      gtk_list_box_append(GTK_LIST_BOX(box), browser_node_row(tree->years->pdata[i], FALSE,
+                                                0, w));
+  }
+  if (gap_debug())
+    g_printerr("[browser] populated: %u artists, %u genres, %u years, "
+               "%" G_GINT64_FORMAT " tracks\n",
+               tree->artists->len, tree->genres->len, tree->years->len, total);
+}
+
+/* Refresh after a store change (§2 DoD "nodes refresh after a rescan").
+ * Lazy: nothing built and nothing shown means nothing to refresh — the
+ * first show builds. Once built, the tree stays current even while
+ * hidden, so showing the pane later never flashes stale counts. The bound
+ * node view is deliberately NOT re-bound here (playback would stop); the
+ * scan's row mirroring keeps live rows honest. */
+static void browser_refresh(AppWin *w) {
+  if (!w->browser_box)
+    return;
+  if (w->browser_tree || gtk_widget_get_visible(w->browser_panel))
+    browser_populate(w);
+}
+
+/* The side pane itself: a fixed-width column, hidden until the toolbar
+ * toggle shows it. Built during build_window's assembly. */
+static GtkWidget *build_browser_panel(AppWin *w) {
+  GtkWidget *panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_size_request(panel, 232, -1);
+  gtk_widget_add_css_class(panel, "browser-panel");
+
+  GtkWidget *title = gtk_label_new(_(("Library browser")));
+  gtk_widget_add_css_class(title, "browser-title");
+  gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+  gtk_widget_set_margin_start(title, 4);
+  gtk_box_append(GTK_BOX(panel), title);
+
+  w->browser_box = gtk_list_box_new();
+  /* BROWSE keeps the selection when rows are removed under it (collapse). */
+  gtk_list_box_set_selection_mode(GTK_LIST_BOX(w->browser_box),
+                                  GTK_SELECTION_BROWSE);
+  g_signal_connect(w->browser_box, "row-selected",
+                   G_CALLBACK(on_browser_row_selected), w);
+  g_signal_connect(w->browser_box, "row-activated",
+                   G_CALLBACK(on_browser_row_selected), w);
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(scroll, TRUE);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), w->browser_box);
+  gtk_box_append(GTK_BOX(panel), scroll);
+
+  gtk_widget_set_visible(panel, FALSE);
+  return panel;
+}
+
+/* ------------------------------------------------------------------ */
 /* Library scan (RELEASE_GOALS 0.4.0 §1 "Folder registration")        */
 /* ------------------------------------------------------------------ */
 
@@ -1812,6 +2127,15 @@ static GQueue *libscan_pending;      /* LibScanJob*, lazily created */
 static LibScanJob *libscan_running;  /* non-NULL while the worker lives */
 static _Atomic int libscan_quit;     /* shutdown requested */
 static guint libscan_progress_timer; /* main-context source, 0 = none */
+
+/* When this launch's rescan was scheduled (µs epoch; first schedule only).
+ * The E2E probes compare the store's own last_scan stamps against it to
+ * tell "the launch scan already ran" from "the enqueue idle has not run
+ * yet": a cold first loop can block the main context for seconds (portal
+ * and Mesa init), and once it unblocks an already-expired probe timeout
+ * can dispatch before the idle — the probes would then read an empty store
+ * and the launch scan would die with the probe's quit. */
+static gint64 rescan_arm_us;
 
 static void library_dialog_status(GtkWidget *win, const char *text);
 static void library_dialog_populate(AppWin *w, GtkWidget *win);
@@ -2016,6 +2340,9 @@ static gboolean libscan_apply(gpointer data) {
    * scan may have added, flagged or restored rows since it opened. */
   if (w->lib_dialog)
     library_dialog_populate(w, w->lib_dialog);
+  /* The browser tree mirrors the store (§2 DoD "nodes refresh after a
+   * rescan") — rebuild it when it exists or is showing. */
+  browser_refresh(w);
   libscan_job_finish(job);
   return G_SOURCE_REMOVE;
 }
@@ -2269,6 +2596,8 @@ static gboolean library_rescan_idle(gpointer user_data) {
 void library_rescan_schedule(AppWin *w) {
   if (!w->lib)
     return;
+  if (!rescan_arm_us) /* the first schedule of the launch is the reference */
+    rescan_arm_us = g_get_real_time();
   g_idle_add(library_rescan_idle, w);
 }
 
@@ -2425,6 +2754,7 @@ static void on_lib_unregister_clicked(GtkButton *b, gpointer user_data) {
     g_free(key);
   }
   library_dialog_populate(w, win); /* the row is gone */
+  browser_refresh(w); /* the tree mirrors the store (§2) */
 }
 
 static void on_lib_rescan_all_clicked(GtkButton *b, gpointer user_data) {
@@ -2480,6 +2810,7 @@ static void on_lib_remove_missing_clicked(GtkButton *b, gpointer user_data) {
   if (n > 0)
     library_view_drop_missing(w);
   library_dialog_populate(w, win); /* counts + totals follow the store */
+  browser_refresh(w); /* purged rows leave the tree too (§2) */
 }
 
 /* The manager's two summary lines: whole-store totals and the store's
@@ -3248,6 +3579,31 @@ gboolean geom_probe_cb(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+/* Does the launch rescan still owe this launch a completed scan? True
+ * while a scan runs or is queued, or while any registered folder's
+ * last_scan stamp predates when the rescan was scheduled (never scanned
+ * counts: library_last_scan answers -1). Both E2E probes wait on this
+ * instead of "the queue is empty == settled" — see rescan_arm_us. */
+static gboolean launch_scan_owed(AppWin *w) {
+  if (libscan_running || g_queue_get_length(libscan_queue()) > 0)
+    return TRUE;
+  if (!w->lib || !rescan_arm_us)
+    return FALSE; /* nothing was scheduled this launch */
+  GPtrArray *folders = library_list_folders(w->lib, NULL);
+  gboolean owed = FALSE;
+  if (folders) {
+    for (guint i = 0; i < folders->len; i++) {
+      gint64 stamp = library_last_scan(w->lib, folders->pdata[i], NULL);
+      if (stamp < rescan_arm_us) {
+        owed = TRUE;
+        break;
+      }
+    }
+    g_ptr_array_free(folders, TRUE);
+  }
+  return owed;
+}
+
 /* Library-view probe (RELEASE_GOALS 0.4.0 §2 E2E): CASCARA_LIBVIEW_PROBE=1
  * makes the window, once the launch rescan has settled, bind the Library
  * view and report what it holds — row and missing counts, and the outcome
@@ -3264,8 +3620,8 @@ static gboolean libview_probe_cb(gpointer user_data) {
       g_application_quit(G_APPLICATION(w->app));
     return G_SOURCE_REMOVE;
   }
-  if (libscan_running || g_queue_get_length(libscan_queue()) > 0)
-    return G_SOURCE_CONTINUE; /* still scanning: retry */
+  if (launch_scan_owed(w))
+    return G_SOURCE_CONTINUE; /* the launch rescan still owes: retry */
 
   library_show(w);
   guint n_rows = g_list_length(w->tracks);
@@ -3300,6 +3656,82 @@ static gboolean libview_probe_cb(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+/* Library-browser probe (RELEASE_GOALS 0.4.0 §2 E2E): CASCARA_BROWSER_PROBE=1
+ * makes the window, once the launch rescan has settled, build the browser
+ * tree, bind the node named by CASCARA_BROWSER_ARTIST /
+ * CASCARA_BROWSER_ALBUM and report the facet counts, the bound view's rows
+ * in playback order, and the outcome of playing the first row — then quit.
+ * The headless counterpart of the library-view probe; run 6 of
+ * tests/library_e2e.sh asserts on the lines. Polls while scan jobs are in
+ * flight so the tree never builds against a half-updated store. */
+static gboolean browser_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  static int ticks = 0;
+  if (++ticks > 150) { /* ~60 s: the scans never settled */
+    g_printerr("[browser] probe timed out waiting for the launch scan\n");
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  if (launch_scan_owed(w))
+    return G_SOURCE_CONTINUE; /* the launch rescan still owes: retry */
+
+  browser_populate(w); /* build the tree from the settled store */
+  BrowserTree *tree = w->browser_tree;
+  if (!tree) {
+    g_printerr("[browser] tree unavailable\n");
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  guint albums = 0;
+  gint64 total = 0;
+  for (guint i = 0; i < tree->artists->len; i++) {
+    BrowserNode *a = tree->artists->pdata[i];
+    albums += a->children->len;
+    total += a->count;
+  }
+  g_printerr("[browser] artists=%u albums=%u genres=%u years=%u "
+             "total=%" G_GINT64_FORMAT "\n",
+             tree->artists->len, albums, tree->genres->len, tree->years->len,
+             total);
+
+  const char *an = g_getenv("CASCARA_BROWSER_ARTIST");
+  const char *al = g_getenv("CASCARA_BROWSER_ALBUM");
+  BrowserNode *node = browser_find(tree, an, al);
+  if (!node) {
+    g_printerr("[browser] node not found artist=%s album=%s\n", an ? an : "-",
+               al ? al : "-");
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  browser_bind_node(w, node);
+  GString *order = g_string_new(NULL);
+  for (GList *l = w->tracks; l; l = l->next) {
+    char *base = g_path_get_basename(((Track *)l->data)->path);
+    g_string_append_printf(order, "%s%s", order->len ? "," : "", base);
+    g_free(base);
+  }
+  guint n_rows = g_list_length(w->tracks);
+  if (n_rows)
+    select_and_play(w, 0);
+  const char *toast =
+      w->toast_label ? gtk_label_get_text(GTK_LABEL(w->toast_label)) : "";
+  Track *cur =
+      w->current != G_MAXUINT ? g_list_nth_data(w->tracks, w->current) : NULL;
+  char *desc = browser_node_desc(node);
+  g_printerr("[browser] node=%s rows=%u order=%s played=%d current=%s "
+             "toast=%s\n",
+             desc, n_rows, order->str, n_rows ? (int)w->current : -1,
+             cur ? cur->path : "(none)", toast);
+  g_free(desc);
+  g_string_free(order, TRUE);
+  if (w->app)
+    g_application_quit(G_APPLICATION(w->app));
+  return G_SOURCE_REMOVE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
   /* Position restore and the drift-guard capture are X11-only: on Wayland
@@ -3316,6 +3748,8 @@ void on_window_map(GtkWidget *win, gpointer user_data) {
     g_timeout_add(1500, geom_probe_cb, w);
   if (g_getenv("CASCARA_LIBVIEW_PROBE"))
     g_timeout_add(400, libview_probe_cb, w);
+  if (g_getenv("CASCARA_BROWSER_PROBE"))
+    g_timeout_add(400, browser_probe_cb, w);
 }
 
 void build_window(AppWin *w) {
@@ -3573,6 +4007,18 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(header_row), w->playlist_header_label);
   gtk_box_append(GTK_BOX(header_row), w->playlist_menu_button);
 
+  /* Library browser (RELEASE_GOALS 0.4.0 §2): the side-pane toggle. The
+   * pane itself is built in the assembly below (hidden until this shows
+   * it); the button carries the mode-active pattern while it is open. */
+  w->browser_toggle = gtk_button_new_with_label(_("Browser"));
+  gtk_widget_set_tooltip_text(
+      w->browser_toggle,
+      _(("Browse the library by artist, album, genre and year")));
+  gtk_widget_set_valign(w->browser_toggle, GTK_ALIGN_CENTER);
+  g_signal_connect(w->browser_toggle, "clicked",
+                   G_CALLBACK(on_browser_toggled), w);
+  gtk_box_append(GTK_BOX(header_row), w->browser_toggle);
+
   /* Library (RELEASE_GOALS 0.4.0 §1 "Folder registration"): the
    * registered-folders manager — rescan one folder or all, unregister. */
   GtkWidget *library_btn = gtk_button_new_with_label(_("Library"));
@@ -3748,12 +4194,27 @@ void build_window(AppWin *w) {
   gtk_box_append(GTK_BOX(main_box), now_row);
   gtk_box_append(GTK_BOX(main_box), seek_box);
   gtk_box_append(GTK_BOX(main_box), controls);
-  gtk_box_append(GTK_BOX(main_box), toolbar);
-  gtk_box_append(GTK_BOX(main_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-  gtk_box_append(GTK_BOX(main_box), header_row);
-  gtk_box_append(GTK_BOX(main_box), search_row);
-  gtk_box_append(GTK_BOX(main_box), col_headers);
-  gtk_box_append(GTK_BOX(main_box), scroll);
+
+  /* Library browser split (0.4.0 §2): the pane beside the playlist area,
+   * hidden until the header row's "Browser" toggle shows it. right_col
+   * carries everything that used to sit below the controls, so with the
+   * pane hidden the window lays out exactly as it did before. */
+  GtkWidget *right_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+  gtk_widget_set_vexpand(right_col, TRUE);
+  gtk_box_append(GTK_BOX(right_col), toolbar);
+  gtk_box_append(GTK_BOX(right_col),
+                 gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+  gtk_box_append(GTK_BOX(right_col), header_row);
+  gtk_box_append(GTK_BOX(right_col), search_row);
+  gtk_box_append(GTK_BOX(right_col), col_headers);
+  gtk_box_append(GTK_BOX(right_col), scroll);
+
+  GtkWidget *mid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+  gtk_widget_set_vexpand(mid, TRUE);
+  w->browser_panel = build_browser_panel(w);
+  gtk_box_append(GTK_BOX(mid), w->browser_panel);
+  gtk_box_append(GTK_BOX(mid), right_col);
+  gtk_box_append(GTK_BOX(main_box), mid);
 
   /* Error toast (RELEASE_GOALS section 5, "Error surfacing"): the main box
    * lives inside an overlay so the revealer can pin itself to the bottom

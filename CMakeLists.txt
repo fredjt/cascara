@@ -90,6 +90,7 @@ add_executable(cascara
   src/nameguess.c
   src/crossfade.c
   src/library.c
+  src/browser.c
   src/metadata.cpp
   src/tagwrite.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cascara_resources.c
@@ -271,6 +272,16 @@ add_test(NAME library_bench
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_library --bench)
 set_tests_properties(library_bench PROPERTIES TIMEOUT 300)
+
+# Library browser aggregation (RELEASE_GOALS 0.4.0 §2 "Library browser"):
+# the pure Artists/Albums/Genres/Years tree, its match predicate and the
+# node playback order — checked against fixture rows and a seeded store.
+add_executable(test_browser testaudio/test_browser.c src/browser.c src/library.c)
+target_include_directories(test_browser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_browser PRIVATE PkgConfig::GLIB2 PkgConfig::SQLITE3)
+add_test(NAME browser
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_browser)
 
 # Library store CLI (RELEASE_GOALS 0.4.0 §1 "Folder registration"):
 # register/unregister/list/dump/count a store from the command line.
