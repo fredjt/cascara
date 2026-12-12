@@ -1,5 +1,6 @@
-# Build artifacts
+# Build artifacts (build-* covers any variant tree: asan, fuzz, ninja, …)
 build/
+build-*/
 build-ninja/
 *.o
 *.a
