@@ -1708,83 +1708,474 @@ gboolean collect_audio_files(GFile *dir, GList **paths) {
 /* Library scan (RELEASE_GOALS 0.4.0 §1 "Folder registration")        */
 /* ------------------------------------------------------------------ */
 
-/* Store-only rescan of one folder: enumerate its audio files and index
- * the ones the store has not seen yet (metadata read + fingerprint from a
- * stat). Files already stored are left untouched — refreshing metadata
- * for changed files and flagging vanished ones is §1 "Incremental scan",
- * which also moves scans onto a background worker with progress and
- * batched saves (the store handle is main-thread-only by construction,
- * library.h — that worker will hand finished metadata back through the
- * app's existing worker→main handoff). The playlist is never touched
- * here, so session semantics are unchanged. Returns the number of newly
- * indexed files, or -1 when the folder cannot be read. */
-static gint library_rescan_folder(AppWin *w, const char *folder) {
-  if (!w->lib)
-    return 0;
-  GFile *dir = g_file_new_for_path(folder);
+/* Background folder scan (RELEASE_GOALS 0.4.0 §1 "Incremental scan").
+ *
+ * A job carries one registered folder through three phases, none of them
+ * blocking the UI:
+ *
+ *   1. enqueue (main): snapshot the store's side of the folder
+ *      (library_scan_snapshot — one prefix query, no metadata reads).
+ *   2. worker (thread): enumerate the disk side (collect_audio_files —
+ *      the add-folder mechanism, AUDIO_EXTS, recursive), stat + normalize
+ *      every file into a found fingerprint set, diff via
+ *      library_scan_plan(), and read metadata for exactly what the plan
+ *      says to index. Progress lands in the job's atomics.
+ *   3. apply (main, via g_idle_add): library_apply_scan() writes the
+ *      whole result in one batched transaction — the store handle stays
+ *      main-thread-only (library.h) — then the live playlist rows whose
+ *      files changed are refreshed, and the dialog reports.
+ *
+ * Invariants: vanished files are flagged missing, never deleted (the
+ * store's rows outlive the files; playlists keep their entries); an
+ * unregistered-mid-scan folder's results are dropped, so nothing writes
+ * rows back for a folder nobody tracks; one job runs at a time and the
+ * same folder is never queued twice; library_scan_shutdown() flushes a
+ * finished job's writes even after the main loop has stopped. */
+
+typedef struct {
+  AppWin *w;
+  char *folder;       /* owned; the registered folder as stored */
+  GHashTable *stored; /* owned snapshot: char* -> LibraryScanEntry* */
+
+  /* progress — the worker writes, the main-thread timer reads */
+  _Atomic gint64 done;
+  _Atomic gint64 total;
+  _Atomic int phase;       /* 0 = enumerate/stat, 1 = read metadata */
+  _Atomic int worker_done; /* 1 once the worker thread has finished */
+
+  /* results — produced by the worker, consumed by apply */
+  GPtrArray *recs;   /* LibraryScanRec* (library_scan_rec_free) */
+  GPtrArray *unflag; /* char* (g_free) */
+  GPtrArray *flag;   /* char* (g_free) */
+  gboolean failed;    /* folder unreadable: no result, report only */
+  gboolean cancelled; /* shutdown mid-scan: partial, discard */
+} LibScanJob;
+
+/* Main-thread state. Jobs run strictly sequentially — one worker at a
+ * time keeps the progress bar honest and the store writes ordered. */
+static GQueue *libscan_pending;      /* LibScanJob*, lazily created */
+static LibScanJob *libscan_running;  /* non-NULL while the worker lives */
+static _Atomic int libscan_quit;     /* shutdown requested */
+static guint libscan_progress_timer; /* main-context source, 0 = none */
+
+static void library_dialog_status(GtkWidget *win, const char *text);
+static gboolean libscan_apply(gpointer data);
+static gpointer libscan_worker(gpointer data);
+static gboolean libscan_progress_cb(gpointer data);
+static void libscan_start_next(void);
+static void libscan_job_finish(LibScanJob *job);
+static gboolean libscan_folder_busy(const char *folder);
+static gboolean libscan_enqueue(AppWin *w, const char *folder);
+
+static GQueue *libscan_queue(void) {
+  if (!libscan_pending)
+    libscan_pending = g_queue_new();
+  return libscan_pending;
+}
+
+static void libscan_job_free(LibScanJob *job) {
+  if (!job)
+    return;
+  g_free(job->folder);
+  if (job->stored)
+    g_hash_table_destroy(job->stored);
+  if (job->recs)
+    g_ptr_array_free(job->recs, TRUE);
+  if (job->unflag)
+    g_ptr_array_free(job->unflag, TRUE);
+  if (job->flag)
+    g_ptr_array_free(job->flag, TRUE);
+  g_free(job);
+}
+
+static gboolean libscan_folder_busy(const char *folder) {
+  if (libscan_running && !g_strcmp0(libscan_running->folder, folder))
+    return TRUE;
+  for (GList *l = libscan_queue()->head; l; l = l->next) {
+    LibScanJob *j = l->data;
+    if (!g_strcmp0(j->folder, folder))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/* A scan's upserts are truth for the files they cover: mirror them into
+ * the live Track structs (the tag editor's post-write refresh does the
+ * same from a fresh meta_read_tags — here the worker already read the
+ * tags), then re-render like that path does: a bound smart view
+ * re-evaluates, rows rebuild, now-playing labels follow. Duration is
+ * only overwritten when the new read actually got one (-1 keeps a known
+ * value); strings are replaced even when empty — an externally stripped
+ * tag shows the filename, the playlist's existing fallback. */
+static void scan_refresh_tracks(AppWin *w, LibScanJob *job) {
+  if (!job->recs || job->recs->len == 0 || !w->tracks)
+    return;
+  GHashTable *by_path = g_hash_table_new(g_str_hash, g_str_equal);
+  for (GList *l = w->tracks; l; l = l->next) {
+    Track *t = l->data;
+    if (t->path)
+      g_hash_table_replace(by_path, t->path, t); /* borrowed */
+  }
+  gboolean changed = FALSE;
+  for (guint i = 0; job->recs && i < job->recs->len; i++) {
+    LibraryScanRec *r = job->recs->pdata[i];
+    Track *t = g_hash_table_lookup(by_path, r->path);
+    if (!t)
+      continue;
+    g_free(t->title);
+    t->title = g_strdup(r->meta.title ? r->meta.title : "");
+    g_free(t->artist);
+    t->artist = g_strdup(r->meta.artist ? r->meta.artist : "");
+    g_free(t->album);
+    t->album = g_strdup(r->meta.album ? r->meta.album : "");
+    g_free(t->album_artist);
+    t->album_artist =
+        g_strdup(r->meta.album_artist ? r->meta.album_artist : "");
+    g_free(t->date);
+    t->date = g_strdup(r->meta.date ? r->meta.date : "");
+    g_free(t->genre);
+    t->genre = g_strdup(r->meta.genre ? r->meta.genre : "");
+    t->track = r->meta.track;
+    t->disc = r->meta.disc;
+    t->rg_gain_db = r->meta.rg_gain_db;
+    if (r->meta.duration >= 0)
+      t->duration = r->meta.duration;
+    changed = TRUE;
+  }
+  g_hash_table_destroy(by_path);
+  if (!changed)
+    return;
+  if (w->smart_view)
+    smart_filter_view(w);
+  rebuild_playlist_rows(w);
+  update_now_playing(w);
+}
+
+/* The report line: the dialog's status label while it is open (the
+ * launch scan usually finds it closed — the debug line is that report),
+ * and always under CASCARA_DEBUG like the rest of the library path. */
+static void libscan_report(AppWin *w, const char *folder, gboolean failed,
+                           guint n_new, guint n_upd, guint n_flag,
+                           guint n_unflag) {
+  if (gap_debug())
+    g_printerr("[library] scan folder=%s new=%u updated=%u flagged=%u "
+               "restored=%u failed=%d\n",
+               folder, n_new, n_upd, n_flag, n_unflag, failed ? 1 : 0);
+  char *msg;
+  if (failed)
+    msg = g_strdup_printf(_("Could not read %s"), folder);
+  else if (!n_new && !n_upd && !n_flag && !n_unflag)
+    msg = g_strdup(_("Scan done: no changes"));
+  else
+    msg = g_strdup_printf(
+        _("Scan done: %u new, %u updated, %u flagged missing, %u restored"),
+        n_new, n_upd, n_flag, n_unflag);
+  if (w->lib_dialog)
+    library_dialog_status(w->lib_dialog, msg);
+  g_free(msg);
+}
+
+/* Main thread: apply one finished job — the batched store write, the
+ * row refresh, the report — then retire it and start the next folder. */
+static gboolean libscan_apply(gpointer data) {
+  LibScanJob *job = data;
+  AppWin *w = job->w;
+  gboolean failed = job->failed;
+  gboolean discarded = FALSE;
+  guint n_new = 0, n_upd = 0;
+  guint n_flag = job->flag ? job->flag->len : 0;
+  guint n_unflag = job->unflag ? job->unflag->len : 0;
+
+  if (!failed && !job->cancelled && w->lib &&
+      ((job->recs && job->recs->len) || n_flag || n_unflag)) {
+    /* The folder may have been unregistered mid-scan: its results must
+     * not write rows back for a folder nobody tracks anymore. */
+    gboolean registered = FALSE;
+    GPtrArray *folders = library_list_folders(w->lib, NULL);
+    if (folders) {
+      for (guint i = 0; i < folders->len; i++)
+        if (!g_strcmp0(folders->pdata[i], job->folder)) {
+          registered = TRUE;
+          break;
+        }
+      g_ptr_array_free(folders, TRUE);
+    }
+    if (!registered) {
+      discarded = TRUE;
+    } else {
+      for (guint i = 0; job->recs && i < job->recs->len; i++) {
+        LibraryScanRec *r = job->recs->pdata[i];
+        if (g_hash_table_contains(job->stored, r->path))
+          n_upd++;
+        else
+          n_new++;
+      }
+      GError *err = NULL;
+      if (library_apply_scan(w->lib, job->recs, job->unflag, job->flag,
+                             &err))
+        scan_refresh_tracks(w, job);
+      else {
+        failed = TRUE;
+        g_warning("[cascara] scan apply failed for %s: %s", job->folder,
+                  err ? err->message : "unknown error");
+        g_clear_error(&err);
+      }
+    }
+  }
+  if (discarded && gap_debug())
+    g_printerr("[library] scan %s dropped — folder was unregistered "
+               "mid-scan\n",
+               job->folder);
+  if (discarded)
+    n_new = n_upd = n_flag = n_unflag = 0;
+  libscan_report(w, job->folder, failed, n_new, n_upd, n_flag, n_unflag);
+  libscan_job_finish(job);
+  return G_SOURCE_REMOVE;
+}
+
+/* While a scan is in flight: pump the dialog's progress bar and status
+ * line from the job's atomics (a racy read of the plain gboolean
+ * `failed` is harmless — worst case one stale tick of text). Self-
+ * removes when the queue drains. */
+static gboolean libscan_progress_cb(gpointer user_data) {
+  (void)user_data;
+  LibScanJob *job = libscan_running;
+  AppWin *w = job ? job->w : NULL;
+  if (w && w->lib_dialog) {
+    gint64 done = atomic_load_explicit(&job->done, memory_order_relaxed);
+    gint64 total = atomic_load_explicit(&job->total, memory_order_relaxed);
+    int phase = atomic_load_explicit(&job->phase, memory_order_relaxed);
+    GtkWidget *bar = g_object_get_data(G_OBJECT(w->lib_dialog), "lib-bar");
+    if (bar && total > 0) {
+      gtk_widget_set_visible(bar, TRUE);
+      gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar),
+                                    (double)done / (double)total);
+      char *txt =
+          g_strdup_printf(G_GINT64_FORMAT " / " G_GINT64_FORMAT, done, total);
+      gtk_progress_bar_set_text(GTK_PROGRESS_BAR(bar), txt);
+      g_free(txt);
+    }
+    if (!job->failed) {
+      char *msg;
+      if (phase == 0)
+        msg = total > 0
+                  ? g_strdup_printf(
+                        _("Scanning %s — " G_GINT64_FORMAT " of "
+                          G_GINT64_FORMAT " files"),
+                        job->folder, done, total)
+                  : g_strdup_printf(_("Scanning %s…"), job->folder);
+      else
+        msg = g_strdup_printf(
+            _("Reading tags — " G_GINT64_FORMAT " of " G_GINT64_FORMAT),
+            done, total);
+      library_dialog_status(w->lib_dialog, msg);
+      g_free(msg);
+    }
+  }
+  if (!libscan_running && g_queue_get_length(libscan_queue()) == 0) {
+    if (libscan_progress_timer) {
+      g_source_remove(libscan_progress_timer);
+      libscan_progress_timer = 0;
+    }
+    if (w && w->lib_dialog) {
+      GtkWidget *bar = g_object_get_data(G_OBJECT(w->lib_dialog), "lib-bar");
+      if (bar)
+        gtk_widget_set_visible(bar, FALSE);
+    }
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+/* The worker thread: disk side only, never the store (library.h). */
+static gpointer libscan_worker(gpointer data) {
+  LibScanJob *job = data;
+  GFile *dir = g_file_new_for_path(job->folder);
   GList *paths = NULL;
   gboolean readable = collect_audio_files(dir, &paths);
   g_object_unref(dir);
-  if (!readable)
-    return -1;
-  gint added = 0;
-  for (GList *l = paths; l; l = l->next) {
-    const char *p = l->data;
-    LibraryTrack *have = NULL;
-    if (library_get(w->lib, p, &have, NULL)) {
-      library_track_free(have);
-      continue; /* already known: the incremental scan owns updates */
+  job->failed = !readable;
+
+  if (readable) {
+    GHashTable *found =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    atomic_store_explicit(&job->total, (gint64)g_list_length(paths),
+                          memory_order_relaxed);
+    atomic_store_explicit(&job->phase, 0, memory_order_relaxed);
+    for (GList *l = paths; l; l = l->next) {
+      if (atomic_load_explicit(&libscan_quit, memory_order_relaxed))
+        break;
+      char *key = library_normalize_path(l->data);
+      struct stat st;
+      if (stat(key, &st) == 0) {
+        LibraryScanEntry *e = g_new0(LibraryScanEntry, 1);
+        e->mtime_us =
+            (gint64)st.st_mtim.tv_sec * 1000000LL + st.st_mtim.tv_nsec / 1000;
+        e->size = (gint64)st.st_size;
+        /* Two symlinks to one file normalize to one key: replace merges
+         * them, exactly like the store's path keying. */
+        g_hash_table_replace(found, key, e); /* steals key */
+      } else {
+        g_free(key); /* vanished between enumeration and stat */
+      }
+      atomic_fetch_add_explicit(&job->done, 1, memory_order_relaxed);
     }
-    struct stat st;
-    if (stat(p, &st) != 0)
-      continue; /* vanished between enumeration and here */
-    MetaTags tags;
-    meta_read_tags(p, &tags);
-    LibraryMeta m;
-    memset(&m, 0, sizeof m);
-    m.title = tags.title;
-    m.artist = tags.artist;
-    m.album = tags.album;
-    m.album_artist = tags.album_artist;
-    m.date = tags.date;
-    m.genre = tags.genre;
-    m.track = tags.track;
-    m.disc = tags.disc;
-    m.rg_gain_db = tags.rg_gain_db;
-    m.duration = meta_duration_seconds(p);
-    m.mtime_us =
-        (gint64)st.st_mtim.tv_sec * 1000000LL + st.st_mtim.tv_nsec / 1000;
-    m.size = (gint64)st.st_size;
-    GError *err = NULL;
-    if (library_upsert(w->lib, p, &m, &err))
-      added++;
-    else
-      g_warning("[cascara] library upsert failed for %s: %s", p,
-                err ? err->message : "unknown error");
-    g_clear_error(&err);
-    meta_tags_free(&tags);
+    g_list_free_full(paths, g_free);
+
+    LibraryScanPlan *plan = library_scan_plan(job->stored, found);
+    g_hash_table_destroy(found);
+
+    job->recs =
+        g_ptr_array_new_with_free_func((GDestroyNotify)library_scan_rec_free);
+    atomic_store_explicit(&job->phase, 1, memory_order_relaxed);
+    atomic_store_explicit(&job->total, (gint64)plan->index->len,
+                          memory_order_relaxed);
+    atomic_store_explicit(&job->done, 0, memory_order_relaxed);
+    for (guint i = 0; i < plan->index->len; i++) {
+      if (atomic_load_explicit(&libscan_quit, memory_order_relaxed)) {
+        job->cancelled = TRUE;
+        break;
+      }
+      LibraryScanFound *f = plan->index->pdata[i];
+      MetaTags tags;
+      meta_read_tags(f->path, &tags);
+      LibraryScanRec *r = g_new0(LibraryScanRec, 1);
+      r->path = g_strdup(f->path);
+      /* Owned copies: the rec outlives the MetaTags it was read from. */
+      r->meta.title = g_strdup(tags.title ? tags.title : "");
+      r->meta.artist = g_strdup(tags.artist ? tags.artist : "");
+      r->meta.album = g_strdup(tags.album ? tags.album : "");
+      r->meta.album_artist =
+          g_strdup(tags.album_artist ? tags.album_artist : "");
+      r->meta.date = g_strdup(tags.date ? tags.date : "");
+      r->meta.genre = g_strdup(tags.genre ? tags.genre : "");
+      r->meta.track = tags.track;
+      r->meta.disc = tags.disc;
+      r->meta.rg_gain_db = tags.rg_gain_db;
+      r->meta.duration = meta_duration_seconds(f->path);
+      r->meta.mtime_us = f->fp.mtime_us;
+      r->meta.size = f->fp.size;
+      meta_tags_free(&tags);
+      g_ptr_array_add(job->recs, r);
+      atomic_fetch_add_explicit(&job->done, 1, memory_order_relaxed);
+    }
+    /* Steal the flag lists; library_scan_plan_free tolerates the NULLs. */
+    job->unflag = plan->unflag;
+    plan->unflag = NULL;
+    job->flag = plan->flag;
+    plan->flag = NULL;
+    library_scan_plan_free(plan);
   }
-  g_list_free_full(paths, g_free);
-  return added;
+
+  /* Shutdown handshake: worker_done (release) before the handoff, so
+   * library_scan_shutdown() either sees a finished job and flushes it or
+   * waits for it. The quit check keeps a stopped main loop from ever
+   * dispatching the idle. */
+  atomic_store_explicit(&job->worker_done, 1, memory_order_release);
+  if (!atomic_load_explicit(&libscan_quit, memory_order_acquire))
+    g_idle_add(libscan_apply, job); /* thread-safe source add */
+  return NULL;
 }
 
-/* The launch rescan: one idle callback that walks the registered folders.
- * Scheduled from on_activate and the ::open first launch, so the window
- * is up before any scanning happens. */
+/* Main thread: launch the next queued job — one worker at a time. */
+static void libscan_start_next(void) {
+  if (libscan_running || g_queue_get_length(libscan_queue()) == 0)
+    return;
+  LibScanJob *job = g_queue_pop_head(libscan_queue());
+  libscan_running = job;
+  atomic_store_explicit(&job->worker_done, 0, memory_order_release);
+  g_thread_new("cascara-libscan", libscan_worker, job);
+  if (!libscan_progress_timer)
+    libscan_progress_timer = g_timeout_add(200, libscan_progress_cb, NULL);
+}
+
+/* Main thread: retire one job and start the next. */
+static void libscan_job_finish(LibScanJob *job) {
+  libscan_running = NULL;
+  libscan_job_free(job);
+  libscan_start_next();
+}
+
+/* Main thread: queue a scan of one folder. The store snapshot happens
+ * here (one prefix query) so the worker never touches the store. FALSE
+ * when the folder is already queued/running or the snapshot failed
+ * (logged). */
+static gboolean libscan_enqueue(AppWin *w, const char *folder) {
+  if (!w->lib || !folder)
+    return FALSE;
+  if (libscan_folder_busy(folder))
+    return FALSE;
+  GError *err = NULL;
+  GHashTable *stored = library_scan_snapshot(w->lib, folder, &err);
+  if (!stored) {
+    g_warning("[cascara] library snapshot failed for %s: %s", folder,
+              err ? err->message : "unknown error");
+    g_clear_error(&err);
+    return FALSE;
+  }
+  LibScanJob *job = g_new0(LibScanJob, 1);
+  job->w = w;
+  job->folder = g_strdup(folder);
+  job->stored = stored;
+  g_queue_push_tail(libscan_queue(), job);
+  libscan_start_next();
+  return TRUE;
+}
+
+/* Shutdown (main.c, before library_close): stop accepting results, wait
+ * (bounded) for the running worker, flush its completed writes — the
+ * store write is worth keeping even though the UI is gone — and free
+ * everything else. A worker that never finishes in time is leaked rather
+ * than freed under it; the process is exiting either way. */
+void library_scan_shutdown(void) {
+  atomic_store_explicit(&libscan_quit, 1, memory_order_seq_cst);
+  if (libscan_progress_timer) {
+    g_source_remove(libscan_progress_timer);
+    libscan_progress_timer = 0;
+  }
+  LibScanJob *job = libscan_running;
+  libscan_running = NULL;
+  if (job) {
+    for (int i = 0;
+         i < 300 &&
+         !atomic_load_explicit(&job->worker_done, memory_order_acquire);
+         i++)
+      g_usleep(10 * 1000);
+    if (atomic_load_explicit(&job->worker_done, memory_order_acquire)) {
+      AppWin *w = job->w;
+      if (w->lib && !job->cancelled && !job->failed &&
+          ((job->recs && job->recs->len) ||
+           (job->unflag && job->unflag->len) ||
+           (job->flag && job->flag->len))) {
+        GError *err = NULL;
+        if (!library_apply_scan(w->lib, job->recs, job->unflag, job->flag,
+                                &err)) {
+          g_warning("[cascara] shutdown scan flush failed: %s",
+                    err ? err->message : "unknown error");
+          g_clear_error(&err);
+        }
+      }
+      libscan_job_free(job);
+    }
+  }
+  /* Pending jobs never started: nothing to flush, just free. */
+  while (g_queue_get_length(libscan_queue()) > 0)
+    libscan_job_free(g_queue_pop_head(libscan_queue()));
+}
+
+/* The launch rescan: an idle callback queues every registered folder;
+ * the workers do the rest off the UI thread. Scheduled from on_activate
+ * and the ::open first launch, so the window is up before any scanning
+ * happens — and stays up: a 1000+ file folder no longer blocks it (§1
+ * "Incremental scan": "a 1000+ file scan keeps the UI responsive"). */
 static gboolean library_rescan_idle(gpointer user_data) {
   AppWin *w = user_data;
-  guint total = 0;
-  GPtrArray *folders = library_list_folders(w->lib, NULL);
+  GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
   if (folders) {
-    for (guint i = 0; i < folders->len; i++) {
-      gint n = library_rescan_folder(w, folders->pdata[i]);
-      if (n > 0)
-        total += (guint)n;
-    }
+    for (guint i = 0; i < folders->len; i++)
+      libscan_enqueue(w, folders->pdata[i]);
     g_ptr_array_free(folders, TRUE);
   }
-  if (gap_debug() && total)
-    g_printerr("[library] launch rescan indexed %u new track(s)\n", total);
   return G_SOURCE_REMOVE;
 }
 
@@ -1814,17 +2205,14 @@ static void on_lib_rescan_clicked(GtkButton *b, gpointer user_data) {
   AppWin *w = user_data;
   GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
   const char *folder = g_object_get_data(G_OBJECT(b), "lib-folder");
-  gint n = library_rescan_folder(w, folder);
-  char *msg;
-  if (n < 0)
-    msg = g_strdup_printf(_("Could not read %s"), folder);
-  else if (n == 1)
-    msg = g_strdup_printf(_("Indexed 1 new track from %s"), folder);
-  else
-    msg = g_strdup_printf(_("Indexed %u new tracks from %s"), (guint)n,
-                          folder);
-  library_dialog_status(win, msg);
-  g_free(msg);
+  if (libscan_folder_busy(folder)) {
+    library_dialog_status(win, _("Scan of this folder is already running"));
+    return;
+  }
+  if (!libscan_enqueue(w, folder))
+    library_dialog_status(win, _("Scan could not start"));
+  /* Progress and the completion line land in this dialog's status label
+   * while it is open — the scan machinery reports there (libscan_report). */
 }
 
 static void on_lib_unregister_clicked(GtkButton *b, gpointer user_data) {
@@ -1853,25 +2241,21 @@ static void on_lib_rescan_all_clicked(GtkButton *b, gpointer user_data) {
   AppWin *w = user_data;
   GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
   GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
-  guint total = 0;
-  gboolean unreadable = FALSE;
+  guint started = 0;
   if (folders) {
-    for (guint i = 0; i < folders->len; i++) {
-      gint n = library_rescan_folder(w, folders->pdata[i]);
-      if (n > 0)
-        total += (guint)n;
-      if (n < 0)
-        unreadable = TRUE;
-    }
+    for (guint i = 0; i < folders->len; i++)
+      if (libscan_enqueue(w, folders->pdata[i]))
+        started++;
     g_ptr_array_free(folders, TRUE);
   }
   char *msg;
-  if (unreadable)
-    msg = g_strdup(_("Rescanned — one or more folders could not be read"));
-  else if (total == 1)
-    msg = g_strdup(_("Rescan done: 1 new track"));
+  if (started == 0)
+    msg = g_strdup(_("Nothing to rescan"));
+  else if (started == 1)
+    msg = g_strdup(_("Rescanning 1 folder in the background"));
   else
-    msg = g_strdup_printf(_("Rescan done: %u new tracks"), total);
+    msg = g_strdup_printf(_("Rescanning %u folders in the background"),
+                          started);
   library_dialog_status(win, msg);
   g_free(msg);
 }
@@ -1923,9 +2307,23 @@ static void library_dialog_populate(AppWin *w, GtkWidget *win) {
 }
 
 static gboolean on_library_win_close(GtkWindow *win, gpointer user_data) {
-  (void)user_data;
+  AppWin *w = user_data;
+  if (w && w->lib_dialog == GTK_WIDGET(win))
+    w->lib_dialog = NULL; /* the scan machinery stops targeting it */
   gtk_window_destroy(win);
   return TRUE;
+}
+
+/* The Close button destroys the window directly (the house
+ * gtk_window_destroy pattern) — bypassing close-request — so it goes
+ * through here to keep w->lib_dialog in step. */
+static void on_lib_close_clicked(GtkButton *b, gpointer user_data) {
+  AppWin *w = user_data;
+  GtkWidget *win = g_object_get_data(G_OBJECT(b), "lib-win");
+  if (w && win && w->lib_dialog == win)
+    w->lib_dialog = NULL;
+  if (win)
+    gtk_window_destroy(GTK_WINDOW(win));
 }
 
 static void on_library_clicked(GtkButton *b, gpointer user_data) {
@@ -1977,6 +2375,13 @@ static void on_library_clicked(GtkButton *b, gpointer user_data) {
   gtk_label_set_xalign(GTK_LABEL(status), 0.0);
   gtk_box_append(GTK_BOX(box), status);
 
+  /* Scan progress (§1 "Incremental scan"): hidden unless a scan is in
+   * flight; the progress callback owns its visibility and fraction. */
+  GtkWidget *bar = gtk_progress_bar_new();
+  gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(bar), TRUE);
+  gtk_widget_set_visible(bar, FALSE);
+  gtk_box_append(GTK_BOX(box), bar);
+
   GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign(btns, GTK_ALIGN_END);
   GtkWidget *all = gtk_button_new_with_label(_("Rescan all"));
@@ -1985,16 +2390,19 @@ static void on_library_clicked(GtkButton *b, gpointer user_data) {
                    G_CALLBACK(on_lib_rescan_all_clicked), w);
   gtk_box_append(GTK_BOX(btns), all);
   GtkWidget *close_btn = gtk_button_new_with_label(_("Close"));
-  g_signal_connect_swapped(close_btn, "clicked",
-                           G_CALLBACK(gtk_window_destroy), win);
+  g_object_set_data(G_OBJECT(close_btn), "lib-win", win);
+  g_signal_connect(close_btn, "clicked",
+                   G_CALLBACK(on_lib_close_clicked), w);
   gtk_box_append(GTK_BOX(btns), close_btn);
   gtk_box_append(GTK_BOX(box), btns);
 
   gtk_window_set_child(GTK_WINDOW(win), box);
   g_object_set_data(G_OBJECT(win), "lib-rows", rows);
   g_object_set_data(G_OBJECT(win), "lib-status", status);
+  g_object_set_data(G_OBJECT(win), "lib-bar", bar);
+  w->lib_dialog = win;
   g_signal_connect(win, "close-request",
-                   G_CALLBACK(on_library_win_close), NULL);
+                   G_CALLBACK(on_library_win_close), w);
   library_dialog_populate(w, win);
   gtk_window_present(GTK_WINDOW(win));
 }

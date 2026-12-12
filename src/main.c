@@ -445,6 +445,7 @@ int main(int argc, char **argv) {
   if (w->window)
     save_session(w);
 
+  library_scan_shutdown(); /* cancel/flush background folder scans first */
   library_close(w->lib); /* NULL-safe; checkpoints the WAL */
 
   mpris_unref(w->mpris); /* drop the bus name before the window dies */

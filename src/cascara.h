@@ -300,6 +300,8 @@ typedef struct {
    * that and the player behaves exactly as before 0.4.0 (the library is
    * additive, never load-bearing). Main-thread only (library.h). */
   Library *lib;
+  GtkWidget *lib_dialog;   /* the Library dialog, NULL when closed — the
+                            * background-scan progress targets it (ui.c) */
 } AppWin;
 
 typedef struct {
@@ -536,8 +538,15 @@ void on_volume_changed(GtkRange *range, gpointer user_data);
 void build_window(AppWin *w);
 /* Library (RELEASE_GOALS 0.4.0 §1 "Folder registration"): schedule the
  * one-shot launch rescan of every registered folder (store-only; the
- * playlist is untouched). No-op when the store is unavailable. */
+ * playlist is untouched). Scans run on background workers with a batched
+ * store save (§1 "Incremental scan"); no-op when the store is
+ * unavailable. */
 void library_rescan_schedule(AppWin *w);
+/* Library (§1 "Incremental scan"): stop background folder scans at
+ * shutdown — cancel, wait (bounded) for the running worker, flush its
+ * completed results to the store, free queued jobs and the progress
+ * timer. Call before library_close(); safe with nothing running. */
+void library_scan_shutdown(void);
 extern gboolean sort_cmp_desc;
 
 /* Cross-module file-scope variables (defined once, in their module). */

@@ -203,6 +203,106 @@ gboolean library_unregister_folder(Library *lib, const char *folder,
  * g_ptr_array_free(arr, TRUE). */
 GPtrArray *library_list_folders(Library *lib, GError **error);
 
+/* ------------------------------------------------------------------ */
+/* Incremental scan (0.4.0 §1 "Incremental scan & change detection")  */
+/* ------------------------------------------------------------------ */
+/*
+ * A folder scan diffs what is on disk against what the store holds for
+ * that folder, then applies the difference in one batched transaction.
+ * The diff is pure set logic over two hashes and lives here (no GTK,
+ * no store handle) so the ctest suite can cover it on fixture
+ * directories; the app runs it on a background worker against a
+ * snapshot taken on the main thread (library.h: the store handle is
+ * main-thread-only).
+ *
+ * Fingerprint: mtime µs + size — the same pair library_upsert stores.
+ * A file whose fingerprint moved gets its metadata re-read (picking up
+ * external tag edits); a vanished file is FLAGGED MISSING, never
+ * deleted (§1: deletion stays a manual action in the manager); a
+ * flagged file that reappears is unflagged.
+ */
+
+/* One file in a scan's two sets. Both sides are keyed by the normalized
+ * absolute path (the store-key rule). The `missing` field is meaningful
+ * on the STORED side only (the snapshot's flag); the found-on-disk side
+ * leaves it FALSE. */
+typedef struct {
+  gint64 mtime_us; /* fingerprint: file mtime, µs epoch */
+  gint64 size;     /* fingerprint: file size, bytes */
+  gboolean missing;
+} LibraryScanEntry;
+
+/* One entry of a plan's index list: a file to (re)index — read its
+ * metadata, then upsert with this fingerprint. Owned; freed with
+ * library_scan_found_free(). */
+typedef struct {
+  char *path;          /* normalized absolute path */
+  LibraryScanEntry fp; /* fingerprint as found on disk */
+} LibraryScanFound;
+
+void library_scan_found_free(LibraryScanFound *f);
+
+/* The result of diffing one folder's scan. All lists hold owned strings
+ * (index holds LibraryScanFound*), sorted by path; free with
+ * library_scan_plan_free(). */
+typedef struct {
+  GPtrArray *index;  /* LibraryScanFound*: new, or fingerprint changed
+                      * (this also covers a flagged-missing file that
+                      * reappeared with a new fingerprint — the upsert
+                      * clears the flag) */
+  GPtrArray *unflag; /* char*: flagged missing, back on disk with the
+                      * stored fingerprint — just clear the flag */
+  GPtrArray *flag;   /* char*: vanished from disk (and not already
+                      * flagged) — set the missing flag; never deleted */
+} LibraryScanPlan;
+
+void library_scan_plan_free(LibraryScanPlan *p);
+
+/* Snapshot side of a scan: one LibraryScanEntry per stored track under
+ * `folder` (the library_list_prefix rule: recursive, trailing slashes
+ * trimmed, glob metacharacters literal), keyed by path. The app builds
+ * this on the main thread before starting the worker; ctest builds it
+ * from a seeded store. NULL + GError on failure (bad folder, SQL);
+ * otherwise a GHashTable (char* key → LibraryScanEntry* value, both
+ * freed) the caller destroys when done. Never NULL-with-success for an
+ * empty folder: that yields an empty table. */
+GHashTable *library_scan_snapshot(Library *lib, const char *folder,
+                                  GError **error);
+
+/* The diff itself — pure, total, no failure mode. `stored` is the
+ * snapshot (library_scan_snapshot's output shape); `found` maps
+ * normalized paths to the fingerprints stat'd off disk (same value
+ * type; `missing` ignored). Either may be NULL and is treated as the
+ * empty set — note the safety direction: a NULL `found` (a failed
+ * enumeration) yields an EMPTY plan, never a mass-flag of the folder.
+ * Owned; free with library_scan_plan_free(). */
+LibraryScanPlan *library_scan_plan(GHashTable *stored, GHashTable *found);
+
+/* One upsert a scan produces: an owned normalized path plus owned
+ * metadata (the LibraryMeta strings are g_strdup'd copies — free with
+ * library_scan_rec_free(); NULL strings are stored as ""). */
+typedef struct {
+  char *path;
+  LibraryMeta meta;
+} LibraryScanRec;
+
+void library_scan_rec_free(LibraryScanRec *r);
+
+/* Apply a scan's results as ONE batched transaction (§1: "store saves
+ * are batched … so a 1k-file scan is not 1k writes"): upsert every rec,
+ * clear missing on every unflag path, set missing on every flag path.
+ * All-or-nothing — any failure rolls the whole batch back and reports
+ * via GError (the store keeps its previous contents, the durability
+ * discipline of §1 "Track index store"). Per-row ops are the ordinary
+ * ones: upserts refresh metadata + fingerprint and clear missing, and
+ * never touch date_added/play_count/last_played/star; unflag/flag for a
+ * path outside the store are harmless no-ops, not errors. Paths must
+ * already be normalized (the scan normalizes; this does not re-run
+ * realpath per row). TRUE on success. */
+gboolean library_apply_scan(Library *lib, GPtrArray *recs /* LibraryScanRec* */,
+                            GPtrArray *unflag /* char* */, GPtrArray *flag,
+                            GError **error);
+
 G_END_DECLS
 
 #endif /* CASCARA_LIBRARY_H */

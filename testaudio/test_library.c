@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h> /* stat: the scan fingerprint (0.4.0 §1) */
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -871,6 +872,314 @@ static void test_unregister_semantics(void) {
   printf("unregister semantics ok\n");
 }
 
+/* ---- incremental scan (0.4.0 §1 "Incremental scan & change") ---------- */
+
+/* stat a real fixture file into a scan entry (fingerprint = mtime µs +
+ * size — the same pair the store keeps). */
+static LibraryScanEntry *stat_entry(const char *path) {
+  struct stat st;
+  assert(stat(path, &st) == 0);
+  LibraryScanEntry *e = g_new0(LibraryScanEntry, 1);
+  e->mtime_us =
+      (gint64)st.st_mtim.tv_sec * 1000000LL + st.st_mtim.tv_nsec / 1000;
+  e->size = st.st_size;
+  return e;
+}
+
+/* Seed the store for a path with `mtime`/`size` as the fingerprint, and
+ * optionally the missing flag. */
+static void seed_store(Library *lib, const char *path, const char *title,
+                       gint64 mtime_us, gint64 size, gboolean missing) {
+  LibraryMeta m = meta_sample();
+  m.title = title;
+  m.mtime_us = mtime_us;
+  m.size = size;
+  GError *err = NULL;
+  assert(library_upsert(lib, path, &m, &err));
+  g_clear_error(&err);
+  if (missing) {
+    assert(library_set_missing(lib, path, TRUE, &err));
+    g_clear_error(&err);
+  }
+}
+
+/* One scan plan over a fixture directory: every branch of the diff at
+ * once — unchanged, changed (fingerprint moved), new, vanished (flag),
+ * vanished-and-already-flagged (nothing), flagged-and-reappeared with
+ * the same fingerprint (unflag), flagged-and-reappeared with a new
+ * fingerprint (index, not unflag), and a folder-scoped outsider that
+ * the plan must never see. */
+static void test_scan_plan(void) {
+  char *dir = scratch("scanplan");
+  char *music = g_build_filename(dir, "music", NULL);
+  char *sub = g_build_filename(music, "sub", NULL);
+  char *other = g_build_filename(dir, "other", NULL);
+  assert(g_mkdir_with_parents(music, 0755) == 0);
+  assert(g_mkdir_with_parents(sub, 0755) == 0);
+  assert(g_mkdir_with_parents(other, 0755) == 0);
+
+  char *f_a = g_build_filename(music, "a.mp3", NULL);      /* unchanged */
+  char *f_b = g_build_filename(sub, "b.mp3", NULL);        /* changed */
+  char *f_c = g_build_filename(music, "c.mp3", NULL);      /* new */
+  char *f_ret = g_build_filename(music, "ret.mp3", NULL);  /* unflag */
+  char *f_ret2 = g_build_filename(music, "ret2.mp3", NULL);/* reindex */
+  char *f_out = g_build_filename(other, "x.mp3", NULL);    /* outsider */
+  write_file(f_a, "aaa");
+  write_file(f_b, "bbbb");
+  write_file(f_c, "ccc");
+  write_file(f_ret, "rrr");
+  write_file(f_ret2, "rr2");
+  write_file(f_out, "xxx");
+  /* gone.mp3 / gone2.mp3 are stored but never written to disk. */
+
+  char *db = g_build_filename(dir, "library.db", NULL);
+  Library *lib = library_open(db, NULL);
+  assert(lib);
+
+  LibraryScanEntry *e;
+  e = stat_entry(f_a);
+  seed_store(lib, f_a, "A", e->mtime_us, e->size, FALSE);
+  g_free(e);
+  e = stat_entry(f_b);
+  seed_store(lib, f_b, "B", e->mtime_us - 1000000, e->size, FALSE); /* stale */
+  g_free(e);
+  e = stat_entry(f_ret);
+  seed_store(lib, f_ret, "Ret", e->mtime_us, e->size, TRUE); /* flagged */
+  g_free(e);
+  e = stat_entry(f_ret2);
+  seed_store(lib, f_ret2, "Ret2", e->mtime_us - 1000000, e->size, TRUE);
+  g_free(e);
+  seed_store(lib, g_build_filename(music, "gone.mp3", NULL), "Gone",
+             111, 1, FALSE);
+  seed_store(lib, g_build_filename(music, "gone2.mp3", NULL), "Gone2",
+             222, 2, TRUE); /* already flagged, still gone → silent */
+  seed_store(lib, f_out, "Out", 333, 3, FALSE);
+
+  /* The stored side: the app's main-thread snapshot of the folder. */
+  GHashTable *stored = library_scan_snapshot(lib, music, NULL);
+  assert(stored);
+  assert(g_hash_table_size(stored) == 6); /* a, b, ret, ret2, gone, gone2 */
+
+  /* The disk side: the real fixture files, stat'd for real. */
+  GHashTable *found =
+      g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  const char *disk_files[] = {f_a, f_b, f_c, f_ret, f_ret2};
+  for (guint i = 0; i < G_N_ELEMENTS(disk_files); i++) {
+    char *key = library_normalize_path(disk_files[i]);
+    g_hash_table_replace(found, key, stat_entry(disk_files[i]));
+  }
+
+  LibraryScanPlan *plan = library_scan_plan(stored, found);
+  assert(plan);
+  /* index (sorted by path): c.mp3 (new), ret2.mp3 (stale+flagged),
+   * sub/b.mp3 (fingerprint moved). */
+  assert(plan->index->len == 3);
+  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[0])->path,
+                    library_normalize_path(f_c)));
+  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[1])->path,
+                    library_normalize_path(f_ret2)));
+  assert(!g_strcmp0(((LibraryScanFound *)plan->index->pdata[2])->path,
+                    library_normalize_path(f_b)));
+  /* The found fingerprint rides along for the upsert. */
+  {
+    LibraryScanFound *fc = plan->index->pdata[0];
+    LibraryScanEntry *real = stat_entry(f_c);
+    assert(fc->fp.mtime_us == real->mtime_us && fc->fp.size == real->size);
+    g_free(real);
+  }
+  /* unflag: ret.mp3 only (ret2.mp3's fingerprint moved → index). */
+  assert(plan->unflag->len == 1);
+  assert(!g_strcmp0(plan->unflag->pdata[0], library_normalize_path(f_ret)));
+  /* flag: gone.mp3 only (gone2.mp3 is already flagged → silent). */
+  assert(plan->flag->len == 1);
+  assert(!g_strcmp0(plan->flag->pdata[0],
+                    library_normalize_path(g_build_filename(music, "gone.mp3",
+                                                            NULL))));
+  /* a.mp3 is in none of the lists; the outsider never enters the plan. */
+  library_scan_plan_free(plan);
+
+  /* Safety direction: a failed enumeration (NULL found) yields an EMPTY
+   * plan — never a mass-flag of the folder. */
+  plan = library_scan_plan(stored, NULL);
+  assert(plan && plan->index->len == 0 && plan->unflag->len == 0 &&
+         plan->flag->len == 0);
+  library_scan_plan_free(plan);
+
+  /* NULL stored: every found file is new, nothing flagged. */
+  plan = library_scan_plan(NULL, found);
+  assert(plan && plan->index->len == 5 && plan->unflag->len == 0 &&
+         plan->flag->len == 0);
+  library_scan_plan_free(plan);
+
+  g_hash_table_destroy(found);
+  g_hash_table_destroy(stored);
+  library_close(lib);
+  rm_rf(dir);
+  g_free(f_a);
+  g_free(f_b);
+  g_free(f_c);
+  g_free(f_ret);
+  g_free(f_ret2);
+  g_free(f_out);
+  g_free(music);
+  g_free(sub);
+  g_free(other);
+  g_free(db);
+}
+
+/* The snapshot is folder-scoped and speaks the prefix rule: trailing
+ * slashes and glob metacharacters behave exactly like library_list_prefix
+ * (a folder literally named "mus[ic" matches itself, not the glob). */
+static void test_scan_snapshot(void) {
+  char *dir = scratch("scansnap");
+  char *music = g_build_filename(dir, "mus", NULL);
+  char *brack = g_build_filename(dir, "mus[ic", NULL);
+  assert(g_mkdir_with_parents(music, 0755) == 0);
+  assert(g_mkdir_with_parents(brack, 0755) == 0);
+  char *f1 = g_build_filename(music, "one.mp3", NULL);
+  char *f2 = g_build_filename(brack, "two.mp3", NULL);
+  write_file(f1, "1");
+  write_file(f2, "2");
+
+  char *db = g_build_filename(dir, "library.db", NULL);
+  Library *lib = library_open(db, NULL);
+  assert(lib);
+  seed_store(lib, f1, "One", 1, 1, FALSE);
+  seed_store(lib, f2, "Two", 2, 2, FALSE);
+
+  GHashTable *h = library_scan_snapshot(lib, music, NULL);
+  assert(h && g_hash_table_size(h) == 1);
+  g_hash_table_destroy(h);
+  /* Trailing slashes are trimmed by the prefix rule. */
+  char *slash = g_strdup_printf("%s/", music);
+  h = library_scan_snapshot(lib, slash, NULL);
+  assert(h && g_hash_table_size(h) == 1);
+  g_hash_table_destroy(h);
+  g_free(slash);
+  /* The glob metacharacter stays literal. */
+  h = library_scan_snapshot(lib, brack, NULL);
+  assert(h && g_hash_table_size(h) == 1);
+  g_hash_table_destroy(h);
+  /* A relative folder is refused, not silently empty. */
+  GError *err = NULL;
+  h = library_scan_snapshot(lib, "relative", &err);
+  assert(!h && err);
+  g_clear_error(&err);
+
+  library_close(lib);
+  rm_rf(dir);
+  g_free(f1);
+  g_free(f2);
+  g_free(music);
+  g_free(brack);
+  g_free(db);
+}
+
+/* The batched apply: one transaction of upserts + flag updates. State
+ * columns survive the refresh, NULL metadata strings land as "", the
+ * upsert clears a missing flag, and a flag/unflag path outside the store
+ * is a no-op — not a failure. */
+static void test_apply_scan(void) {
+  char *dir = scratch("applyscan");
+  char *db = g_build_filename(dir, "library.db", NULL);
+  Library *lib = library_open(db, NULL);
+  assert(lib);
+
+  char *p_exist = g_build_filename(dir, "exist.mp3", NULL);
+  char *p_flag = g_build_filename(dir, "flagged.mp3", NULL);
+  char *p_unflag = g_build_filename(dir, "unflagged.mp3", NULL);
+  char *p_new = g_build_filename(dir, "new.mp3", NULL);
+  char *p_vanish = g_build_filename(dir, "vanish.mp3", NULL);
+  seed_store(lib, p_exist, "Old title", 100, 100, FALSE);
+  seed_store(lib, p_flag, "Flagged", 200, 200, TRUE);
+  seed_store(lib, p_unflag, "Unflagged", 300, 300, TRUE);
+  seed_store(lib, p_vanish, "Vanish", 500, 500, FALSE);
+  {
+    GError *err = NULL;
+    assert(library_set_star(lib, p_exist, TRUE, &err));
+    assert(library_mark_played(lib, p_exist, 12345, &err));
+    g_clear_error(&err);
+  }
+  LibraryTrack *t0 = NULL;
+  assert(library_get(lib, p_exist, &t0, NULL));
+  gint64 date_added0 = t0->date_added;
+  library_track_free(t0);
+
+  /* The recs a worker would hand over: owned paths + owned metadata. */
+  GPtrArray *recs =
+      g_ptr_array_new_with_free_func((GDestroyNotify)library_scan_rec_free);
+  LibraryScanRec *r = g_new0(LibraryScanRec, 1);
+  r->path = library_normalize_path(p_exist);
+  r->meta.title = g_strdup("New title"); /* the external tag edit */
+  r->meta.artist = NULL;                 /* NULL strings land as "" */
+  r->meta.mtime_us = 101;
+  r->meta.size = 101;
+  g_ptr_array_add(recs, r);
+  r = g_new0(LibraryScanRec, 1);
+  r->path = library_normalize_path(p_flag);
+  r->meta.title = g_strdup("Flagged, back");
+  r->meta.mtime_us = 201;
+  r->meta.size = 201;
+  g_ptr_array_add(recs, r);
+  r = g_new0(LibraryScanRec, 1);
+  r->path = library_normalize_path(p_new);
+  r->meta.mtime_us = 400;
+  r->meta.size = 400;
+  g_ptr_array_add(recs, r);
+
+  GPtrArray *unflag = g_ptr_array_new_with_free_func(g_free);
+  g_ptr_array_add(unflag, library_normalize_path(p_unflag));
+  GPtrArray *flag = g_ptr_array_new_with_free_func(g_free);
+  g_ptr_array_add(flag, library_normalize_path(p_vanish));
+  g_ptr_array_add(flag, g_strdup("/nonexistent/outside-store.mp3")); /* no-op */
+
+  GError *err = NULL;
+  assert(library_apply_scan(lib, recs, unflag, flag, &err));
+  g_clear_error(&err);
+
+  LibraryTrack *t = NULL;
+  assert(library_get(lib, p_exist, &t, NULL));
+  assert(!g_strcmp0(t->title, "New title"));
+  assert(!g_strcmp0(t->artist, ""));
+  assert(t->mtime_us == 101 && t->size == 101);
+  assert(t->star);                      /* state columns survive */
+  assert(t->play_count == 1 && t->last_played == 12345);
+  assert(t->date_added == date_added0);
+  assert(!t->missing);
+  library_track_free(t);
+
+  assert(library_get(lib, p_flag, &t, NULL));
+  assert(!t->missing); /* the upsert cleared the flag */
+  assert(!g_strcmp0(t->title, "Flagged, back"));
+  library_track_free(t);
+
+  assert(library_get(lib, p_unflag, &t, NULL));
+  assert(!t->missing);
+  library_track_free(t);
+
+  assert(library_get(lib, p_vanish, &t, NULL));
+  assert(t->missing); /* flagged, never deleted */
+  library_track_free(t);
+
+  assert(library_get(lib, p_new, &t, NULL));
+  assert(!g_strcmp0(t->title, ""));
+  library_track_free(t);
+
+  assert(!library_get(lib, "/nonexistent/outside-store.mp3", &t, NULL));
+
+  g_ptr_array_free(recs, TRUE);
+  g_ptr_array_free(unflag, TRUE);
+  g_ptr_array_free(flag, TRUE);
+  library_close(lib);
+  rm_rf(dir);
+  g_free(p_exist);
+  g_free(p_flag);
+  g_free(p_unflag);
+  g_free(p_new);
+  g_free(p_vanish);
+  g_free(db);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && g_strcmp0(argv[1], "--bench") == 0)
     return bench();
@@ -886,6 +1195,9 @@ int main(int argc, char **argv) {
   test_unregister_semantics();
   test_corrupt_refused();
   test_future_version_refused();
+  test_scan_plan();
+  test_scan_snapshot();
+  test_apply_scan();
   test_kill_mid_transaction();
   test_kill_between_writes();
   printf("library store ok\n");

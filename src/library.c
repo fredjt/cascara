@@ -222,10 +222,11 @@ void library_group_count_free(LibraryGroupCount *g) {
   g_free(g);
 }
 
-gboolean library_upsert(Library *lib, const char *path,
-                        const LibraryMeta *meta, GError **error) {
-  g_return_val_if_fail(lib != NULL && path != NULL && meta != NULL, FALSE);
-  char *key = library_normalize_path(path);
+/* The upsert body against an ALREADY-normalized key. library_upsert()
+ * normalizes first; library_apply_scan() feeds the scan's normalized
+ * paths straight in (no per-row realpath). */
+static gboolean upsert_key(Library *lib, const char *key,
+                           const LibraryMeta *meta, GError **error) {
   /* One statement: insert-or-update is atomic by itself, and the DO UPDATE
    * arm deliberately never touches the state columns — date_added, star,
    * play_count and last_played survive a metadata refresh. missing=0: an
@@ -247,7 +248,6 @@ gboolean library_upsert(Library *lib, const char *path,
   gboolean ok = FALSE;
   if (sqlite3_prepare_v2(lib->db, SQL, -1, &st, NULL) != SQLITE_OK) {
     set_sql_error(error, lib->db, "upsert");
-    g_free(key);
     return FALSE;
   }
   sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
@@ -277,6 +277,14 @@ gboolean library_upsert(Library *lib, const char *path,
     set_sql_error(error, lib->db, "upsert");
   }
   sqlite3_finalize(st);
+  return ok;
+}
+
+gboolean library_upsert(Library *lib, const char *path,
+                        const LibraryMeta *meta, GError **error) {
+  g_return_val_if_fail(lib != NULL && path != NULL && meta != NULL, FALSE);
+  char *key = library_normalize_path(path);
+  gboolean ok = upsert_key(lib, key, meta, error);
   g_free(key);
   return ok;
 }
@@ -526,6 +534,201 @@ GPtrArray *library_list_prefix(Library *lib, const char *folder,
   GPtrArray *arr = list_with_pattern(lib, pat, error);
   g_free(pat);
   return arr;
+}
+
+/* ------------------------------------------------------------------ */
+/* Incremental scan (0.4.0 §1 "Incremental scan & change detection")  */
+/* ------------------------------------------------------------------ */
+
+void library_scan_found_free(LibraryScanFound *f) {
+  if (!f)
+    return;
+  g_free(f->path);
+  g_free(f);
+}
+
+void library_scan_plan_free(LibraryScanPlan *p) {
+  if (!p)
+    return;
+  /* NULL-tolerant: a worker may steal unflag/flag (setting them to NULL)
+   * before freeing the rest of the plan. */
+  if (p->index)
+    g_ptr_array_free(p->index, TRUE); /* frees LibraryScanFound* */
+  if (p->unflag)
+    g_ptr_array_free(p->unflag, TRUE); /* frees char* */
+  if (p->flag)
+    g_ptr_array_free(p->flag, TRUE); /* frees char* */
+  g_free(p);
+}
+
+void library_scan_rec_free(LibraryScanRec *r) {
+  if (!r)
+    return;
+  g_free(r->path);
+  /* LibraryMeta's strings are const char* (borrowed in library_upsert's
+   * view) — in a rec they are owned g_strdup copies, hence the casts. */
+  g_free((char *)r->meta.title);
+  g_free((char *)r->meta.artist);
+  g_free((char *)r->meta.album);
+  g_free((char *)r->meta.album_artist);
+  g_free((char *)r->meta.date);
+  g_free((char *)r->meta.genre);
+  g_free(r);
+}
+
+GHashTable *library_scan_snapshot(Library *lib, const char *folder,
+                                  GError **error) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  GPtrArray *tracks = library_list_prefix(lib, folder, error);
+  if (!tracks)
+    return NULL;
+  GHashTable *h =
+      g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  for (guint i = 0; i < tracks->len; i++) {
+    LibraryTrack *t = tracks->pdata[i];
+    LibraryScanEntry *e = g_new0(LibraryScanEntry, 1);
+    e->mtime_us = t->mtime_us;
+    e->size = t->size;
+    e->missing = t->missing;
+    g_hash_table_replace(h, g_strdup(t->path), e);
+  }
+  g_ptr_array_free(tracks, TRUE);
+  return h;
+}
+
+/* Sorting the plan's arrays goes through libc qsort over the GPtrArray's
+ * pdata buffer, NOT g_ptr_array_sort: the GLib 2.90 on the dev box hands
+ * g_ptr_array_sort's comparator &pdata[i] (the slot address) instead of the
+ * element value — verified empirically (a path-keyed comparator then sorts
+ * by address, i.e. no-op) — while C's qsort semantics (comparator gets
+ * pointers to elements; dereferencing a gpointer slot yields the element)
+ * are stable everywhere. Do not "simplify" these back to g_ptr_array_sort. */
+static gint cmp_found_path(gconstpointer a, gconstpointer b) {
+  const LibraryScanFound *fa = *(LibraryScanFound *const *)a;
+  const LibraryScanFound *fb = *(LibraryScanFound *const *)b;
+  return g_strcmp0(fa->path, fb->path);
+}
+
+static gint cmp_cstr(gconstpointer a, gconstpointer b) {
+  return g_strcmp0(*(char *const *)a, *(char *const *)b);
+}
+
+LibraryScanPlan *library_scan_plan(GHashTable *stored, GHashTable *found) {
+  LibraryScanPlan *p = g_new0(LibraryScanPlan, 1);
+  p->index =
+      g_ptr_array_new_with_free_func((GDestroyNotify)library_scan_found_free);
+  p->unflag = g_ptr_array_new_with_free_func(g_free);
+  p->flag = g_ptr_array_new_with_free_func(g_free);
+
+  /* A NULL found set means the disk side is unknown (the enumeration
+   * failed): plan nothing rather than flag the whole store missing.
+   * Callers must never turn an unreadable folder into mass deletions. */
+  if (!found)
+    return p;
+
+  /* Disk side: every found file is new (not in the store), or its
+   * fingerprint moved (re-read metadata; the upsert also clears a
+   * missing flag), or it is unchanged and flagged (just unflag), or
+   * unchanged and present (nothing). */
+  GHashTableIter it;
+  gpointer key, val;
+  g_hash_table_iter_init(&it, found);
+  while (g_hash_table_iter_next(&it, &key, &val)) {
+    const LibraryScanEntry *fp = val;
+    const LibraryScanEntry *st =
+        stored ? g_hash_table_lookup(stored, key) : NULL;
+    if (!st || st->mtime_us != fp->mtime_us || st->size != fp->size) {
+      LibraryScanFound *f = g_new0(LibraryScanFound, 1);
+      f->path = g_strdup(key);
+      f->fp.mtime_us = fp->mtime_us;
+      f->fp.size = fp->size;
+      g_ptr_array_add(p->index, f);
+    } else if (st->missing) {
+      g_ptr_array_add(p->unflag, g_strdup(key));
+    }
+  }
+
+  /* Store side: entries whose file is gone. Already-flagged ones stay
+   * flagged silently; unflagged ones get flagged — never deleted (§1:
+   * deletion stays a manual action). */
+  if (stored) {
+    g_hash_table_iter_init(&it, stored);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+      const LibraryScanEntry *st = val;
+      if (st->missing)
+        continue;
+      if (g_hash_table_contains(found, key))
+        continue;
+      g_ptr_array_add(p->flag, g_strdup(key));
+    }
+  }
+
+  /* Deterministic order: stable status messages and scan output. */
+  if (p->index->len > 1)
+    qsort(p->index->pdata, p->index->len, sizeof(gpointer), cmp_found_path);
+  if (p->unflag->len > 1)
+    qsort(p->unflag->pdata, p->unflag->len, sizeof(gpointer), cmp_cstr);
+  if (p->flag->len > 1)
+    qsort(p->flag->pdata, p->flag->len, sizeof(gpointer), cmp_cstr);
+  return p;
+}
+
+gboolean library_apply_scan(Library *lib, GPtrArray *recs, GPtrArray *unflag,
+                            GPtrArray *flag, GError **error) {
+  g_return_val_if_fail(lib != NULL, FALSE);
+  if (!exec_sql(lib, "BEGIN IMMEDIATE", "scan batch begin", error))
+    return FALSE;
+
+  gboolean ok = TRUE;
+  if (recs) {
+    for (guint i = 0; i < recs->len; i++) {
+      LibraryScanRec *r = recs->pdata[i];
+      if (!upsert_key(lib, r->path, &r->meta, error)) {
+        ok = FALSE;
+        break;
+      }
+    }
+  }
+
+  /* Flag updates: the paths arrive normalized, so unlike
+   * library_set_missing() this skips the per-row realpath. A path
+   * outside the store affects no row — a harmless no-op, not an error
+   * (the scan may have raced an unregister). */
+  static const char *const FLAG_SQL[2] = {
+      "UPDATE tracks SET missing=0 WHERE path=?1",
+      "UPDATE tracks SET missing=1 WHERE path=?1",
+  };
+  GPtrArray *const ARRAYS[2] = {unflag, flag};
+  for (int j = 0; j < 2 && ok; j++) {
+    GPtrArray *arr = ARRAYS[j];
+    if (!arr)
+      continue;
+    for (guint i = 0; i < arr->len; i++) {
+      sqlite3_stmt *st = NULL;
+      if (sqlite3_prepare_v2(lib->db, FLAG_SQL[j], -1, &st, NULL) !=
+          SQLITE_OK) {
+        set_sql_error(error, lib->db, "scan flag update");
+        ok = FALSE;
+        break;
+      }
+      sqlite3_bind_text(st, 1, arr->pdata[i], -1, SQLITE_TRANSIENT);
+      int rc = sqlite3_step(st);
+      sqlite3_finalize(st);
+      if (rc != SQLITE_DONE) {
+        set_sql_error(error, lib->db, "scan flag update");
+        ok = FALSE;
+        break;
+      }
+    }
+  }
+
+  if (!ok || !exec_sql(lib, "COMMIT", "scan batch commit", error)) {
+    /* Roll the whole batch back: the store keeps its previous contents
+     * (§1 durability discipline — an aborted scan changes nothing). */
+    exec_sql(lib, "ROLLBACK", "scan batch rollback", NULL);
+    return FALSE;
+  }
+  return TRUE;
 }
 
 gint64 library_count_prefix(Library *lib, const char *folder,

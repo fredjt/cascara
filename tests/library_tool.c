@@ -7,7 +7,7 @@
  *   library_tool <db> register <folder>
  *   library_tool <db> unregister <folder>
  *   library_tool <db> list            (registered folders, one per line)
- *   library_tool <db> dump            (path<TAB>title per track)
+ *   library_tool <db> dump            (path<TAB>title<TAB>missing per track)
  *   library_tool <db> count           (track count)
  *
  * Exit codes: 0 ok, 1 store error, 2 usage. Unregistering a folder that
@@ -69,7 +69,9 @@ int main(int argc, char **argv) {
     else {
       for (guint i = 0; i < t->len; i++) {
         LibraryTrack *tr = t->pdata[i];
-        printf("%s\t%s\n", tr->path, tr->title);
+        /* path<TAB>title<TAB>missing — the flag column lets the E2E
+         * (and a human) see vanished-file flags without a SQL query. */
+        printf("%s\t%s\t%d\n", tr->path, tr->title, tr->missing ? 1 : 0);
       }
       g_ptr_array_free(t, TRUE);
     }

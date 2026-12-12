@@ -17,6 +17,14 @@
 #     audio stays on disk (playlists are path lists by design — they
 #     keep their rows and stay playable); the app then still comes up
 #     and re-indexes a CLI-opened file from the unregistered folder.
+#   run 4 (incremental scan): re-register the folder; a seed run puts
+#     two of its files in the store, then one file is deleted, one is
+#     overwritten with different tags and 1000 new files appear. The
+#     next launch's background scan flags the vanished file missing
+#     (the row stays), refreshes the changed one's metadata, indexes
+#     the new ones — and a D-Bus Peer.Ping answered while the scan
+#     runs shows the main loop stayed responsive (§1 "Incremental
+#     scan": scans run in the background, UI stays responsive).
 # Needs Xvfb + dbus-run-session, like tests/notify_e2e.sh. Audio does
 # not need to flow (nothing waits for EOS), but runs 1 and 3b start
 # playback with the opened files: on a card-less runner set
@@ -200,6 +208,107 @@ RUN3
   || { echo "FAIL: CLI-opened file from the unregistered folder not re-indexed"; fail=1; }
 if grep -q "GLib-CRITICAL" "$T/app3.log" 2>/dev/null; then
   echo "FAIL: GLib-CRITICAL in the run 3b log"; fail=1
+fi
+
+echo "=== run 4: incremental scan — flag vanished, refresh changed, index new ==="
+"$TOOL" "$DB" register "$FIXN" || exit 1
+
+# Seed: CLI-open two of the folder's files so the store knows them
+# before the mutations (same normalized key the folder scan uses).
+rm -f "$CFG/cascara/session.ini"
+dbus-run-session -- bash -s "$DB" "$T" <<'RUN4A'
+DB="$1"; T="$2"
+if [ -n "${CASCARA_E2E_PULSE:-}" ]; then
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+    >/dev/null 2>&1 || true
+  sleep 1
+fi
+./build/cascara "$T/music/album/grp_n02.mp3" "$T/music/album/album2.mp3" \
+  > "$T/app4seed.log" 2>&1 &
+APP=$!
+ok=0
+for _ in $(seq 1 60); do
+  gdbus call --session --dest org.freedesktop.DBus \
+    --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.ListNames 2>/dev/null |
+    grep -q "org.mpris.MediaPlayer2.cascara" && { ok=1; break; }
+  sleep 0.5
+done
+[ "$ok" = 1 ] || { echo "FAIL run4-seed: MPRIS name never appeared"; cat "$T/app4seed.log"; kill $APP 2>/dev/null; exit 1; }
+n=0
+for _ in $(seq 1 60); do
+  n=$("$PWD/build/library_tool" "$DB" count 2>/dev/null || echo 0)
+  [ "$n" -ge 4 ] && break
+  sleep 0.5
+done
+echo "run4-seed store count: $n (loose + grp_n01 + grp_n02 + album2 = 4)"
+sleep 1
+kill $APP 2>/dev/null
+wait 2>/dev/null
+RUN4A
+n=$("$TOOL" "$DB" count)
+[ "$n" -eq 4 ] || { echo "FAIL run4-seed: expected 4 tracks, got $n"; fail=1; }
+
+# Mutations: one file vanishes, one is overwritten with other tags
+# (grp_n01's: title "First Stop" vs album2's seeded "Blue Sk"), and 1000
+# new files appear.
+rm -f "$FIX/grp_n02.mp3"
+cp testaudio/grp_n01.mp3 "$FIX/album2.mp3" || exit 1
+for i in $(seq -w 1 1000); do
+  cp testaudio/grp_n02.mp3 "$FIX/big$i.mp3" || exit 1
+done
+
+# The scan launch: no CLI files; the launch rescan does all the work.
+rm -f "$CFG/cascara/session.ini"
+dbus-run-session -- bash -s "$DB" "$T" <<'RUN4'
+DB="$1"; T="$2"
+./build/cascara > "$T/app4.log" 2>&1 &
+APP=$!
+ok=0
+for _ in $(seq 1 60); do
+  gdbus call --session --dest org.freedesktop.DBus \
+    --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.ListNames 2>/dev/null |
+    grep -q "org.mpris.MediaPlayer2.cascara" && { ok=1; break; }
+  sleep 0.5
+done
+[ "$ok" = 1 ] || { echo "FAIL run4: MPRIS name never appeared"; cat "$T/app4.log"; kill $APP 2>/dev/null; exit 1; }
+# Main-loop liveness while the scan runs: the scan is a background
+# worker, and a Peer.Ping answered in time proves the loop is not
+# blocked by it.
+ping=$(timeout 5 gdbus call --session \
+  --dest org.mpris.MediaPlayer2.cascara \
+  --object-path /org/mpris/MediaPlayer2 \
+  --method org.freedesktop.DBus.Peer.Ping 2>/dev/null)
+[ -n "$ping" ] || { echo "FAIL run4: D-Bus Ping unanswered — main loop blocked?"; kill $APP 2>/dev/null; exit 1; }
+# Wait for the scan to land: vanished flagged, changed refreshed,
+# new files indexed.
+hit=0
+for _ in $(seq 1 90); do
+  d=$("$PWD/build/library_tool" "$DB" dump 2>/dev/null)
+  n_flag=$(echo "$d" | awk -F'\t' '$1 ~ /grp_n02/ && $3=="1"' | wc -l)
+  t_a2=$(echo "$d" | awk -F'\t' '$1 ~ /album2/ {print $2}')
+  n_big=$(echo "$d" | grep -c "album/big")
+  [ "$n_flag" = 1 ] && [ "$t_a2" = "First Stop" ] && [ "$n_big" = 1000 ] && { hit=1; break; }
+  sleep 0.5
+done
+echo "run4 scan landed: $hit (flag=$n_flag album2='$t_a2' big=$n_big)"
+sleep 1
+kill $APP 2>/dev/null
+wait 2>/dev/null
+RUN4
+[ "$?" = 0 ] || fail=1
+n4=$("$TOOL" "$DB" count)
+[ "$n4" -eq 1004 ] || { echo "FAIL run4: expected 1004 tracks, got $n4"; fail=1; }
+"$TOOL" "$DB" dump | awk -F'\t' '$1 ~ /grp_n02/ && $3=="1"' | grep -q . \
+  || { echo "FAIL run4: vanished file not flagged missing"; fail=1; }
+"$TOOL" "$DB" dump | awk -F'\t' '$1 ~ /album2/ && $2=="First Stop"' | grep -q . \
+  || { echo "FAIL run4: overwritten file's metadata not refreshed"; fail=1; }
+"$TOOL" "$DB" dump | grep -q "album/big1000.mp3" \
+  || { echo "FAIL run4: new file not indexed"; fail=1; }
+[ -f "$FIX/album2.mp3" ] || { echo "FAIL run4: scan deleted audio files"; fail=1; }
+if grep -q "GLib-CRITICAL" "$T/app4.log" 2>/dev/null; then
+  echo "FAIL run4: GLib-CRITICAL in the scan log"; fail=1
 fi
 
 if [ "$fail" = 0 ]; then
