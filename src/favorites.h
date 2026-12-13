@@ -14,6 +14,8 @@
 
 #include <glib.h>
 
+#include "library.h" /* the migration writes the store (0.4.0 §3) */
+
 /* The store's location: $XDG_CONFIG_HOME/cascara/favorites.kf (or the
  * user-config fallback). Caller frees. */
 char *favorites_path(void);
@@ -30,5 +32,22 @@ gboolean favorites_has(GHashTable *stars, const char *path);
 
 /* Flip `path`'s state; returns the new state (TRUE = now starred). */
 gboolean favorites_toggle(GHashTable *stars, const char *path);
+
+/* The one-shot migration into the store (RELEASE_GOALS 0.4.0 §3
+ * "Favorites migration"): read the favorites.kf at `path` and set
+ * star=1 in the store for every path in it. A path the store has not
+ * seen yet gets a bare entry — empty metadata and a ZERO fingerprint,
+ * so the next scan (or the next ingest) re-indexes the file with its
+ * real metadata; the upsert never touches the star. A vanished path
+ * keeps its star too, flagged missing — the store's own rule for
+ * vanished files, and the 0.3.0 "bring the file back and the track
+ * returns" behavior kept honest. A star the kf does not list is never
+ * cleared. The kf itself is never written here; retiring it is the
+ * caller's job (main.c renames it once the migration succeeded).
+ *
+ * Returns the number of paths migrated — 0 when the file is missing,
+ * unreadable or empty — or -1 on a SQL failure with *error set (a
+ * partial migration is safe: it re-runs and finishes). */
+gint64 favorites_migrate(Library *lib, const char *path, GError **error);
 
 #endif /* CASCARA_FAVORITES_H */

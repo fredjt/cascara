@@ -233,11 +233,14 @@ typedef struct {
   GtkWidget *playlist_menu_button; /* "Playlists" picker on the header row */
   GtkWidget *playlist_popover;     /* dialog window, rebuilt by refresh_playlist_menu() */
 
-  /* Favorites (RELEASE_GOALS 0.2.0 §1): per-path star state loaded from
-   * favorites.kf at launch and written back on every toggle. Keys are the
-   * canonical (realpath) Track paths — the same spelling add_tracks stores
-   * and the session writes. favorites_view is TRUE while the live list is
-   * the Favorites view: a scratch, unbound list of the starred tracks that
+  /* Favorites (RELEASE_GOALS 0.2.0 §1, store-backed since 0.4.0 §3): per-
+   * path star state, seeded from the library store's star column at launch
+   * (favorites.kf was migrated into it and retired) and written back to
+   * the store on every toggle. The kf remains the home only in degraded
+   * mode (the store was refused at launch). Keys are the canonical
+   * (realpath) Track paths — the same spelling add_tracks stores and the
+   * session writes. favorites_view is TRUE while the live list is the
+   * Favorites view: a scratch, unbound list of the starred tracks that
    * follows the stars live (un-starring a row removes it). */
   GHashTable *favorites;    /* path -> GINT_TO_POINTER(1); owned, never NULL after favorites_init */
   gboolean favorites_view;
@@ -438,10 +441,12 @@ void update_playlist_header(AppWin *w);
 void refresh_playlist_menu(AppWin *w);
 GKeyFile *playlists_load(void);
 
-/* Favorites (RELEASE_GOALS 0.2.0 §1): star wiring over the pure store in
- * favorites.c. favorites_init loads the hash (idempotent; must run before
- * the first rows are built); favorites_toggle_path flips one track's star,
- * persists it, re-draws the row and — while the Favorites view is showing —
+/* Favorites (RELEASE_GOALS 0.2.0 §1, store-backed since 0.4.0 §3): star
+ * wiring over the store's star column (favorites.c remains the pure kf
+ * reader — the migration's source and the degraded-mode fallback).
+ * favorites_init seeds the hash (idempotent; must run before the first
+ * rows are built); favorites_toggle_path flips one track's star, writes
+ * the store, re-draws the row and — while the Favorites view is showing —
  * removes an un-starred track from the live list; favorites_show loads the
  * starred tracks into the list as a scratch, unbound view. */
 void favorites_init(AppWin *w);
@@ -609,6 +614,13 @@ void build_window(AppWin *w);
  * store save (§1 "Incremental scan"); no-op when the store is
  * unavailable. */
 void library_rescan_schedule(AppWin *w);
+/* Library (§1 "Folder registration"): upsert one freshly-read track into
+ * the store (ui.c). The fingerprint comes from a stat; a vanished file is
+ * simply not indexed. The state columns are never touched, and the call is
+ * a no-op when the store is unavailable. Shared with the favorites star
+ * write (§3), which indexes the row before starring a path the store has
+ * not seen yet. */
+void library_index_track(AppWin *w, Track *t);
 /* Library (§1 "Incremental scan"): stop background folder scans at
  * shutdown — cancel, wait (bounded) for the running worker, flush its
  * completed results to the store, free queued jobs and the progress

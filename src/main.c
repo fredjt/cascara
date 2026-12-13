@@ -21,6 +21,7 @@
 #include "meta_c.h"
 #include "mpris.h"
 #include "i18n.h"
+#include "favorites.h" /* the §3 favorites migration (favorites_path/migrate) */
 
 #ifndef G_FUNC
 #define G_FUNC(f) ((void (*)(void))(f))
@@ -424,6 +425,43 @@ int main(int argc, char **argv) {
                 "without the library",
                 liberr ? liberr->message : "unknown error");
       g_clear_error(&liberr);
+    } else {
+      /* Favorites migration (RELEASE_GOALS 0.4.0 §3): favorites.kf is
+       * read once, its stars moved into the store's star column, then
+       * retired — renamed, so a later launch cannot re-migrate over
+       * stars the user has since cleared. favorites_init() seeds the
+       * live hash from the store from then on. With no store the kf
+       * keeps its 0.3.0 role untouched (the degraded-mode fallback in
+       * favorites_init). */
+      char *kf = favorites_path();
+      char *retired = g_strconcat(kf, ".migrated", NULL);
+      GFile *src = g_file_new_for_path(kf);
+      GFile *dst = g_file_new_for_path(retired);
+      GError *merr = NULL;
+      gint64 n = favorites_migrate(w->lib, kf, &merr);
+      if (n < 0) {
+        g_warning("[cascara] favorites migration failed (%s) — the "
+                  "stars stay in favorites.kf for a later launch",
+                  merr ? merr->message : "unknown error");
+        g_clear_error(&merr);
+      } else {
+        if (n > 0)
+          g_printerr("[favorites] migrated %" G_GINT64_FORMAT
+                     " star(s) from favorites.kf\n",
+                     n);
+        if (g_file_test(kf, G_FILE_TEST_EXISTS) &&
+            !g_file_move(src, dst, G_FILE_COPY_NONE, NULL, NULL, NULL,
+                         &merr)) {
+          g_warning("[cascara] could not retire favorites.kf (%s); the "
+                    "next launch will re-run the (idempotent) migration",
+                    merr ? merr->message : "unknown error");
+          g_clear_error(&merr);
+        }
+      }
+      g_object_unref(src);
+      g_object_unref(dst);
+      g_free(kf);
+      g_free(retired);
     }
   }
 

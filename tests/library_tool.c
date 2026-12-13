@@ -7,7 +7,7 @@
  *   library_tool <db> register <folder>
  *   library_tool <db> unregister <folder>
  *   library_tool <db> list            (registered folders, one per line)
- *   library_tool <db> dump            (path<TAB>title<TAB>missing<TAB>play_count<TAB>last_played per track)
+ *   library_tool <db> dump            (path<TAB>title<TAB>missing<TAB>play_count<TAB>last_played<TAB>star per track)
  *   library_tool <db> count           (track count)
  *   library_tool <db> play <path>     (record one audible start now — seeds
  *                                      play state for E2E fixtures and
@@ -73,13 +73,14 @@ int main(int argc, char **argv) {
     else {
       for (guint i = 0; i < t->len; i++) {
         LibraryTrack *tr = t->pdata[i];
-        /* path<TAB>title<TAB>missing<TAB>play_count<TAB>last_played — the
-         * flag column lets the E2E (and a human) see vanished-file flags
-         * without a SQL query; the play columns let the 0.4.0 §3 E2E
-         * assert persistence across restarts without a SQL query. */
-        printf("%s\t%s\t%d\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\n",
+        /* path<TAB>title<TAB>missing<TAB>play_count<TAB>last_played<TAB>star
+         * — the flag column lets the E2E (and a human) see vanished-file
+         * flags without a SQL query; the play columns let the 0.4.0 §3 E2E
+         * assert persistence across restarts without a SQL query; the star
+         * column lets the §3 favorites E2E assert the migration. */
+        printf("%s\t%s\t%d\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\t%d\n",
                tr->path, tr->title, tr->missing ? 1 : 0, tr->play_count,
-               tr->last_played);
+               tr->last_played, tr->star ? 1 : 0);
       }
       g_ptr_array_free(t, TRUE);
     }

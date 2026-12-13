@@ -248,10 +248,14 @@ add_test(NAME m3u
 
 # Favorites store (RELEASE_GOALS 0.2.0 §1): pure-GLib/GIO module over
 # favorites.kf; standalone CTest suite (the AppWin wiring in playlist.c is
-# not part of this harness, exactly like m3u.c vs. its UI callers).
-add_executable(test_favorites testaudio/test_favorites.c src/favorites.c)
+# not part of this harness, exactly like m3u.c vs. its UI callers). The
+# 0.4.0 §3 migration links src/library.c into the suite: the kf module now
+# borrows library.h's write API for favorites_migrate().
+add_executable(test_favorites testaudio/test_favorites.c src/favorites.c
+                                         src/library.c)
 target_include_directories(test_favorites PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(test_favorites PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+target_link_libraries(test_favorites PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2
+                                              PkgConfig::SQLITE3)
 add_test(NAME favorites
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_favorites)
@@ -337,11 +341,15 @@ add_test(NAME genre_rule
 # the Fuzz workflow (workflow_dispatch + weekly cron) runs both with a
 # minutes budget. CTest gets the same binary as a smoke suite: a small
 # iteration count, seconds long, catching regressions on every push.
+# src/library.c rides along because favorites.c's §3 migration writes
+# through the store API (the fuzz driver itself only exercises the kf half).
 add_executable(test_fuzz tests/fuzz_driver.c src/metadata.cpp src/m3u.c
-                                              src/favorites.c src/tagwrite.cpp)
+                                              src/favorites.c src/library.c
+                                              src/tagwrite.cpp)
 target_include_directories(test_fuzz PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(test_fuzz PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+target_link_libraries(test_fuzz PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2
+                                              PkgConfig::SQLITE3)
 add_test(NAME fuzz
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_fuzz 60)

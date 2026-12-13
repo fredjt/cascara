@@ -303,7 +303,10 @@ char *album_header_meta(const AlbumGroup *g, guint n_shown,
 /* ------------------------------------------------------------------ */
 /* Favorites (RELEASE_GOALS 0.2.0 §1 "Favorites")                      */
 /* ------------------------------------------------------------------ */
-/* The star state itself lives in favorites.c (the pure store); this is the
+/* The star state lives in the library store's star column (RELEASE_GOALS
+ * 0.4.0 §3 "Favorites migration" moved favorites.kf into it); favorites.c
+ * remains the pure kf module — the migration's reader and the degraded-
+ * mode fallback for when the store was refused at launch. This is the
  * AppWin wiring: the row's star button, the F key's target, the targeted
  * row refresh and — while the Favorites view is showing — the removal of
  * un-starred tracks. favorites_show() and on_favorites_pick_clicked() sit
@@ -312,6 +315,30 @@ char *album_header_meta(const AlbumGroup *g, guint n_shown,
 void favorites_init(AppWin *w) {
   if (w->favorites)
     return; /* already loaded; both launch paths are idempotent */
+  if (w->lib) {
+    /* The store is the single home for per-path state (0.4.0 §3): the
+     * launch migration moved favorites.kf into the star column, so the
+     * live hash seeds from the store. */
+    GError *err = NULL;
+    GPtrArray *paths = library_list_starred(w->lib, &err);
+    w->favorites =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (paths) {
+      for (guint i = 0; i < paths->len; i++)
+        g_hash_table_add(w->favorites,
+                         g_strdup((const char *)paths->pdata[i]));
+      g_ptr_array_free(paths, TRUE);
+    } else {
+      g_warning("[cascara] favorites: the starred query failed: %s",
+                err ? err->message : "unknown error");
+      g_clear_error(&err);
+    }
+    return;
+  }
+  /* Degraded mode (0.4.0 §1: a refused store disables the library but
+   * never the player): favorites.kf keeps its 0.3.0 role — the stars
+   * load from it and toggles write it — until a launch with a working
+   * store migrates them. */
   char *path = favorites_path();
   w->favorites = favorites_load(path);
   g_free(path);
@@ -377,15 +404,76 @@ static void favorites_drop_from_view(AppWin *w, const char *path) {
   save_session(w);
 }
 
+/* One flip's store side (RELEASE_GOALS 0.4.0 §3): the tracks table is
+ * the permanent home of the star. Starring first makes sure the path is
+ * stored — the live row's metadata when there is a row (indexing
+ * refreshes metadata and never touches state), a bare entry when there
+ * is not (a 0.3.0-era playlist path, or a file that has since vanished,
+ * which also gets the missing flag) — because a star on a path the
+ * store never saw would be lost at the next restart, and the kf is
+ * retired. The bare entry's fingerprint stays zero, so the next scan or
+ * ingest fills its metadata in. Un-star of a never-stored path is a
+ * no-op in the store. Errors warn; the live hash and the row stay
+ * correct either way. */
+static void fav_store_star(AppWin *w, const char *path, gboolean starred) {
+  GError *err = NULL;
+  if (starred) {
+    for (GList *l = w->tracks; l; l = l->next) {
+      Track *t = l->data;
+      if (g_strcmp0(t->path, path) == 0) {
+        library_index_track(w, t); /* row metadata; state untouched */
+        break;
+      }
+    }
+    LibraryTrack *have = NULL;
+    gboolean stored = library_get(w->lib, path, &have, &err);
+    g_clear_error(&err);
+    if (have)
+      library_track_free(have);
+    if (!stored) {
+      LibraryMeta m;
+      memset(&m, 0, sizeof m);
+      m.duration = -1; /* unknown until a scan reads the tags */
+      if (!library_upsert(w->lib, path, &m, &err)) {
+        g_warning("[cascara] star: could not store %s: %s", path,
+                  err ? err->message : "unknown error");
+        g_clear_error(&err);
+        return; /* the hash and the row are right; the store lags */
+      }
+      g_clear_error(&err);
+      if (!g_file_test(path, G_FILE_TEST_IS_REGULAR) &&
+          !library_set_missing(w->lib, path, TRUE, &err))
+        g_warning("[cascara] star: could not flag %s missing: %s", path,
+                  err ? err->message : "unknown error");
+      g_clear_error(&err);
+    }
+  }
+  if (!library_set_star(w->lib, path, starred, &err)) {
+    /* FALSE without an error just means "not stored" — an un-star of a
+     * path the store never saw has nothing to update and loses nothing
+     * (the hash owns it live, and the kf is retired only alongside a
+     * working store). */
+    if (err)
+      g_warning("[cascara] star write failed for %s: %s", path,
+                err->message);
+    g_clear_error(&err);
+  }
+}
+
 void favorites_toggle_path(AppWin *w, const char *path) {
   if (!path || !*path)
     return;
   if (!w->favorites)
     favorites_init(w); /* defensive: the store is loaded before any rows */
   gboolean starred = favorites_toggle(w->favorites, path);
-  char *fp = favorites_path();
-  favorites_store(fp, w->favorites);
-  g_free(fp);
+  if (w->lib) {
+    fav_store_star(w, path, starred); /* the store write (0.4.0 §3) */
+  } else {
+    /* Degraded mode: favorites.kf is still the only home. */
+    char *fp = favorites_path();
+    favorites_store(fp, w->favorites);
+    g_free(fp);
+  }
   favorites_update_row(w, path);
   if (w->favorites_view && !starred)
     favorites_drop_from_view(w, path);

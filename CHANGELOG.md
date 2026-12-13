@@ -24,6 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Play count > 1" builds over live counts. last_played and date_added
   stay UI-only for now (epoch-day rule semantics noted for later).
 
+### Changed
+
+- Favorites migration (RELEASE_GOALS 0.4.0 §3): star is now a library
+  store field — the permanent home of per-path state. favorites.kf is
+  read once on the first 0.4.0 launch, its stars migrated into the
+  store and the file retired (renamed to favorites.kf.migrated, so a
+  later launch cannot re-migrate over stars you have since cleared);
+  toggling a star writes the store from then on. The Favorites view,
+  the row stars and the F key behave exactly as before, and a starred
+  file that has since vanished keeps its star (bring the file back and
+  the track returns). The 0.2.0 limitation is unchanged and restated
+  here: starring is by path, so moving a file outside the app loses
+  its star — metadata-based relinking remains out of scope.
+
 ## [0.3.0] - 2026-12-11
 
 Cascara 0.3.0 is about owning your library's metadata — fix tags,

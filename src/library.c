@@ -563,6 +563,35 @@ GPtrArray *library_list_all(Library *lib, GError **error) {
   return arr;
 }
 
+GPtrArray *library_list_starred(Library *lib, GError **error) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  /* The favorites state's read side (RELEASE_GOALS 0.4.0 §3): every
+   * starred path, sorted, as owned strings. */
+  static const char sql[] = "SELECT path FROM tracks WHERE star=1 ORDER BY path";
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(lib->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    set_sql_error(error, lib->db, "list starred");
+    return NULL;
+  }
+  GPtrArray *arr = g_ptr_array_new_with_free_func(g_free);
+  for (;;) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      const char *p = (const char *)sqlite3_column_text(st, 0);
+      g_ptr_array_add(arr, g_strdup(p ? p : ""));
+      continue;
+    }
+    if (rc == SQLITE_DONE)
+      break;
+    set_sql_error(error, lib->db, "list starred");
+    g_ptr_array_free(arr, TRUE);
+    sqlite3_finalize(st);
+    return NULL;
+  }
+  sqlite3_finalize(st);
+  return arr;
+}
+
 GPtrArray *library_list_prefix(Library *lib, const char *folder,
                                GError **error) {
   g_return_val_if_fail(lib != NULL, NULL);

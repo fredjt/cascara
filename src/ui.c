@@ -575,8 +575,10 @@ char *path_key(const char *p) {
  * 0.4.0 §1 "Folder registration": anything Cascara is shown is remembered,
  * playlist membership unchanged). The fingerprint comes from a stat; a
  * file that vanished between enumeration and here is simply not indexed —
- * the store keeps whatever it knew. Errors warn, never block the add. */
-static void library_index_track(AppWin *w, Track *t) {
+ * the store keeps whatever it knew. Errors warn, never block the add.
+ * Shared with the favorites star write (0.4.0 §3), which indexes the row
+ * before starring a path the store has not seen yet. */
+void library_index_track(AppWin *w, Track *t) {
   if (!w->lib)
     return;
   struct stat st;
@@ -4036,6 +4038,55 @@ static gboolean playcount_probe_cb(gpointer user_data) {
   return G_SOURCE_CONTINUE;
 }
 
+/* Favorites probe (RELEASE_GOALS 0.4.0 §3 E2E): CASCARA_FAV_PROBE=show|toggle
+ * drives the migrated star state against the real app. "show" binds the
+ * Favorites view once the launch scan has settled and reports its rows;
+ * "toggle" flips the star of CASCARA_FAV_TOGGLE_PATH — live hash, row and
+ * store together — and reports the before/after states. The headless
+ * counterpart of the favorites wiring; run 7 of tests/library_e2e.sh
+ * asserts on the lines. Polls while scan jobs are in flight, like the
+ * library-view probe, so the view never binds against a half-updated
+ * store. */
+static gboolean fav_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  static int ticks = 0;
+  if (++ticks > 150) { /* ~60 s: the scans never settled */
+    g_printerr("[fav] probe timed out waiting for the launch scan\n");
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  if (launch_scan_owed(w))
+    return G_SOURCE_CONTINUE; /* the launch rescan still owes: retry */
+
+  const char *mode = g_getenv("CASCARA_FAV_PROBE");
+  if (mode && mode[0] == 't') { /* "toggle" */
+    const char *p = g_getenv("CASCARA_FAV_TOGGLE_PATH");
+    if (!p || !*p) {
+      g_printerr("[fav] toggle needs CASCARA_FAV_TOGGLE_PATH\n");
+    } else {
+      gboolean was = favorites_is_starred(w, p);
+      favorites_toggle_path(w, p);
+      g_printerr("[fav] toggle %s: %d -> %d\n", p, was,
+                 favorites_is_starred(w, p));
+    }
+  } else { /* "show" */
+    favorites_show(w);
+    GString *s = g_string_new(NULL);
+    for (GList *l = w->tracks; l; l = l->next) {
+      char *b = g_path_get_basename(((Track *)l->data)->path);
+      g_string_append_printf(s, "%s%s", s->len ? "," : "", b);
+      g_free(b);
+    }
+    g_printerr("[fav] show rows=%u [%s]\n", g_list_length(w->tracks),
+               s->str);
+    g_string_free(s, TRUE);
+  }
+  if (w->app)
+    g_application_quit(G_APPLICATION(w->app));
+  return G_SOURCE_REMOVE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
   /* Position restore and the drift-guard capture are X11-only: on Wayland
@@ -4056,6 +4107,8 @@ void on_window_map(GtkWidget *win, gpointer user_data) {
     g_timeout_add(400, browser_probe_cb, w);
   if (g_getenv("CASCARA_PLAYCOUNT_PROBE"))
     g_timeout_add(100, playcount_probe_cb, w);
+  if (g_getenv("CASCARA_FAV_PROBE"))
+    g_timeout_add(400, fav_probe_cb, w);
 }
 
 void build_window(AppWin *w) {

@@ -7,7 +7,10 @@
 #include <glib.h>
 #include <gio/gio.h>
 
+#include <string.h> /* memset: the bare-entry metadata */
+
 #include "favorites.h"
+#include "library.h"
 
 char *favorites_path(void) {
   const char *xdg = g_getenv("XDG_CONFIG_HOME");
@@ -88,4 +91,60 @@ gboolean favorites_toggle(GHashTable *stars, const char *path) {
   }
   g_hash_table_add(stars, g_strdup(path));
   return TRUE;
+}
+
+/* ---- The 0.4.0 §3 migration: favorites.kf -> the store's star column ---- */
+
+/* One kf path into the store. TRUE on success; FALSE with *error set on
+ * a SQL failure — the caller aborts the migration, which is safe to
+ * re-run (every step here is idempotent and only ever sets). */
+static gboolean migrate_one(Library *lib, const char *p, GError **error) {
+  GError *err = NULL;
+  if (library_set_star(lib, p, TRUE, &err))
+    return TRUE; /* stored: the star is set, the row otherwise untouched */
+  if (err) {
+    g_propagate_error(error, err);
+    return FALSE;
+  }
+  /* Not stored: a bare entry so the star has a home. The fingerprint
+   * stays zero — "unknown" — so the next scan of the folder (or the
+   * next ingest) re-indexes the file with its real metadata; the
+   * upsert never touches the star. A vanished file is flagged missing,
+   * the store's own rule for vanished files. */
+  LibraryMeta m;
+  memset(&m, 0, sizeof m);
+  m.duration = -1; /* unknown until a scan reads the tags */
+  if (!library_upsert(lib, p, &m, &err)) {
+    g_propagate_error(error, err);
+    return FALSE;
+  }
+  if (!library_set_star(lib, p, TRUE, &err) && err) {
+    g_propagate_error(error, err);
+    return FALSE;
+  }
+  g_clear_error(&err);
+  if (!g_file_test(p, G_FILE_TEST_IS_REGULAR) &&
+      !library_set_missing(lib, p, TRUE, &err))
+    g_warning("[cascara] favorites migration: could not flag %s missing: %s",
+              p, err ? err->message : "unknown error");
+  g_clear_error(&err);
+  return TRUE;
+}
+
+gint64 favorites_migrate(Library *lib, const char *path, GError **error) {
+  g_return_val_if_fail(lib != NULL && path != NULL, -1);
+  GHashTable *stars = favorites_load(path); /* never NULL; empty when absent */
+  gint64 n = 0;
+  GHashTableIter it;
+  gpointer k, v;
+  g_hash_table_iter_init(&it, stars);
+  while (g_hash_table_iter_next(&it, &k, &v)) {
+    if (!migrate_one(lib, (const char *)k, error)) {
+      g_hash_table_destroy(stars);
+      return -1;
+    }
+    n++;
+  }
+  g_hash_table_destroy(stars);
+  return n;
 }

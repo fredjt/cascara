@@ -40,6 +40,14 @@
 #     exactly its own track under the same title; a third file joining
 #     the folder is picked up by the restart rescan and the node
 #     refreshes (counts and rows). Skipped without ffmpeg.
+#   run 7 (favorites migration, §3): a pre-0.4.0 favorites.kf — two
+#     present stars plus one vanished path — migrates into the store on
+#     the first launch (the vanished path keeps its star as a missing
+#     stub), the kf is retired, an un-star on a later launch reaches the
+#     store and is NOT undone by a re-read kf, and the Favorites view
+#     lists exactly the migrated stars. Probe launches
+#     (CASCARA_FAV_PROBE=show|toggle, the path via
+#     CASCARA_FAV_TOGGLE_PATH) assert on the [fav] lines.
 # Needs Xvfb + dbus-run-session, like tests/notify_e2e.sh. Audio does
 # not need to flow (nothing waits for EOS), but runs 1 and 3b start
 # playback with the opened files: on a card-less runner set
@@ -487,6 +495,81 @@ RUN6
   grep -q "rows=3 order=a1\.mp3,a2\.mp3,a3\.mp3" "$T6/app6c.log" \
     || { echo "FAIL run6C: the node view did not pick up the new file"; cat "$T6/app6c.log"; fail=1; }
 fi
+
+echo "=== run 7: favorites migration — kf read once, stars in the store (§3) ==="
+# An isolated home of its own: three fixture tracks, the folder
+# registered, and a pre-0.4.0 favorites.kf starring two of them plus a
+# path that no longer exists (its star must survive migration as a
+# missing stub — the 0.3.0 "bring the file back" rule kept honest).
+T7="$T/fav"
+mkdir -p "$T7/data/cascara" "$T7/cfg/cascara" "$T7/cache" "$T7/state" "$T7/music" || exit 1
+cp testaudio/grp_n01.mp3 "$T7/music/t1.mp3" || exit 1
+cp testaudio/grp_n02.mp3 "$T7/music/t2.mp3" || exit 1
+cp testaudio/cov_mp3.mp3 "$T7/music/t3.mp3" || exit 1
+DB4="$T7/data/cascara/library.db"
+MUSIC7="$(realpath "$T7/music")"
+XDG_DATA_HOME="$T7/data" XDG_CONFIG_HOME="$T7/cfg" \
+  "$TOOL" "$DB4" register "$MUSIC7" || exit 1
+cat > "$T7/cfg/cascara/favorites.kf" <<EOF
+[favorites]
+path0=$MUSIC7/t1.mp3
+path1=$MUSIC7/t2.mp3
+path2=$MUSIC7/gone.mp3
+EOF
+
+# One probe launch per assertion; the probes quit by themselves after
+# printing their [fav] line (the migration itself runs at startup, before
+# the window — every launch here is a "later launch" except 7A).
+run7_probe() { # logfile [VAR=value...]
+  local log="$1"; shift
+  dbus-run-session -- bash -s "$DB4" "$T7" "$log" "$@" <<'RUN7'
+DB="$1"; T7="$2"; LOG="$3"; shift 3
+export XDG_DATA_HOME="$T7/data" XDG_CONFIG_HOME="$T7/cfg" \
+       XDG_CACHE_HOME="$T7/cache" XDG_STATE_HOME="$T7/state"
+if [ -n "${CASCARA_E2E_PULSE:-}" ]; then
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+    >/dev/null 2>&1 || true
+  sleep 1
+fi
+export CASCARA_FAV_PROBE=show
+env "$@" timeout 120 ./build/cascara > "$LOG" 2>&1
+echo "run7 app exit: $?"
+RUN7
+}
+star7() { "$TOOL" "$DB4" dump | awk -F'\t' -v f="$1" '$1 ~ f {print $6; exit}'; }
+miss7() { "$TOOL" "$DB4" dump | awk -F'\t' -v f="$1" '$1 ~ f {print $3; exit}'; }
+
+# 7A: first launch with the kf present — the migration runs at startup,
+# the Favorites view lists the two present stars (the vanished path is
+# skipped, exactly as 0.3.0 did), the store carries every star, and the
+# kf is retired (renamed, original gone).
+run7_probe "$T7/app7a.log"
+grep -q "\[favorites\] migrated 3 star" "$T7/app7a.log" \
+  || { echo "FAIL run7A: the startup migration did not run"; cat "$T7/app7a.log"; fail=1; }
+grep -q "\[fav\] show rows=2 " "$T7/app7a.log" \
+  || { echo "FAIL run7A: the Favorites view did not list the migrated stars"; cat "$T7/app7a.log"; fail=1; }
+[ "$(star7 't1\.mp3$')" = 1 ] || { echo "FAIL run7A: t1 not starred in the store"; fail=1; }
+[ "$(star7 't2\.mp3$')" = 1 ] || { echo "FAIL run7A: t2 not starred in the store"; fail=1; }
+[ "$(star7 't3\.mp3$')" = 0 ] || { echo "FAIL run7A: t3 should stay unstarred"; fail=1; }
+[ "$(star7 'gone\.mp3$')" = 1 ] || { echo "FAIL run7A: the vanished path lost its star"; fail=1; }
+[ "$(miss7 'gone\.mp3$')" = 1 ] || { echo "FAIL run7A: the vanished stub is not missing-flagged"; fail=1; }
+[ ! -e "$T7/cfg/cascara/favorites.kf" ] || { echo "FAIL run7A: favorites.kf was not retired"; fail=1; }
+[ -e "$T7/cfg/cascara/favorites.kf.migrated" ] || { echo "FAIL run7A: no retirement copy"; fail=1; }
+
+# 7B: un-star t2 on a later launch — the toggle writes the store, and the
+# retired kf is neither read nor rewritten (t2 stays unstarred: a re-read
+# kf would re-star it — the retirement is what makes un-star permanent).
+run7_probe "$T7/app7b.log" CASCARA_FAV_PROBE=toggle \
+  CASCARA_FAV_TOGGLE_PATH="$MUSIC7/t2.mp3"
+grep -q "\[fav\] toggle .*t2\.mp3: 1 -> 0" "$T7/app7b.log" \
+  || { echo "FAIL run7B: the toggle did not flip t2"; cat "$T7/app7b.log"; fail=1; }
+[ "$(star7 't2\.mp3$')" = 0 ] || { echo "FAIL run7B: the un-star did not reach the store"; fail=1; }
+[ ! -e "$T7/cfg/cascara/favorites.kf" ] || { echo "FAIL run7B: favorites.kf came back"; fail=1; }
+
+# 7C: the view follows the store — one star left, one row.
+run7_probe "$T7/app7c.log"
+grep -q "\[fav\] show rows=1 \[t1\.mp3\]" "$T7/app7c.log" \
+  || { echo "FAIL run7C: the Favorites view did not follow the un-star"; cat "$T7/app7c.log"; fail=1; }
 
 if [ "$fail" = 0 ]; then
   echo "library E2E ok"

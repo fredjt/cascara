@@ -325,6 +325,56 @@ static void test_list_prefix(void) {
   printf("list prefix ok\n");
 }
 
+static void test_list_starred(void) {
+  /* The favorites state's read side (0.4.0 §3): sorted starred paths,
+   * empty-when-none, and un-star removes from the list. */
+  char *dir = scratch("starred");
+  char *canon = library_normalize_path(dir);
+  char *db = g_build_filename(canon, "library.db", NULL);
+  LibraryMeta m = meta_sample();
+  GError *err = NULL;
+  Library *lib = library_open(db, &err);
+  assert(lib);
+  char *paths[5];
+  for (int i = 0; i < 5; i++) {
+    paths[i] = g_strdup_printf("%s/t%d.flac", canon, i);
+    assert(library_upsert(lib, paths[i], &m, &err));
+  }
+  g_clear_error(&err);
+
+  /* Nothing starred: an empty array, never NULL. */
+  GPtrArray *st = library_list_starred(lib, &err);
+  assert(st && st->len == 0);
+  g_ptr_array_free(st, TRUE);
+
+  /* Star t3 then t0 (out of order): the list comes back sorted. */
+  assert(library_set_star(lib, paths[3], TRUE, &err));
+  assert(library_set_star(lib, paths[0], TRUE, &err));
+  g_clear_error(&err);
+  st = library_list_starred(lib, &err);
+  assert(st && st->len == 2);
+  assert(g_strcmp0(st->pdata[0], paths[0]) == 0);
+  assert(g_strcmp0(st->pdata[1], paths[3]) == 0);
+  g_ptr_array_free(st, TRUE);
+
+  /* Un-star: the path leaves the list. */
+  assert(library_set_star(lib, paths[0], FALSE, &err));
+  g_clear_error(&err);
+  st = library_list_starred(lib, &err);
+  assert(st && st->len == 1);
+  assert(g_strcmp0(st->pdata[0], paths[3]) == 0);
+  g_ptr_array_free(st, TRUE);
+
+  library_close(lib);
+  for (int i = 0; i < 5; i++)
+    g_free(paths[i]);
+  g_free(db);
+  g_free(canon);
+  rm_rf(dir);
+  g_free(dir);
+  printf("list starred ok\n");
+}
+
 static void test_group_counts(void) {
   char *dir = scratch("group");
   char *canon = library_normalize_path(dir);
@@ -1455,6 +1505,7 @@ int main(int argc, char **argv) {
   test_state_preserved();
   test_remove_and_flags();
   test_list_prefix();
+  test_list_starred();
   test_group_counts();
   test_normalize_and_symlinks();
   test_folders();

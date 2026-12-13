@@ -160,6 +160,13 @@ GPtrArray *library_list_prefix(Library *lib, const char *folder,
 gint64 library_count_prefix(Library *lib, const char *folder,
                             GError **error);
 
+/* All starred paths (the favorites state, RELEASE_GOALS 0.4.0 §3
+ * "Favorites migration"), sorted by path. NULL + GError on failure;
+ * otherwise a GPtrArray of owned strings, freed with
+ * g_ptr_array_free(arr, TRUE) — empty when nothing is starred, never
+ * NULL-with-success. favorites_init() seeds its live hash from this. */
+GPtrArray *library_list_starred(Library *lib, GError **error);
+
 /* Browse aggregation (§1 "queries"): counts of tracks per (col_a, col_b)
  * pair, sorted by both keys. Both columns must be one of artist, album,
  * album_artist, genre, date — anything else is a GError. NULL on failure;
