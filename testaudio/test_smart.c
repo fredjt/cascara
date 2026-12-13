@@ -98,12 +98,116 @@ static void test_serialize_roundtrip(void) {
   assert(g_strcmp0(back->value, "a|b|c") == 0);
   smart_rule_free(back);
   g_free(s);
+  /* The 0.4.0 §3 fields round-trip through the same wire format. */
+  SmartRule *rg = smart_rule_new(SMART_FIELD_GENRE, SMART_OP_EQUALS, "Reggae");
+  char *sg = smart_rule_serialize(rg);
+  assert(g_strcmp0(sg, "genre|equals|Reggae") == 0);
+  SmartRule *bg = smart_rule_parse(sg);
+  assert(bg && bg->field == SMART_FIELD_GENRE && bg->op == SMART_OP_EQUALS &&
+         g_strcmp0(bg->value, "Reggae") == 0);
+  smart_rule_free(bg);
+  g_free(sg);
+  smart_rule_free(rg);
+  SmartRule *rpc = smart_rule_new(SMART_FIELD_PLAY_COUNT, SMART_OP_GREATER, "1");
+  char *spc = smart_rule_serialize(rpc);
+  assert(g_strcmp0(spc, "play_count|greater|1") == 0);
+  SmartRule *bpc = smart_rule_parse(spc);
+  assert(bpc && bpc->field == SMART_FIELD_PLAY_COUNT &&
+         bpc->op == SMART_OP_GREATER && g_strcmp0(bpc->value, "1") == 0);
+  smart_rule_free(bpc);
+  g_free(spc);
+  smart_rule_free(rpc);
+
   /* Unknown tokens degrade to no rule, not to a crash. */
-  assert(smart_rule_parse("genre|contains|x") == NULL);
+  assert(smart_rule_parse("mood|contains|x") == NULL);
   assert(smart_rule_parse("title|regex|x") == NULL);
   assert(smart_rule_parse("title") == NULL);
   smart_rule_free(r);
   printf("serialization round-trip + bad-token degradation ok\n");
+}
+
+static void test_genre_field(void) {
+  /* 0.4.0 §3: the genre field 0.3.0 §1 explicitly deferred. The reader
+   * resolves numeric ID3v1 TCON to names before a Track ever carries it
+   * (pinned end-to-end by test_genrerule), so rules see "Reggae", not
+   * "17" — the raw number never matches. */
+  Track t = mk_track("/m/g.mp3", "One", "Art", "Al", "2001", 10);
+  t.genre = (char *)"Reggae";
+  SmartPlaylist *p = smart_playlist_new("genre");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_GENRE, SMART_OP_CONTAINS, "reggae"));
+  assert(smart_eval(p, &t) == TRUE); /* case-folded contains */
+  smart_playlist_free(p);
+
+  p = smart_playlist_new("genre eq");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_GENRE, SMART_OP_EQUALS, "REGGAE"));
+  assert(smart_eval(p, &t) == TRUE);
+  smart_playlist_free(p);
+
+  p = smart_playlist_new("genre sw");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_GENRE, SMART_OP_STARTS_WITH, "Reg"));
+  assert(smart_eval(p, &t) == TRUE);
+  smart_playlist_free(p);
+
+  /* The raw ID3v1 reference is not the mapping's answer. */
+  p = smart_playlist_new("genre raw");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_GENRE, SMART_OP_EQUALS, "17"));
+  assert(smart_eval(p, &t) == FALSE);
+  smart_playlist_free(p);
+
+  /* Empty genre: text rules lose, like every other empty field. */
+  Track empty = mk_track("/m/e.wav", "Two", "Art", "Al", NULL, 10);
+  p = smart_playlist_new("genre empty");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_GENRE, SMART_OP_CONTAINS, "a"));
+  assert(smart_eval(p, &empty) == FALSE);
+  smart_playlist_free(p);
+  printf("genre field ops + resolved-name mapping ok\n");
+}
+
+static void test_play_count_field(void) {
+  /* 0.4.0 §3: play_count is a numeric greater-than rule (the bullet's
+   * exact ask). The counter is monotonically increasing and always
+   * present (0 = never played), so the greater comparisons are exact. */
+  Track t = mk_track("/m/p.mp3", "One", "Art", "Al", "2001", 10);
+  SmartPlaylist *p = smart_playlist_new("hot");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_PLAY_COUNT, SMART_OP_GREATER, "1"));
+  t.play_count = 0;
+  assert(smart_eval(p, &t) == FALSE);
+  t.play_count = 1;
+  assert(smart_eval(p, &t) == FALSE); /* boundary: >1 excludes 1 */
+  t.play_count = 2;
+  assert(smart_eval(p, &t) == TRUE);
+  t.play_count = 10;
+  assert(smart_eval(p, &t) == TRUE);
+
+  /* Combined AND with another field: both must hold. */
+  p = smart_playlist_new("hot rock");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_PLAY_COUNT, SMART_OP_GREATER, "1"));
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_GENRE, SMART_OP_EQUALS, "Rock"));
+  t.genre = (char *)"Rock";
+  t.play_count = 2;
+  assert(smart_eval(p, &t) == TRUE);
+  t.genre = (char *)"Jazz";
+  assert(smart_eval(p, &t) == FALSE);
+  smart_playlist_free(p);
+
+  /* A non-numeric threshold degrades to 0, like every numeric rule. */
+  p = smart_playlist_new("hot weird");
+  p->rules = g_list_append(p->rules,
+                           smart_rule_new(SMART_FIELD_PLAY_COUNT, SMART_OP_GREATER, "x"));
+  t.play_count = 1;
+  assert(smart_eval(p, &t) == TRUE); /* 1 > 0 */
+  t.play_count = 0;
+  assert(smart_eval(p, &t) == FALSE);
+  smart_playlist_free(p);
+  printf("play_count greater-than rule + boundaries ok\n");
 }
 
 static void test_keyfile_persistence(void) {
@@ -176,6 +280,8 @@ int main(void) {
   test_ops();
   test_empty_rules_match_nothing();
   test_serialize_roundtrip();
+  test_genre_field();
+  test_play_count_field();
   test_keyfile_persistence();
   test_upsert();
   printf("smart: all ok\n");

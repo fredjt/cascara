@@ -6,9 +6,9 @@
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: cascara 0.1.0\n"
+"Project-Id-Version: cascara 0.3.0\n"
 "Report-Msgid-Bugs-To: https://github.com/fredjt/cascara/issues\n"
-"POT-Creation-Date: 2026-12-09 21:54-0500\n"
+"POT-Creation-Date: 2026-12-12 20:09-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -64,6 +64,16 @@ msgid "Add to favorites (F)"
 msgstr ""
 
 #: src/playlist.c
+#, c-format
+msgid "Played %s× · last %s"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Played %s×"
+msgstr ""
+
+#: src/playlist.c
 msgid "(no album)"
 msgstr ""
 
@@ -80,6 +90,10 @@ msgid "★ Favorites"
 msgstr ""
 
 #: src/playlist.c
+msgid "♫ Library"
+msgstr ""
+
+#: src/playlist.c
 msgid "grouped by album"
 msgstr ""
 
@@ -88,7 +102,15 @@ msgid "Year"
 msgstr ""
 
 #: src/playlist.c
+msgid "Genre"
+msgstr ""
+
+#: src/playlist.c
 msgid "Path"
+msgstr ""
+
+#: src/playlist.c
+msgid "Play count"
 msgstr ""
 
 #: src/playlist.c
@@ -169,6 +191,185 @@ msgid "Save"
 msgstr ""
 
 #: src/playlist.c
+msgid "Select a track to edit its tags"
+msgstr ""
+
+#: src/playlist.c
+msgid "Tag editing supports MP3, OGG and FLAC files"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Edit the tags of %u selected tracks (E)"
+msgstr ""
+
+#: src/playlist.c
+msgid "Edit the tags of this track (E)"
+msgstr ""
+
+#: src/playlist.c
+msgid "cover art"
+msgstr ""
+
+#: src/playlist.c
+msgid "No cover art"
+msgstr ""
+
+#: src/playlist.c
+msgid "Could not read the selected image"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cover art must be a JPEG or PNG image"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Cover art is %s — large artwork can slow players"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cover art updated"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cover art could not be saved"
+msgstr ""
+
+#: src/playlist.c
+msgid "Select cover image"
+msgstr ""
+
+#: src/playlist.c
+msgid "JPEG image"
+msgstr ""
+
+#: src/playlist.c
+msgid "PNG image"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cover art removed"
+msgstr ""
+
+#: src/playlist.c
+msgid "Cover art could not be removed"
+msgstr ""
+
+#: src/playlist.c
+msgid "No changes to save"
+msgstr ""
+
+#: src/playlist.c
+msgid "Tag saved"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Tagged %u tracks"
+msgstr ""
+
+#: src/playlist.c
+msgid "Tags could not be saved"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Tagged %u of %u tracks"
+msgstr ""
+
+#: src/playlist.c
+msgid "Edit tags"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "Editing %u tracks"
+msgstr ""
+
+#: src/playlist.c
+msgid "Leave a field empty to keep the file's current value."
+msgstr ""
+
+#: src/playlist.c
+msgid "Album artist"
+msgstr ""
+
+#: src/playlist.c
+msgid "Comment"
+msgstr ""
+
+#: src/playlist.c
+msgid "Date"
+msgstr ""
+
+#: src/playlist.c
+msgid "Disc"
+msgstr ""
+
+#: src/playlist.c
+msgid "Track"
+msgstr ""
+
+#: src/playlist.c
+msgid "3 or 3/12"
+msgstr ""
+
+#: src/playlist.c
+msgid "1 or 1/2"
+msgstr ""
+
+#: src/playlist.c
+msgid "Set from file…"
+msgstr ""
+
+#: src/playlist.c
+msgid "Remove cover"
+msgstr ""
+
+#: src/playlist.c
+msgid "Nothing selected — no file was written"
+msgstr ""
+
+#: src/playlist.c
+msgid "No filename patterns matched"
+msgstr ""
+
+#: src/playlist.c
+msgid "Filename suggestions"
+msgstr ""
+
+#: src/playlist.c
+msgid "1 suggestion from filenames"
+msgstr ""
+
+#: src/playlist.c
+#, c-format
+msgid "%u suggestions from filenames"
+msgstr ""
+
+#: src/playlist.c
+msgid ""
+"Only empty fields are filled in — uncheck a row to leave that file untouched."
+msgstr ""
+
+#: src/playlist.c
+msgid "Apply selected"
+msgstr ""
+
+#: src/playlist.c
+msgid "Add files to guess tags from their filenames"
+msgstr ""
+
+#: src/playlist.c
+msgid "Tag writing supports MP3, OGG and FLAC files"
+msgstr ""
+
+#: src/playlist.c
+msgid "Suggest title, artist and track from filenames — review before writing"
+msgstr ""
+
+#: src/playlist.c
 msgid "Playlist not found"
 msgstr ""
 
@@ -227,6 +428,10 @@ msgstr ""
 
 #: src/playlist.c
 msgid "Start a new playlist?"
+msgstr ""
+
+#: src/playlist.c
+msgid "♫ Library (%"
 msgstr ""
 
 #: src/playlist.c
@@ -436,6 +641,159 @@ msgid "%u %s skipped: file not found."
 msgstr ""
 
 #: src/ui.c
+#, c-format
+msgid "Could not read %s"
+msgstr ""
+
+#: src/ui.c
+msgid "Scan done: no changes"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Scan done: %u new, %u updated, %u flagged missing, %u restored"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Scanning %s — "
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Scanning %s…"
+msgstr ""
+
+#: src/ui.c
+msgid "Reading tags — "
+msgstr ""
+
+#: src/ui.c
+msgid "Scan of this folder is already running"
+msgstr ""
+
+#: src/ui.c
+msgid "Scan could not start"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid ""
+"Unregistered %s — its tracks left the library; playlists keep their rows."
+msgstr ""
+
+#: src/ui.c
+msgid "Unregister failed"
+msgstr ""
+
+#: src/ui.c
+msgid "Nothing to rescan"
+msgstr ""
+
+#: src/ui.c
+msgid "Rescanning 1 folder in the background"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Rescanning %u folders in the background"
+msgstr ""
+
+#: src/ui.c
+msgid "Could not remove missing entries"
+msgstr ""
+
+#: src/ui.c
+msgid "No missing entries — nothing to remove"
+msgstr ""
+
+#: src/ui.c
+msgid "Removed %"
+msgstr ""
+
+#: src/ui.c
+msgid "Library store unavailable."
+msgstr ""
+
+#: src/ui.c
+msgid "Library: %"
+msgstr ""
+
+#: src/ui.c
+msgid "Library totals unavailable."
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Store: %s (%s)"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "Store: %s"
+msgstr ""
+
+#: src/ui.c
+msgid "No registered folders yet — “Add folder…” registers one."
+msgstr ""
+
+#: src/ui.c
+msgid "Scan state unavailable"
+msgstr ""
+
+#: src/ui.c
+msgid "1 track"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "%s · last scan %s"
+msgstr ""
+
+#: src/ui.c
+#, c-format
+msgid "%s · never scanned"
+msgstr ""
+
+#: src/ui.c
+msgid "Rescan"
+msgstr ""
+
+#: src/ui.c
+msgid "Unregister"
+msgstr ""
+
+#: src/ui.c
+msgid "Library"
+msgstr ""
+
+#: src/ui.c
+msgid "Registered folders"
+msgstr ""
+
+#: src/ui.c
+msgid ""
+"Unregister removes the folder's tracks from the library, and so does “Remove "
+"missing entries”. Playlists keep their rows and stay playable."
+msgstr ""
+
+#: src/ui.c
+msgid "Add folder…"
+msgstr ""
+
+#: src/ui.c
+msgid "Remove missing entries"
+msgstr ""
+
+#: src/ui.c
+msgid "Rescan all"
+msgstr ""
+
+#: src/ui.c
+msgid "Close"
+msgstr ""
+
+#: src/ui.c
 msgid "Open music files"
 msgstr ""
 
@@ -526,6 +884,10 @@ msgid "Star the selected (or now-playing) track"
 msgstr ""
 
 #: src/ui.c
+msgid "Edit the tags of the selected track(s)"
+msgstr ""
+
+#: src/ui.c
 msgid "Clear the active filter"
 msgstr ""
 
@@ -570,10 +932,6 @@ msgid "Mouse & drag"
 msgstr ""
 
 #: src/ui.c
-msgid "Close"
-msgstr ""
-
-#: src/ui.c
 msgid "Previous (P)"
 msgstr ""
 
@@ -602,11 +960,35 @@ msgid "Track notifications"
 msgstr ""
 
 #: src/ui.c
+msgid "Crossfade (seconds)"
+msgstr ""
+
+#: src/ui.c
+msgid "Overlap the outgoing and incoming tracks. 0 = off."
+msgstr ""
+
+#: src/ui.c
+msgid "xfade"
+msgstr ""
+
+#: src/ui.c
+msgid "Crossfade seconds: overlap the outgoing and incoming tracks (0 = off)"
+msgstr ""
+
+#: src/ui.c
 msgid "Playlists"
 msgstr ""
 
 #: src/ui.c
 msgid "Saved playlists: load, save, rename, delete"
+msgstr ""
+
+#: src/ui.c
+msgid "Browser"
+msgstr ""
+
+#: src/ui.c
+msgid "Registered library folders: rescan, unregister"
 msgstr ""
 
 #: src/ui.c
@@ -626,13 +1008,17 @@ msgid "Add files…"
 msgstr ""
 
 #: src/ui.c
-msgid "Add folder…"
-msgstr ""
-
-#: src/ui.c
 msgid "Remove"
 msgstr ""
 
 #: src/ui.c
 msgid "Clear"
+msgstr ""
+
+#: src/ui.c
+msgid "Edit tags…"
+msgstr ""
+
+#: src/ui.c
+msgid "Guess tags…"
 msgstr ""

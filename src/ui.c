@@ -679,6 +679,19 @@ static void add_tracks_ext(AppWin *w, GList *paths,
     /* 0.4.0 §1: every ingest path — adds, folder scans, M3U imports,
      * drops, CLI opens, session restores — lands in the store here. */
     library_index_track(w, t);
+    /* 0.4.0 §3: the store owns the per-track play state (upsert never
+     * touches it); a row built from disk carries it in, so tooltips and
+     * smart play_count rules see the counts a restarted session already
+     * holds. The upsert just ran, so the entry is there unless the store
+     * is unavailable — which simply leaves the zeros. */
+    if (w->lib) {
+      LibraryTrack *lt = NULL;
+      if (library_get(w->lib, t->path, &lt, NULL)) {
+        t->play_count = lt->play_count;
+        t->last_played = lt->last_played;
+        library_track_free(lt);
+      }
+    }
     w->tracks = g_list_append(w->tracks, t);
   }
   g_list_free(fresh);
@@ -893,6 +906,16 @@ gboolean replay_current_cb(gpointer user_data) {
   gst_element_set_state(p->pipeline, GST_STATE_PLAYING);
   p->state = PL_PLAYING;
   trace_reset(&trace_cur);
+  /* Repeat-one replay (RELEASE_GOALS 0.4.0 §3): an intentional re-play of
+   * the whole track is a fresh audible start, so re-park the play-count
+   * note the reset just freed — unlike a seek rebuffer (excluded by the
+   * bullet), the user asked to hear this track again. */
+  {
+    Track *t = w->current != G_MAXUINT
+                  ? g_list_nth_data(w->tracks, w->current) : NULL;
+    if (t && t->path)
+      trace_cur.note_path = g_strdup(t->path);
+  }
   player_watch_bus(w, p);
   return G_SOURCE_REMOVE;
 }
@@ -1392,6 +1415,26 @@ gboolean on_tick(gpointer user_data) {
       player_position(w) >= 0.0) {
     player_seek(w, w->resume_pos);
     w->resume_pos = -1.0;
+  }
+
+  /* Play-count note (RELEASE_GOALS 0.4.0 §3 "Play counts & last played"):
+   * player_attach() parked the playing file's path in the trace; the
+   * streaming probe stamped first_us when its first buffer passed the
+   * volume element. Both true AND the player PLAYING (a session-restored
+   * track sits PAUSED until the user resumes — preroll alone is not
+   * audible, and its resume is the audible start): the track has just
+   * become actually audible, so consume the note — exactly once per
+   * audible start. Prewarm builds park no note (the worker attaches no
+   * probe), seeks and rebuffers re-fire nothing (the note is consumed and
+   * first_us stays set), and a repeat-one replay resets the trace without
+   * re-parking. The store write, the row tooltips and the live Track
+   * fields all happen in play_note_audible() (playlist.c). */
+  if (trace_cur.note_path && atomic_load(&trace_cur.first_us) >= 0 &&
+      w->player.state == PL_PLAYING) {
+    char *note = trace_cur.note_path;
+    trace_cur.note_path = NULL;
+    play_note_audible(w, note);
+    g_free(note);
   }
 
   /* Session checkpoint while playing (RELEASE_GOALS §3): every
@@ -3732,6 +3775,267 @@ static gboolean browser_probe_cb(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+/* Play-count probe (RELEASE_GOALS 0.4.0 §3 E2E): CASCARA_PLAYCOUNT_PROBE=
+ * seed|play|verify drives the audible-start counting rule against the real
+ * pipeline. The probe is a stage machine on a 100 ms tick (the other
+ * probes are one-shot; this one must wait for audio): each stage waits
+ * for its condition, prints a "[playcount]" line tests/playcount_e2e.sh
+ * greps, and advances. Stages:
+ *   seed   — wait for the launch scan, bind the Library view, report its
+ *            rows (the store is the fixture's index by now).
+ *   play   — play row 0, wait for its audible start (trace first_us) and
+ *            for the store to show exactly one play; prewarm row 1 and
+ *            prove the build counted nothing; auto_advance (the EOS
+ *            handler, claiming the prewarmed pipeline) and prove row 1
+ *            counted exactly once; seek and prove the rebuffer recounted
+ *            nothing; quit.
+ *   verify — restart half: report the rows' play counts as the store
+ *            carried them into the live Tracks, replay row 0 (count now
+ *            2), report the live Track field and the row's tooltip, then
+ *            bind the smart playlist named by CASCARA_PLAYCOUNT_SMART
+ *            (seeded into playlists.ini by the script) and report which
+ *            rows the live counts put in it. Quit. */
+enum {
+  PCP_WAIT_SCAN = 0,
+  PCP_PLAY_A,
+  PCP_WAIT_A_AUDIBLE,
+  PCP_CHECK_A,
+  PCP_PREWARM_B,
+  PCP_WAIT_PREWARM,
+  PCP_CHECK_B_UNCOUNTED,
+  PCP_ADVANCE,
+  PCP_WAIT_B,
+  PCP_CHECK_B,
+  PCP_SEEK,
+  PCP_CHECK_SEEK,
+  PCP_VERIFY_ROWS,
+  PCP_VERIFY_PLAY,
+  PCP_WAIT_VERIFY_AUDIBLE,
+  PCP_VERIFY_CHECK,
+  PCP_VERIFY_SMART,
+  PCP_DONE
+};
+
+static gboolean playcount_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  static int stage = PCP_WAIT_SCAN;
+  static int ticks = 0;
+  static char *path_a = NULL, *path_b = NULL;
+
+  /* No early-out on PCP_DONE here: the switch's PCP_DONE case is what
+   * frees the stage state and quits the app — an early return would
+   * strand it (and every run would then wait for the script's timeout). */
+  if (++ticks > 600) { /* ~60 s per stage: something never arrived */
+    g_printerr("[playcount] probe timed out at stage %d\n", stage);
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+
+  /* The store's count for one path (-1 on any failure — the stages poll
+   * until the number they expect shows up). */
+  #define STORE_COUNT(p) ({ \
+    gint64 _c = -1; \
+    if (w->lib && (p)) { \
+      LibraryTrack *_lt = NULL; \
+      if (library_get(w->lib, (p), &_lt, NULL)) { \
+        _c = _lt->play_count; \
+        library_track_free(_lt); \
+      } \
+    } \
+    _c; \
+  })
+
+  switch (stage) {
+  case PCP_WAIT_SCAN:
+    if (launch_scan_owed(w))
+      break; /* the launch rescan still owes: retry */
+    library_show(w);
+    ticks = 0;
+    if (g_getenv("CASCARA_PLAYCOUNT_PROBE")[0] == 's') { /* "seed" */
+      guint n = g_list_length(w->tracks);
+      const char *r0 = n ? ((Track *)w->tracks->data)->path : "-";
+      const char *r1 = n > 1
+                           ? ((Track *)w->tracks->next->data)->path : "-";
+      char *b0 = g_path_get_basename(r0), *b1 = g_path_get_basename(r1);
+      g_printerr("[playcount] seed rows=%u row0=%s row1=%s\n", n, b0, b1);
+      g_free(b0);
+      g_free(b1);
+      stage = PCP_DONE;
+      break;
+    }
+    if (g_getenv("CASCARA_PLAYCOUNT_PROBE")[0] == 'v') { /* "verify" */
+      stage = PCP_VERIFY_ROWS;
+      break;
+    }
+    /* "play": row 0 is A, row 1 is B (the store sorts by path). */
+    if (g_list_length(w->tracks) < 2) {
+      g_printerr("[playcount] seed rows=%u — need 2\n",
+                 g_list_length(w->tracks));
+      stage = PCP_DONE;
+      break;
+    }
+    path_a = g_strdup(((Track *)w->tracks->data)->path);
+    path_b = g_strdup(((Track *)w->tracks->next->data)->path);
+    select_and_play(w, 0);
+    stage = PCP_WAIT_A_AUDIBLE;
+    break;
+
+  case PCP_WAIT_A_AUDIBLE:
+    if (atomic_load(&trace_cur.first_us) < 0)
+      break; /* no buffer through vol yet */
+    stage = PCP_CHECK_A;
+    /* fall through */
+  case PCP_CHECK_A:
+    if (STORE_COUNT(path_a) != 1)
+      break; /* the tick has not consumed the note yet */
+    g_printerr("[playcount] audible %s plays=%" G_GINT64_FORMAT "\n",
+               g_path_get_basename(path_a), STORE_COUNT(path_a));
+    ticks = 0;
+    stage = PCP_PREWARM_B;
+    break;
+
+  case PCP_PREWARM_B: {
+    /* The tick may have armed the prewarm itself near the track end; either
+     * way, make sure one for the NEXT track is in flight or ready. */
+    if (!gap_prewarm_ready(w) && !atomic_load(&w->player.prewarm_active))
+      prewarm_start(w);
+    stage = PCP_WAIT_PREWARM;
+    break;
+  }
+
+  case PCP_WAIT_PREWARM:
+    if (!gap_prewarm_ready(w))
+      break;
+    ticks = 0;
+    stage = PCP_CHECK_B_UNCOUNTED;
+    /* fall through */
+  case PCP_CHECK_B_UNCOUNTED:
+    /* One extra second of grace: the prewarmed pipeline sits PAUSED, so
+     * nothing may ever count B here — this stage is the assertion. */
+    if (ticks < 10)
+      break;
+    {
+      gint64 cb = STORE_COUNT(path_b);
+      g_printerr("[playcount] prewarm %s plays=%" G_GINT64_FORMAT
+                 " (build must not count)\n",
+                 g_path_get_basename(path_b), cb);
+      stage = PCP_ADVANCE;
+    }
+    break;
+
+  case PCP_ADVANCE:
+    auto_advance(w); /* the EOS handler: claims the prewarmed pipeline */
+    stage = PCP_WAIT_B;
+    break;
+
+  case PCP_WAIT_B:
+    if (atomic_load(&trace_cur.first_us) < 0 ||
+        STORE_COUNT(path_b) < 1)
+      break; /* trace reset on attach; B not audible/counted yet */
+    stage = PCP_CHECK_B;
+    /* fall through */
+  case PCP_CHECK_B: {
+    if (STORE_COUNT(path_b) != 1)
+      break;
+    g_printerr("[playcount] advanced %s plays=%" G_GINT64_FORMAT "\n",
+               g_path_get_basename(path_b), STORE_COUNT(path_b));
+    ticks = 0;
+    stage = PCP_SEEK;
+    break;
+  }
+
+  case PCP_SEEK:
+    player_seek(w, 2.0); /* mid-track: rebuffer, must not recount */
+    stage = PCP_CHECK_SEEK;
+    break;
+
+  case PCP_CHECK_SEEK:
+    if (ticks < 10)
+      break; /* let the rebuffer settle ~1 s */
+    g_printerr("[playcount] seek %s plays=%" G_GINT64_FORMAT
+               " (rebuffer must not recount)\n",
+               g_path_get_basename(path_b), STORE_COUNT(path_b));
+    stage = PCP_DONE;
+    break;
+
+  case PCP_VERIFY_ROWS: {
+    /* Restart half: the rows carry what the store held — persisted counts
+     * and stamps, loaded by the ingest/row_from_library paths. */
+    GString *s = g_string_new(NULL);
+    for (GList *l = w->tracks; l; l = l->next)
+      g_string_append_printf(
+          s, "%s%s plays=%" G_GINT64_FORMAT " last=%" G_GINT64_FORMAT,
+          s->len ? "," : "", g_path_get_basename(((Track *)l->data)->path),
+          ((Track *)l->data)->play_count, ((Track *)l->data)->last_played);
+    g_printerr("[playcount] rows %s\n", s->str);
+    g_string_free(s, TRUE);
+    path_a = g_strdup(((Track *)w->tracks->data)->path);
+    ticks = 0;
+    stage = PCP_VERIFY_PLAY;
+    break;
+  }
+
+  case PCP_VERIFY_PLAY:
+    select_and_play(w, 0); /* replay row 0: its count crosses to 2 */
+    stage = PCP_WAIT_VERIFY_AUDIBLE;
+    break;
+
+  case PCP_WAIT_VERIFY_AUDIBLE:
+    if (STORE_COUNT(path_a) != 2)
+      break; /* audible start + note consumption have not both landed */
+    stage = PCP_VERIFY_CHECK;
+    /* fall through */
+  case PCP_VERIFY_CHECK: {
+    Track *ta = w->tracks ? w->tracks->data : NULL;
+    const char *tip = "(none)";
+    if (ta) {
+      GtkWidget *row = row_for_track(w->playlist_box, 0);
+      const char *rt = row ? gtk_widget_get_tooltip_text(row) : NULL;
+      if (rt && rt[0])
+        tip = rt;
+    }
+    g_printerr("[playcount] replayed %s plays=%" G_GINT64_FORMAT
+               " live=%" G_GINT64_FORMAT " tooltip=%s\n",
+               g_path_get_basename(path_a), STORE_COUNT(path_a),
+               ta ? ta->play_count : -1, tip);
+    ticks = 0;
+    stage = PCP_VERIFY_SMART;
+    break;
+  }
+
+  case PCP_VERIFY_SMART: {
+    const char *sname = g_getenv("CASCARA_PLAYCOUNT_SMART");
+    if (!sname || !sname[0]) {
+      g_printerr("[playcount] smart=(unset)\n");
+      stage = PCP_DONE;
+      break;
+    }
+    smart_show(w, sname);
+    guint n = 0;
+    GString *s = g_string_new(NULL);
+    for (GList *l = w->tracks; l; l = l->next, n++)
+      g_string_append_printf(s, "%s%s",
+                             s->len ? "," : "",
+                             g_path_get_basename(((Track *)l->data)->path));
+    g_printerr("[playcount] smart %s rows=%u [%s]\n", sname, n, s->str);
+    g_string_free(s, TRUE);
+    stage = PCP_DONE;
+    break;
+  }
+
+  case PCP_DONE:
+  default:
+    g_free(path_a);
+    g_free(path_b);
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  #undef STORE_COUNT
+  return G_SOURCE_CONTINUE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
   /* Position restore and the drift-guard capture are X11-only: on Wayland
@@ -3750,6 +4054,8 @@ void on_window_map(GtkWidget *win, gpointer user_data) {
     g_timeout_add(400, libview_probe_cb, w);
   if (g_getenv("CASCARA_BROWSER_PROBE"))
     g_timeout_add(400, browser_probe_cb, w);
+  if (g_getenv("CASCARA_PLAYCOUNT_PROBE"))
+    g_timeout_add(100, playcount_probe_cb, w);
 }
 
 void build_window(AppWin *w) {

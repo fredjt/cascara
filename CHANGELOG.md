@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Play counts & last played (RELEASE_GOALS 0.4.0 §3): the library store
+  now records how often and when each track played. The counting rule is
+  the audible start — the first buffer through the pipeline's volume
+  element while playing — so a gapless or crossfaded hand-over counts
+  exactly once, while a prewarm build, a seek rebuffer and a
+  session-restore load count nothing (a restored track counts when you
+  press play, and a repeat-one replay counts as the fresh start it is).
+  Rows carry a "Played 3× · last 2026-12-10" tooltip, refreshed in place
+  as tracks play, and counts persist across restarts into every view.
+  Smart playlists grow two rule fields with it: Genre — the field 0.3.0
+  §1 explicitly deferred, with numeric ID3v1 TCON arriving resolved to
+  names — and Play count as a numeric "is greater than" rule, so
+  "Play count > 1" builds over live counts. last_played and date_added
+  stay UI-only for now (epoch-day rule semantics noted for later).
+
 ## [0.3.0] - 2026-12-11
 
 Cascara 0.3.0 is about owning your library's metadata — fix tags,

@@ -218,6 +218,27 @@ jobs:
           sudo apt-get install -y pulseaudio
           bash tests/library_e2e.sh
 
+      # Play counts & last played (RELEASE_GOALS 0.4.0 §3): the counting
+      # rule end to end against the real app — a track counts exactly once
+      # per audible start, a prewarm build counts nothing, a seek rebuffer
+      # recounts nothing, the counts persist across a restart into the live
+      # rows, and a "play_count > 1" smart playlist builds over the live
+      # counts with the row tooltip to match. Unlike the two E2Es above,
+      # audio must ACTUALLY flow here (the note keys on the first buffer
+      # through the volume element), so the pulseaudio null-sink setup is
+      # load-bearing, not belt-and-braces. See tests/playcount_e2e.sh and
+      # the CASCARA_PLAYCOUNT_PROBE hook in ui.c.
+      - name: Play-count E2E
+        env:
+          GDK_BACKEND: x11
+          CASCARA_E2E_PULSE: "1"
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio
+          bash tests/playcount_e2e.sh
+
   # Wayland verification (RELEASE_GOALS 0.2.0 §3): run the app under a
   # headless weston compositor and prove geometry there too — size restore
   # through the same CASCARA_GEOM_PROBE hook the X11 job uses, the

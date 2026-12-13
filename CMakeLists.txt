@@ -309,6 +309,21 @@ add_test(NAME smart
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_smart)
 
+# Genre rules over the reader's mapping (RELEASE_GOALS 0.4.0 §3 DoD: "genre
+# rule matches the 0.3.0 reader's mapping (numeric ID3v1 TCON resolved to
+# names)"): the seam between metadata.cpp and smart.c — the genre fixtures
+# read through the real reader, Tracks built the ingest way, genre (and a
+# play_count AND) rules evaluated over them. Same link line as test_smart:
+# cascara.h needs the GTK/GStreamer include dirs, the reader needs glib.
+add_executable(test_genrerule testaudio/test_genrerule.c src/smart.c
+                src/metadata.cpp)
+target_include_directories(test_genrerule PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_genrerule PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2
+                      PkgConfig::GTK4 PkgConfig::GSTREAMER)
+add_test(NAME genre_rule
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_genrerule)
+
 # Metadata & parser fuzz pass (RELEASE_GOALS 0.2.0 §4) extended with the
 # writer pass (0.3.0 §3): in-process mutation fuzzer over the pure parser
 # modules — metadata.cpp through its C ABI, m3u.c and favorites.c — plus

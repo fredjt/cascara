@@ -7,8 +7,12 @@
  *   library_tool <db> register <folder>
  *   library_tool <db> unregister <folder>
  *   library_tool <db> list            (registered folders, one per line)
- *   library_tool <db> dump            (path<TAB>title<TAB>missing per track)
+ *   library_tool <db> dump            (path<TAB>title<TAB>missing<TAB>play_count<TAB>last_played per track)
  *   library_tool <db> count           (track count)
+ *   library_tool <db> play <path>     (record one audible start now — seeds
+ *                                      play state for E2E fixtures and
+ *                                      debugging; the path is normalized
+ *                                      like every store key)
  *
  * Exit codes: 0 ok, 1 store error, 2 usage. Unregistering a folder that
  * was never registered is not an error (it prints "not registered"). */
@@ -69,9 +73,13 @@ int main(int argc, char **argv) {
     else {
       for (guint i = 0; i < t->len; i++) {
         LibraryTrack *tr = t->pdata[i];
-        /* path<TAB>title<TAB>missing — the flag column lets the E2E
-         * (and a human) see vanished-file flags without a SQL query. */
-        printf("%s\t%s\t%d\n", tr->path, tr->title, tr->missing ? 1 : 0);
+        /* path<TAB>title<TAB>missing<TAB>play_count<TAB>last_played — the
+         * flag column lets the E2E (and a human) see vanished-file flags
+         * without a SQL query; the play columns let the 0.4.0 §3 E2E
+         * assert persistence across restarts without a SQL query. */
+        printf("%s\t%s\t%d\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT "\n",
+               tr->path, tr->title, tr->missing ? 1 : 0, tr->play_count,
+               tr->last_played);
       }
       g_ptr_array_free(t, TRUE);
     }
@@ -81,6 +89,22 @@ int main(int argc, char **argv) {
       rc = report(err);
     else
       printf("%" G_GINT64_FORMAT "\n", n);
+  } else if (!strcmp(cmd, "play")) {
+    /* Seed one audible start (0.4.0 §3 E2E and debugging): the path is
+     * normalized like every store key, so a relative or symlinked argument
+     * still lands on the right row. */
+    if (argc < 4) {
+      fprintf(stderr, "play needs a path\n");
+      rc = 2;
+    } else {
+      char *key = library_normalize_path(argv[3]);
+      gboolean ok = library_mark_played(lib, key, g_get_real_time(), &err);
+      if (!ok && err)
+        rc = report(err);
+      else
+        printf("play %s: %s\n", argv[3], ok ? "ok" : "not stored");
+      g_free(key);
+    }
   } else {
     fprintf(stderr, "unknown command '%s'\n", cmd);
     rc = 2;

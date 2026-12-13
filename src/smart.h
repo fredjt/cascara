@@ -14,6 +14,13 @@ typedef enum {
   SMART_FIELD_YEAR,
   SMART_FIELD_LENGTH,
   SMART_FIELD_PATH,
+  /* 0.4.0 §3 "Play counts & last played": the genre field 0.3.0 §1
+   * explicitly deferred, plus play_count as a numeric greater-than rule.
+   * Appended after the 0.2.0 fields on purpose: serialized rules name
+   * fields, so keyfiles written by older builds keep parsing, and the
+   * edit dialog's dropdowns map enum<->index only at build time. */
+  SMART_FIELD_GENRE,
+  SMART_FIELD_PLAY_COUNT,
   SMART_FIELD_N
 } SmartField;
 

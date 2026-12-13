@@ -420,6 +420,111 @@ static void on_fav_toggle_clicked(GtkButton *btn, gpointer user_data) {
 }
 
 
+/* ---- Play counts & last played (RELEASE_GOALS 0.4.0 §3) --------------- */
+/*
+ * The counting rule (probed and documented, per the bullet): a track is
+ * counted when it becomes ACTUALLY AUDIBLE — the first buffer through the
+ * pipeline's volume element (the AudioTrace probe timestamps exactly that
+ * moment) while the player is PLAYING. ui.c's on_tick consumes the note
+ * player_attach() parked in the trace and calls play_note_audible() here.
+ * The consequences, all intended:
+ *   - a prewarm build counts nothing: the worker attaches no probe and
+ *     parks no note; the note is parked when the claimed pipeline is
+ *     attached, and fires on its first buffer — so the gapless switch
+ *     counts the incoming track exactly once;
+ *   - a seek rebuffer counts nothing: the note is consumed at the first
+ *     buffer and first_us stays set for the pipeline's life;
+ *   - a crossfade hand-over counts: crossfade_finish attaches the incoming
+ *     pipeline, whose next buffer is its audible start;
+ *   - a session-restored track counts on resume, not on load: the restore
+ *     path attaches while PAUSED, and the tick only consumes under
+ *     PL_PLAYING;
+ *   - a repeat-one replay counts nothing further: replay_current_cb
+ *     resets the trace (freeing any note) without re-parking one.
+ * Surfacing: the row tooltip below, and the smart-playlist genre /
+ * play_count rule fields (smart.c). Track fields are populated from the
+ * store at every ingest and store-backed view build (ui.c add_tracks_ext,
+ * row_from_library), so the counts survive restarts.
+ */
+
+/* The tooltip text for one track, or NULL when it has nothing to say: never
+ * played, or missing — a missing row keeps the missing tooltip (the more
+ * urgent fact; the play history stays in the store). */
+static char *play_tooltip_text(const Track *t) {
+  if (t->missing || t->play_count <= 0)
+    return NULL;
+  /* The count is formatted before the translation: a G_GINT64_FORMAT
+   * macro inside _() does not survive xgettext's literal concatenation,
+   * and a "%s" holding a plain integer translates the same everywhere. */
+  char nbuf[32];
+  g_snprintf(nbuf, sizeof nbuf, "%" G_GINT64_FORMAT, t->play_count);
+  if (t->last_played > 0) {
+    GDateTime *dt = g_date_time_new_from_unix_local(
+        (gint64)t->last_played / G_USEC_PER_SEC);
+    char *day = dt ? g_date_time_format(dt, "%Y-%m-%d") : NULL;
+    if (dt)
+      g_date_time_unref(dt);
+    char *s = day ? g_strdup_printf(_("Played %s× · last %s"), nbuf, day)
+                  : NULL;
+    g_free(day);
+    return s;
+  }
+  return g_strdup_printf(_("Played %s×"), nbuf);
+}
+
+/* Refresh the play tooltip of every visible row of `path` in place — the
+ * targeted update the star button gets in favorites_update_row — so a row
+ * built before the count changed gains its tooltip without a rebuild
+ * (selection, scroll position and the now-playing mark survive). */
+static void play_update_row_tooltips(AppWin *w, const char *path) {
+  guint n = g_list_length(w->tracks);
+  for (GtkWidget *c = gtk_widget_get_first_child(w->playlist_box); c;
+       c = gtk_widget_get_next_sibling(c)) {
+    RowRef *r = row_ref(c);
+    if (!r || r->header || r->track >= n)
+      continue;
+    Track *t = g_list_nth_data(w->tracks, r->track);
+    if (!t || g_strcmp0(t->path, path) != 0)
+      continue;
+    char *tip = play_tooltip_text(t);
+    if (!tip)
+      continue; /* missing rows keep theirs; count-0 rows were built bare */
+    gtk_widget_set_tooltip_text(c, tip);
+    GtkWidget *box = gtk_widget_get_first_child(c); /* the row's child box */
+    if (box)
+      gtk_widget_set_tooltip_text(box, tip);
+    g_free(tip);
+  }
+}
+
+/* One audible start (ui.c on_tick): the store increments play_count and
+ * stamps last_played, the live Track structs of this path follow (the
+ * smart-playlist rules evaluate those, so every later evaluation — a
+ * rebind, a new add — sees the current counts for the rest of the
+ * session), and the visible rows refresh in place. A path the store does
+ * not hold (the store failed to open, or the upsert never ran) still
+ * updates the live rows: the session state is what the UI shows. */
+void play_note_audible(AppWin *w, const char *path) {
+  if (!path || !*path)
+    return;
+  gint64 now = g_get_real_time(); /* µs epoch, like library_note_scan */
+  if (w->lib) {
+    char *key = library_normalize_path(path);
+    if (!library_mark_played(w->lib, key, now, NULL))
+      g_warning("[cascara] play note: %s is not in the store", path);
+    g_free(key);
+  }
+  for (GList *l = w->tracks; l; l = l->next) {
+    Track *t = l->data;
+    if (g_strcmp0(t->path, path) == 0) {
+      t->play_count++;
+      t->last_played = now;
+    }
+  }
+  play_update_row_tooltips(w, path);
+}
+
+
 GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
   GtkWidget *row = gtk_list_box_row_new();
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -450,6 +555,18 @@ GtkWidget *make_row(AppWin *w, const Track *t, guint track, guint group) {
                                         "longer on disk")));
     gtk_widget_set_tooltip_text(box, _(("File missing — the file is no "
                                         "longer on disk")));
+  } else {
+    /* Play counts (RELEASE_GOALS 0.4.0 §3): "Played 3× · last
+     * 2026-12-10" on the row and its box — the same areas the missing
+     * note uses. play_tooltip_text() says NULL for never-played tracks,
+     * and the in-place refresh after an audible start lives in
+     * play_update_row_tooltips(). */
+    char *play_tip = play_tooltip_text(t);
+    if (play_tip) {
+      gtk_widget_set_tooltip_text(row, play_tip);
+      gtk_widget_set_tooltip_text(box, play_tip);
+      g_free(play_tip);
+    }
   }
 
   /* Album column (RELEASE_GOALS §2). A fixed-width, end-ellipsized column so
@@ -1309,6 +1426,11 @@ static Track *row_from_library(const LibraryTrack *lt) {
   t->rg_gain_db = lt->rg_gain_db;
   t->duration = lt->duration;
   t->missing = lt->missing;
+  /* Play state (RELEASE_GOALS 0.4.0 §3): the store-backed views carry the
+   * counts into the live rows, so tooltips and smart play_count rules see
+   * them from the first rebuild after a restart. */
+  t->play_count = lt->play_count;
+  t->last_played = lt->last_played;
   return t;
 }
 
@@ -1557,7 +1679,7 @@ static void on_smart_delete_clicked(GtkButton *btn, gpointer user_data) {
  * GtkStringList at display time. */
 static const char *const smart_field_keys[SMART_FIELD_N] = {
     N_("Title"), N_("Artist"), N_("Album"), N_("Year"), N_("Length"),
-    N_("Path")};
+    N_("Path"), N_("Genre"), N_("Play count")};
 static const char *const smart_op_keys[SMART_OP_N] = {
     N_("contains"), N_("equals"), N_("starts with"), N_("is greater than")};
 

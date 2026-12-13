@@ -81,6 +81,15 @@ typedef enum { REPEAT_OFF = 0, REPEAT_ALL = 1, REPEAT_ONE = 2 } RepeatMode;
 typedef struct {
   _Atomic gint64 first_us; /* wall µs of first buffer, -1 until seen */
   _Atomic gint64 last_end_us; /* wall µs the current track's audio ends */
+  /* Play-count note (RELEASE_GOALS 0.4.0 §3 "Play counts & last played"):
+   * the path of the track whose audible start this trace is waiting for.
+   * player_attach() parks it (from the pipeline's filesrc location); the
+   * main-loop tick (ui.c on_tick) consumes it once first_us is set and the
+   * player is PLAYING — the moment the track becomes actually audible.
+   * Main-thread only: the streaming-thread probe writes the atomics above,
+   * never this field. NULL when no note is pending; trace_reset(),
+   * player_destroy() and the next attach free it. */
+  char *note_path;
 } AudioTrace;
 
 typedef struct {
@@ -148,6 +157,16 @@ typedef struct {
    * track built from disk (g_new0 default); library_show() sets it from the
    * store, and a completed scan mirrors flag changes onto live rows. */
   gboolean missing;
+  /* Per-track play state (RELEASE_GOALS 0.4.0 §3 "Play counts & last
+   * played"): how often the track became actually audible, and when
+   * (µs epoch, 0 = never). Populated from the store wherever a row is
+   * built from it — ingest (add_tracks_ext) and the store-backed views
+   * (row_from_library) — and kept current live by the audible-start note
+   * (playlist.c play_note_audible). Drives the row tooltip and the smart
+   * play_count rule; last_played stays UI-only in 0.4.0 (no rule field —
+   * epoch-day semantics are awkward; noted for later). */
+  gint64 play_count;
+  gint64 last_played;
 } Track;
 
 typedef enum { SORT_NONE = 0, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_LENGTH } SortColumn;
@@ -485,6 +504,12 @@ gboolean on_window_close_request(GtkWidget *win, gpointer user_data);
 /* Cross-module functions. */
 gboolean gap_debug(void);
 void trace_reset(AudioTrace *t);
+/* Consume one audible start (RELEASE_GOALS 0.4.0 §3): the store increments
+ * the track's play_count and stamps last_played, the live rows of that path
+ * refresh in place, and the Track structs the smart-playlist rules evaluate
+ * keep current counts. Called by on_tick() with the note player_attach()
+ * parked in the trace; playlist.c owns the implementation. */
+void play_note_audible(AppWin *w, const char *path);
 void player_detach_bus(Player *p);
 void player_destroy(Player *p);
 void fmt_time(double seconds, char *out, size_t n);

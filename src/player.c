@@ -65,6 +65,11 @@ gboolean gap_debug(void) {
 void trace_reset(AudioTrace *t) {
   atomic_store(&t->first_us, -1);
   atomic_store(&t->last_end_us, -1);
+  /* Drop any pending play-count note (RELEASE_GOALS 0.4.0 §3): it belongs
+   * to the pipeline being detached. A track that never became audible is
+   * never counted. */
+  g_free(t->note_path);
+  t->note_path = NULL;
 }
 
 gboolean on_buf_trace(GstPad *pad, GstPadProbeInfo *info, gpointer u) {
@@ -178,6 +183,11 @@ void player_destroy(Player *p) {
     p->xfade_vol = NULL;
   }
   p->xfade_active = FALSE;
+  /* A pending play-count note dies with the player (0.4.0 §3): whatever
+   * never started audibly is never counted, and the next attach parks a
+   * fresh note for the pipeline it attaches. */
+  g_free(trace_cur.note_path);
+  trace_cur.note_path = NULL;
   player_detach_bus(p);
   if (p->pipeline) {
     gst_element_set_state(p->pipeline, GST_STATE_NULL);
@@ -249,6 +259,23 @@ void player_attach(AppWin *w, GstElement *pipe, AudioTrace *trace) {
     gst_pad_add_probe(vp, GST_PAD_PROBE_TYPE_BUFFER,
                       (GstPadProbeCallback)on_buf_trace, trace, NULL);
     g_object_unref(vp);
+    /* Play-count note (RELEASE_GOALS 0.4.0 §3 "Play counts & last played"):
+     * remember which file this pipeline plays. The main-loop tick consumes
+     * the note when the first buffer passes `vol` and the player is PLAYING
+     * — the audible start, counted exactly once per attach. A prewarm build
+     * never gets here (the worker builds without a trace), so building one
+     * counts nothing; the note is parked only for the pipeline being
+     * attached now, which also means a crossfade hand-over counts (its
+     * attach is the hand-over) and a session-restore load counts only when
+     * the user resumes out of the paused state. */
+    g_free(trace->note_path);
+    trace->note_path = NULL;
+    gchar *loc = NULL;
+    if (p->src)
+      g_object_get(p->src, "location", &loc, NULL);
+    if (loc && loc[0])
+      trace->note_path = g_strdup(loc);
+    g_free(loc);
   }
   player_watch_bus(w, p);
   /* keep the user's volume + mute setting */
@@ -341,6 +368,12 @@ void player_load(AppWin *w, Track *t) {
     return;
   }
 
+  /* The trace belongs to the pipeline attached now (RELEASE_GOALS 0.4.0
+   * §3): reset first_us/last_end_us and any pending note, or a stale
+   * first_us from the previous pipeline would never re-fire this track's
+   * note. The other attach sites (select_and_play, auto_advance,
+   * crossfade_finish) already reset explicitly before attaching. */
+  trace_reset(&trace_cur);
   player_attach(w, pipe, &trace_cur);
 }
 

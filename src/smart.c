@@ -3,7 +3,8 @@
 #include <string.h>
 
 static const char *FIELD_NAMES[SMART_FIELD_N] = {
-    "title", "artist", "album", "year", "length", "path"};
+    "title", "artist", "album", "year", "length", "path", "genre",
+    "play_count"};
 static const char *OP_NAMES[SMART_OP_N] = {
     "contains", "equals", "starts-with", "greater"};
 
@@ -87,6 +88,16 @@ static const char *field_text(const Track *t, SmartField f, char *buf,
     return t->album ? t->album : "";
   case SMART_FIELD_PATH:
     return t->path ? t->path : "";
+  case SMART_FIELD_GENRE:
+    /* The reader resolves numeric ID3v1 TCON references to names before
+     * the value gets here (0.3.0 §1), so "Reggae", never "17" — pinned by
+     * the genre_rule suite reading the fixtures through metadata.cpp. */
+    return t->genre ? t->genre : "";
+  case SMART_FIELD_PLAY_COUNT:
+    /* Always present (0 when never played), so the "missing value loses
+     * greater" rule below never trips on it. */
+    g_snprintf(buf, bufsz, "%" G_GINT64_FORMAT, t->play_count);
+    return buf;
   case SMART_FIELD_YEAR: {
     if (!t->date)
       return "";
@@ -143,9 +154,11 @@ static gboolean rule_matches(const SmartRule *r, const Track *t) {
   case SMART_OP_STARTS_WITH:
     return casefold_prefix(tv, r->value);
   case SMART_OP_GREATER:
-    if (r->field == SMART_FIELD_YEAR || r->field == SMART_FIELD_LENGTH) {
+    if (r->field == SMART_FIELD_YEAR || r->field == SMART_FIELD_LENGTH ||
+        r->field == SMART_FIELD_PLAY_COUNT) {
       /* A track without the value loses outright: "Year > 2000" must not
-       * sweep in undated tracks. */
+       * sweep in undated tracks. (Play count is always present — 0 — so
+       * "Play count > 1" simply excludes the never-played.) */
       if (!tv[0])
         return FALSE;
       return g_ascii_strtod(tv, NULL) > g_ascii_strtod(r->value, NULL);
