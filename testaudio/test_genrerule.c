@@ -100,6 +100,8 @@ int main(void) {
   g_free(refs.date);
   g_free(plain.title); g_free(plain.artist); g_free(plain.album);
   g_free(plain.date);
+  g_free(t.title); g_free(t.artist); g_free(t.album);
+  g_free(t.date); g_free(t.genre);
   printf("genre_rule: reader mapping and smart rules agree ok\n");
   return 0;
 }

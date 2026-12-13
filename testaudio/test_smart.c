@@ -184,6 +184,7 @@ static void test_play_count_field(void) {
   assert(smart_eval(p, &t) == TRUE);
   t.play_count = 10;
   assert(smart_eval(p, &t) == TRUE);
+  smart_playlist_free(p);
 
   /* Combined AND with another field: both must hold. */
   p = smart_playlist_new("hot rock");
