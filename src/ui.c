@@ -33,6 +33,7 @@
 #include "meta_c.h"
 #include "m3u.h"
 #include "mpris.h"
+#include "libmon.h" /* live folder monitoring (RELEASE_GOALS 0.4.0 §1) */
 #include "notify.h"
 
 #ifndef G_FUNC
@@ -2631,8 +2632,12 @@ static gboolean library_rescan_idle(gpointer user_data) {
   AppWin *w = user_data;
   GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
   if (folders) {
-    for (guint i = 0; i < folders->len; i++)
+    for (guint i = 0; i < folders->len; i++) {
       libscan_enqueue(w, folders->pdata[i]);
+      /* Live monitoring (0.4.0 §1): the launch rescan indexes what is
+       * there now; the watch covers what arrives after it. */
+      libmon_watch_folder(folders->pdata[i]);
+    }
     g_ptr_array_free(folders, TRUE);
   }
   return G_SOURCE_REMOVE;
@@ -2644,6 +2649,95 @@ void library_rescan_schedule(AppWin *w) {
   if (!rescan_arm_us) /* the first schedule of the launch is the reference */
     rescan_arm_us = g_get_real_time();
   g_idle_add(library_rescan_idle, w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Live folder monitoring (RELEASE_GOALS 0.4.0 §1 "Live folder         */
+/* monitoring"): the watch side of the scan machinery. libmon turns     */
+/* inotify events into a debounced "something moved under this folder" */
+/* callback; this side turns that into the folder's ordinary background */
+/* scan — the same job, the same snapshot diff, the same apply and      */
+/* refresh path a manual Rescan button takes, so a copied-in track and  */
+/* a hand-pressed rescan are indistinguishable from here on.           */
+/*                                                                      */
+/* The busy guard needs one piece of care: a folder whose scan is       */
+/* already queued or running cannot be enqueued twice, and the running   */
+/* scan snapshotted the store BEFORE our change landed — so a refused    */
+/* enqueue owes a retry (1 s tick, capped) whose fresh snapshot picks    */
+/* the change up. One retry per folder; unregistering clears the        */
+/* folder's owed retry along with its monitors.                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+  char *folder; /* owned: the registered folder as stored */
+  AppWin *w;
+  guint id;     /* the pending retry source */
+  int tries;    /* caps a permanently-erroring snapshot */
+} MonRetry;
+
+static GHashTable *mon_retries; /* folder (owned) -> MonRetry* (owned) */
+
+static void mon_retry_free(gpointer p) {
+  MonRetry *r = p;
+  if (r->id)
+    g_source_remove(r->id);
+  g_free(r->folder);
+  g_free(r);
+}
+
+static gboolean mon_retry_cb(gpointer p) {
+  MonRetry *r = p;
+  if (libscan_enqueue(r->w, r->folder)) {
+    g_hash_table_remove(mon_retries, r->folder); /* frees r (id is live
+                                                  * until this returns) */
+    return G_SOURCE_REMOVE;
+  }
+  if (++r->tries >= 60) { /* ~60 s of a folder never settling */
+    g_warning("[cascara] monitor rescan of %s never got started; "
+              "giving up (manual rescans still work)",
+              r->folder);
+    g_hash_table_remove(mon_retries, r->folder);
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+/* libmon's debounced change callback: queue the folder's scan, or owe a
+ * retry when the folder is busy or the snapshot failed. */
+static void mon_change_cb(const char *folder, gpointer user_data) {
+  AppWin *w = user_data;
+  if (libscan_enqueue(w, folder))
+    return;
+  if (!mon_retries)
+    mon_retries = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        mon_retry_free);
+  if (g_hash_table_contains(mon_retries, folder))
+    return; /* the owed retry already covers this folder */
+  MonRetry *r = g_new0(MonRetry, 1);
+  r->folder = g_strdup(folder);
+  r->w = w;
+  r->id = g_timeout_add(1000, mon_retry_cb, r);
+  g_hash_table_replace(mon_retries, g_strdup(folder), r);
+}
+
+/* The unregister hook: drop the folder's watches and its owed retry. */
+static void mon_drop_folder(const char *folder) {
+  libmon_drop_folder(folder);
+  if (mon_retries)
+    g_hash_table_remove(mon_retries, folder);
+}
+
+/* Quit hook (main.c, before library_scan_shutdown()): every inotify watch
+ * dies before the scan workers do, so nothing dispatches a change callback
+ * at a half-shutdown AppWin. */
+void library_monitor_shutdown(void) {
+  libmon_shutdown();
+  /* The main loop is already stopped here (main.c runs the hook after
+   * g_application_run returned), so the idle that frees dropped monitors
+   * will not run again: drain it by hand before the store closes. */
+  libmon_flush_doomed();
+  if (mon_retries)
+    g_hash_table_remove_all(mon_retries);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2797,6 +2891,10 @@ static void on_lib_unregister_clicked(GtkButton *b, gpointer user_data) {
     char *key = library_normalize_path(folder);
     library_view_drop_prefix(w, key);
     g_free(key);
+    /* 0.4.0 §1: the folder is no longer tracked, so its inotify watches
+     * stop now — a change under it must not resurrect a scan (or owe a
+     * retry) for a folder nobody registers. */
+    mon_drop_folder(folder);
   }
   library_dialog_populate(w, win); /* the row is gone */
   browser_refresh(w); /* the tree mirrors the store (§2) */
@@ -3220,6 +3318,15 @@ void on_add_folder_opened(GObject *obj, GAsyncResult *res,
       g_warning("[cascara] could not register folder %s: %s", path,
                 regerr ? regerr->message : "unknown error");
     g_clear_error(&regerr);
+    /* Live monitoring (0.4.0 §1): watch the tree under the registered
+     * path — the store's normalized key, so the unregister side (which
+     * hands us store keys) drops the same watch. A folder that cannot be
+     * watched degrades to manual rescans inside libmon. */
+    if (w->lib) {
+      char *mkey = library_normalize_path(path);
+      libmon_watch_folder(mkey);
+      g_free(mkey);
+    }
     /* The manager dialog, when open (its “Add folder…” button lands
      * here), shows the registration right away — count and scan stamp
      * follow from the store and the next scan. */
@@ -4087,6 +4194,121 @@ static gboolean fav_probe_cb(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+/* Live-monitoring probe (RELEASE_GOALS 0.4.0 §1 E2E): CASCARA_MON_PROBE=1
+ * with CASCARA_MON_SRC=<file to copy> drives the watch tree against the
+ * real app. Once the launch scan has settled it copies the source into the
+ * first registered folder, waits for the debounced rescan to index it — and
+ * for the bound Library view to show it — then deletes the file and waits
+ * for the scan to flag it missing. No manual rescan anywhere: this is the
+ * §1 DoD's copy-in / delete-flag cycle, and the [mon] lines are what
+ * tests/library_e2e.sh run 8 asserts on. */
+static gboolean mon_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  static int phase = 0; /* 0 settle, 1 copy, 2 wait added, 3 wait flagged */
+  static int ticks = 0;
+  static char *dest = NULL, *key = NULL;
+  if (phase == 0) {
+    if (++ticks > 300) { /* ~60 s: the scans never settled */
+      g_printerr("[mon] probe timed out waiting for the launch scan\n");
+      if (w->app)
+        g_application_quit(G_APPLICATION(w->app));
+      return G_SOURCE_REMOVE;
+    }
+    if (launch_scan_owed(w))
+      return G_SOURCE_CONTINUE; /* the launch rescan still owes: retry */
+    GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
+    const char *src = g_getenv("CASCARA_MON_SRC");
+    if (!folders || folders->len == 0 || !src || !*src) {
+      g_printerr("[mon] probe needs a registered folder and "
+                 "CASCARA_MON_SRC\n");
+      if (folders)
+        g_ptr_array_free(folders, TRUE);
+      if (w->app)
+        g_application_quit(G_APPLICATION(w->app));
+      return G_SOURCE_REMOVE;
+    }
+    dest = g_build_filename((const char *)folders->pdata[0], "mon_probe.mp3",
+                            NULL);
+    g_ptr_array_free(folders, TRUE);
+    GError *err = NULL;
+    GFile *s = g_file_new_for_path(src);
+    GFile *d = g_file_new_for_path(dest);
+    gboolean copied =
+        g_file_copy(s, d, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &err);
+    g_object_unref(s);
+    g_object_unref(d);
+    if (!copied) {
+      g_printerr("[mon] copy of %s failed: %s\n", src,
+                 err ? err->message : "unknown error");
+      g_clear_error(&err);
+      if (w->app)
+        g_application_quit(G_APPLICATION(w->app));
+      return G_SOURCE_REMOVE;
+    }
+    key = library_normalize_path(dest);
+    g_printerr("[mon] copied %s -> %s\n", src, dest);
+    phase = 1;
+    ticks = 0;
+    return G_SOURCE_CONTINUE;
+  }
+  if (phase == 1) {
+    if (++ticks > 150) { /* ~30 s: the debounced rescan never landed */
+      g_printerr("[mon] added=0 (timed out)\n");
+      if (w->app)
+        g_application_quit(G_APPLICATION(w->app));
+      return G_SOURCE_REMOVE;
+    }
+    LibraryTrack *t = NULL;
+    GError *err = NULL;
+    gboolean found = library_get(w->lib, key, &t, &err);
+    g_clear_error(&err);
+    if (!found)
+      return G_SOURCE_CONTINUE;
+    /* The DoD's other half: a bound Library view shows the new row within
+     * seconds — the scan's apply path refreshes views exactly like a manual
+     * rescan does, so this is the same refresh under a watch trigger. */
+    library_show(w);
+    gboolean in_view = FALSE;
+    for (GList *l = w->tracks; l; l = l->next)
+      if (!g_strcmp0(((Track *)l->data)->path, key)) {
+        in_view = TRUE;
+        break;
+      }
+    g_printerr("[mon] added=1 view=%d\n", in_view);
+    library_track_free(t);
+    /* Now the delete half: the file vanishes, the next debounced scan must
+     * flag it missing (flagged, never deleted — §1's rule). */
+    GError *derr = NULL;
+    GFile *d = g_file_new_for_path(dest);
+    if (!g_file_delete(d, NULL, &derr))
+      g_printerr("[mon] delete of %s failed: %s\n", dest,
+                 derr ? derr->message : "unknown error");
+    g_clear_error(&derr);
+    g_object_unref(d);
+    phase = 2;
+    ticks = 0;
+    return G_SOURCE_CONTINUE;
+  }
+  if (++ticks > 150) {
+    g_printerr("[mon] flagged=0 (timed out)\n");
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  LibraryTrack *t = NULL;
+  gboolean found = library_get(w->lib, key, &t, NULL);
+  if (found && t->missing) {
+    g_printerr("[mon] flagged=1\n");
+    library_track_free(t);
+    if (w->app)
+      g_application_quit(G_APPLICATION(w->app));
+    return G_SOURCE_REMOVE;
+  }
+  if (found)
+    library_track_free(t);
+  return G_SOURCE_CONTINUE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
   /* Position restore and the drift-guard capture are X11-only: on Wayland
@@ -4109,6 +4331,8 @@ void on_window_map(GtkWidget *win, gpointer user_data) {
     g_timeout_add(100, playcount_probe_cb, w);
   if (g_getenv("CASCARA_FAV_PROBE"))
     g_timeout_add(400, fav_probe_cb, w);
+  if (g_getenv("CASCARA_MON_PROBE"))
+    g_timeout_add(200, mon_probe_cb, w);
 }
 
 void build_window(AppWin *w) {
@@ -4121,6 +4345,11 @@ void build_window(AppWin *w) {
   if (dw < 400 || dh < 300) { dw = 820; dh = 560; }
   gtk_window_set_default_size(GTK_WINDOW(w->window), dw, dh);
   g_signal_connect(w->window, "map", G_CALLBACK(on_window_map), w);
+
+  /* Live monitoring (0.4.0 §1): libmon's debounced change callback queues
+   * the folder's ordinary background scan — set once per window, before
+   * any folder is watched (the launch rescan idle watches them). */
+  libmon_set_change_cb(mon_change_cb, w);
 
   /* App icon (RELEASE_GOALS §2): the PNG set ships as a GResource; adding its
    * path to the default icon theme makes the name resolve from the binary. */

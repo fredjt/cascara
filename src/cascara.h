@@ -626,6 +626,11 @@ void library_index_track(AppWin *w, Track *t);
  * completed results to the store, free queued jobs and the progress
  * timer. Call before library_close(); safe with nothing running. */
 void library_scan_shutdown(void);
+/* Library (§1 "Live folder monitoring"): drop every inotify watch and any
+ * owed monitor-driven rescan retry at shutdown. Call before
+ * library_scan_shutdown() so no watch dispatches a change callback at a
+ * half-shutdown AppWin. Safe with nothing watched. */
+void library_monitor_shutdown(void);
 extern gboolean sort_cmp_desc;
 
 /* Cross-module file-scope variables (defined once, in their module). */

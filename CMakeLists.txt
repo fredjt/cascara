@@ -90,6 +90,7 @@ add_executable(cascara
   src/nameguess.c
   src/crossfade.c
   src/library.c
+  src/libmon.c
   src/browser.c
   src/metadata.cpp
   src/tagwrite.cpp
@@ -286,6 +287,18 @@ target_link_libraries(test_browser PRIVATE PkgConfig::GLIB2 PkgConfig::SQLITE3)
 add_test(NAME browser
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
          COMMAND test_browser)
+
+# Live folder monitoring (RELEASE_GOALS 0.4.0 §1 "Live folder monitoring"):
+# the watch tree, the debounced change callback, tree maintenance and
+# teardown. inotify is the point, so the suite is loop-driven over fixture
+# directories rather than pure logic — real GFileMonitors, real events.
+add_executable(test_libmon testaudio/test_libmon.c src/libmon.c)
+target_include_directories(test_libmon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_libmon PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2)
+add_test(NAME libmon
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+         COMMAND test_libmon)
+set_tests_properties(libmon PROPERTIES TIMEOUT 60)
 
 # Library store CLI (RELEASE_GOALS 0.4.0 §1 "Folder registration"):
 # register/unregister/list/dump/count a store from the command line.

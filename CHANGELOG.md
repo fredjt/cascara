@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Live folder monitoring (RELEASE_GOALS 0.4.0 §1, stretch): registered
+  folders are watched with one inotify monitor per directory of their
+  tree, and any event arms a 400 ms debounce that queues the folder's
+  ordinary background scan — so a track copied into a watched folder is
+  indexed and shows up in the Library view within seconds, and a deleted
+  one is flagged missing, with no manual rescan anywhere. Tree
+  maintenance follows the events: new directories gain their monitors,
+  vanished ones lose their subtree, and the registered folder vanishing
+  retires the watch. Unregister and quit tear every watch down cleanly
+  (deferred monitor teardown, LSan-clean), and a folder that cannot be
+  watched degrades to manual rescans instead of failing.
+
 - Play counts & last played (RELEASE_GOALS 0.4.0 §3): the library store
   now records how often and when each track played. The counting rule is
   the audible start — the first buffer through the pipeline's volume

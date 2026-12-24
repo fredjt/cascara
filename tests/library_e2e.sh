@@ -48,6 +48,14 @@
 #     lists exactly the migrated stars. Probe launches
 #     (CASCARA_FAV_PROBE=show|toggle, the path via
 #     CASCARA_FAV_TOGGLE_PATH) assert on the [fav] lines.
+#   run 8 (live folder monitoring, §1): an isolated home with one seed
+#     track registered. A probe launch (CASCARA_MON_PROBE, source via
+#     CASCARA_MON_SRC) waits for the launch scan, copies the source into
+#     the registered folder with no manual rescan anywhere, and waits for
+#     the watch-triggered debounced scan to index it — and for the bound
+#     Library view to show the row — then deletes the file and waits for
+#     the next debounced scan to flag it missing. The [mon] lines and the
+#     store carry the eight asserts.
 # Needs Xvfb + dbus-run-session, like tests/notify_e2e.sh. Audio does
 # not need to flow (nothing waits for EOS), but runs 1 and 3b start
 # playback with the opened files: on a card-less runner set
@@ -570,6 +578,60 @@ grep -q "\[fav\] toggle .*t2\.mp3: 1 -> 0" "$T7/app7b.log" \
 run7_probe "$T7/app7c.log"
 grep -q "\[fav\] show rows=1 \[t1\.mp3\]" "$T7/app7c.log" \
   || { echo "FAIL run7C: the Favorites view did not follow the un-star"; cat "$T7/app7c.log"; fail=1; }
+
+echo "=== run 8: live folder monitoring — copy-in and delete-flag under a watch (§1) ==="
+# An isolated home of its own: one seed track registered, then a probe
+# launch drives the §1 DoD cycle with no manual rescan anywhere — copy a
+# file into the watched folder, the watch-triggered debounced scan indexes
+# it and the bound view shows it, delete it and the next debounced scan
+# flags the row missing. The probe quits the app by itself.
+T8="$T/mon"
+mkdir -p "$T8/data/cascara" "$T8/cfg" "$T8/cache" "$T8/state" "$T8/music" || exit 1
+cp testaudio/grp_n01.mp3 "$T8/music/seed.mp3" || exit 1
+cp testaudio/grp_n02.mp3 "$T8/newcomer.mp3" || exit 1
+DB8="$T8/data/cascara/library.db"
+XDG_DATA_HOME="$T8/data" XDG_CONFIG_HOME="$T8/cfg" \
+  "$TOOL" "$DB8" register "$(realpath "$T8/music")" || exit 1
+
+run8_probe() { # logfile [VAR=value...]
+  local log="$1"; shift
+  dbus-run-session -- bash -s "$DB8" "$T8" "$log" "$@" <<'RUN8'
+DB="$1"; T8="$2"; LOG="$3"; shift 3
+export XDG_DATA_HOME="$T8/data" XDG_CONFIG_HOME="$T8/cfg" \
+       XDG_CACHE_HOME="$T8/cache" XDG_STATE_HOME="$T8/state"
+if [ -n "${CASCARA_E2E_PULSE:-}" ]; then
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --load="module-null-sink" \
+    >/dev/null 2>&1 || true
+  sleep 1
+fi
+export CASCARA_MON_PROBE=1
+env "$@" timeout 180 ./build/cascara > "$LOG" 2>&1
+echo "run8 app exit: $?"
+RUN8
+}
+
+exit8=$(run8_probe "$T8/app8a.log" CASCARA_MON_SRC="$T8/newcomer.mp3")
+L8="$T8/app8a.log"
+# The eight asserts: the copy landed under the watch; the watch-triggered
+# debounced rescan indexed it; the bound view showed the row; the delete
+# was flagged missing; neither give-up path fired; the store carries the
+# flagged row and nothing was deleted; the probe quit the app cleanly.
+grep -q "\[mon\] copied .*mon_probe\.mp3" "$L8" \
+  || { echo "FAIL run8: the probe never copied its fixture into the watch"; cat "$L8"; fail=1; }
+grep -q "\[mon\] added=1" "$L8" \
+  || { echo "FAIL run8: the watch-triggered rescan did not index the copy"; cat "$L8"; fail=1; }
+grep -q "view=1" "$L8" \
+  || { echo "FAIL run8: the bound Library view did not show the indexed copy"; cat "$L8"; fail=1; }
+grep -q "\[mon\] flagged=1" "$L8" \
+  || { echo "FAIL run8: the delete was never flagged missing under the watch"; cat "$L8"; fail=1; }
+! grep -q "timed out\|never got started" "$L8" \
+  || { echo "FAIL run8: the probe hit one of its give-up paths"; cat "$L8"; fail=1; }
+[ "$("$TOOL" "$DB8" dump | awk -F'\t' '$1 ~ /mon_probe\.mp3$/ {print $3; exit}')" = 1 ] \
+  || { echo "FAIL run8: the vanished copy is not missing-flagged in the store"; fail=1; }
+[ "$("$TOOL" "$DB8" count)" = 2 ] \
+  || { echo "FAIL run8: expected 2 tracks (seed + flagged copy), store disagreed"; fail=1; }
+grep -q "run8 app exit: 0" <<<"$exit8" \
+  || { echo "FAIL run8: the app did not exit cleanly: $exit8"; cat "$L8"; fail=1; }
 
 if [ "$fail" = 0 ]; then
   echo "library E2E ok"

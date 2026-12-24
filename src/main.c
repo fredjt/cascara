@@ -483,6 +483,7 @@ int main(int argc, char **argv) {
   if (w->window)
     save_session(w);
 
+  library_monitor_shutdown(); /* drop inotify watches before the scans */
   library_scan_shutdown(); /* cancel/flush background folder scans first */
   library_close(w->lib); /* NULL-safe; checkpoints the WAL */
 
