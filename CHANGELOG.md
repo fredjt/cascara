@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Scale & robustness pass (RELEASE_GOALS 0.4.0 §4): a generated fixture
+  library (tests/make_fixture_library.py — seeded, ffmpeg base audio,
+  scripted ID3v2.3 frames) plus a benchmark instrument (tests/bench_scale.cpp)
+  measure cold-index time, warm-start time, search/sort latency and store
+  size; a CI bench job records the [scale] numbers with every run. On the
+  reference machine, 5000 tracks: cold index 0.32 s (15436 files/s against
+  the ≥ 500 files/s target), warm start 9 ms against the < 2 s target,
+  query latency 0.28 ms for group counts and 3.03 ms for a prefix listing
+  (200-run averages), store 1.6 MiB per 5k entries.
+
+- Corrupt-store resilience (RELEASE_GOALS 0.4.0 §4): a store the app
+  refuses — random garbage or a file truncated mid-write — is quarantined
+  under a timestamped library.db.corrupt-* name beside the original, a
+  fresh store is built in its place, the launch toasts "Library store was
+  unreadable — rebuilt it", and the registered folders replay from the
+  registration mirror so the launch rescan re-indexes them. A refusal that
+  is not the file's fault (an unwritable directory) still degrades to the
+  library-less mode instead of failing, and a healthy launch never enters
+  the path. tests/store_recovery_e2e.sh covers all three shapes against
+  the real app, and CI runs it under the ASan/UBSan job.
+
 - Live folder monitoring (RELEASE_GOALS 0.4.0 §1, stretch): registered
   folders are watched with one inotify monitor per directory of their
   tree, and any event arms a 400 ms debounce that queues the folder's

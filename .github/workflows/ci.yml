@@ -239,6 +239,68 @@ jobs:
           sudo apt-get install -y pulseaudio
           bash tests/playcount_e2e.sh
 
+      # Corrupt-store resilience (RELEASE_GOALS 0.4.0 §4): the recovery
+      # cycle end to end against the real app — a garbage or truncated
+      # store is refused, quarantined under library.db.corrupt-*, rebuilt
+      # and toasted, and the registered folders replayed from the mirror so
+      # the launch rescan re-indexes them; a healthy launch stays on the
+      # normal path with recovered=0. Running it here puts the quarantine
+      # rename and the replay under this job's sanitizers. See
+      # tests/store_recovery_e2e.sh; no audio needs to flow, but run A
+      # keeps the pulseaudio null-sink habit of the E2Es above.
+      - name: Store recovery E2E
+        env:
+          GDK_BACKEND: x11
+          CASCARA_E2E_PULSE: "1"
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio
+          bash tests/store_recovery_e2e.sh
+
+  # Scale & robustness benchmark (RELEASE_GOALS 0.4.0 §4): the measurement
+  # instrument over a generated 5k-track fixture library (tests/make_fixture_
+  # library.py — ffmpeg base audio, scripted ID3v2.3 frames): cold-index
+  # time, warm-start time, query latency and store size, one [scale] line
+  # per number. Not a pass/fail gate: the §4 definition of done wants the
+  # numbers recorded with the implementation commits, so the job records
+  # them with the run (log + step summary) and a slow runner still produces
+  # honest numbers instead of a red suite.
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config \
+            libgtk-4-dev \
+            libsqlite3-dev \
+            libgstreamer1.0-dev gstreamer1.0-plugins-base \
+            ffmpeg
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build (benchmark instrument only)
+        run: cmake --build build --target test_scale
+
+      - name: Generate 5k fixture library
+        run: python3 tests/make_fixture_library.py /tmp/fixture --count 5000
+
+      - name: Run scale bench (numbers land in the log)
+        run: |
+          ./build/test_scale /tmp/fixture 2>&1 | tee /tmp/scale.log
+          {
+            echo "### Scale bench (RELEASE_GOALS 0.4.0 §4)"
+            echo '```'
+            grep '^\[scale\]' /tmp/scale.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # Wayland verification (RELEASE_GOALS 0.2.0 §3): run the app under a
   # headless weston compositor and prove geometry there too — size restore
   # through the same CASCARA_GEOM_PROBE hook the X11 job uses, the

@@ -7,6 +7,7 @@
 
 #include <gtk/gtk.h>
 #include <glib.h>
+#include <glib/gstdio.h> /* g_rename: the §4 corrupt-store quarantine */
 #include <gio/gio.h>
 #include <gst/gst.h>
 
@@ -243,6 +244,16 @@ static MprisHooks mpris_hooks = {
   mpris_set_volume,      mpris_raise,         mpris_quit,
 };
 
+/* §4 "Corrupt-store resilience": set when this launch's library_open()
+ * was refused (corrupt or foreign file) and a fresh store was built in
+ * its place. store_mirror_folders is the registered-folder list lifted
+ * out of library-folders.ini before the window exists; on_activate
+ * replays it, and the shutdown frees it. */
+static gboolean store_recovered = FALSE;
+static GPtrArray *store_mirror_folders = NULL;
+
+gboolean store_recovered_flag(void) { return store_recovered; }
+
 static void on_activate(GtkApplication *app, gpointer user_data) {
   AppWin *w = user_data;
   if (w->window) {
@@ -251,6 +262,22 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   }
   build_window(w);
   gtk_window_present(GTK_WINDOW(w->window));
+  /* §4: this launch rebuilt a refused store — say so, and replay the
+   * mirrored folder registrations before the launch rescan below picks
+   * them up (library_rescan_schedule at the end of this function). */
+  if (store_recovered) {
+    show_toast(w, _("Library store was unreadable — rebuilt it"));
+    for (guint i = 0;
+         store_mirror_folders && i < store_mirror_folders->len; i++) {
+      GError *rerr = NULL;
+      if (!library_register_folder(w->lib,
+                                   store_mirror_folders->pdata[i], &rerr))
+        g_warning("[cascara] could not replay folder registration %s: %s",
+                  (const char *)store_mirror_folders->pdata[i],
+                  rerr ? rerr->message : "unknown error");
+      g_clear_error(&rerr);
+    }
+  }
   /* Favorites first: the restored rows are built with their star state. */
   favorites_init(w);
   smart_init(w); /* smart playlists from the playlists keyfile */
@@ -421,10 +448,35 @@ int main(int argc, char **argv) {
     GError *liberr = NULL;
     w->lib = library_open(library_default_path(), &liberr);
     if (!w->lib) {
-      g_warning("[cascara] library store unavailable (%s) — running "
-                "without the library",
-                liberr ? liberr->message : "unknown error");
-      g_clear_error(&liberr);
+      /* §4 "Corrupt-store resilience": a refused store (truncated file,
+       * garbage bytes, a foreign database) must not take the library with
+       * it. Quarantine the refused file under a timestamped name, build a
+       * fresh store, and let on_activate replay the registered-folders
+       * mirror once the window exists. A refusal that is not the file's
+       * fault (unwritable directory) cannot be quarantined and still
+       * degrades to the library-less mode below. */
+      char *bad = library_default_path();
+      char *quar = g_strdup_printf("%s.corrupt-%" G_GINT64_FORMAT, bad,
+                                   g_get_real_time() / G_USEC_PER_SEC);
+      if (g_rename(bad, quar) == 0) {
+        g_printerr("[cascara] library store refused (%s) — quarantined as "
+                   "%s, rebuilding\n",
+                   liberr ? liberr->message : "unknown error", quar);
+        g_clear_error(&liberr);
+        w->lib = library_open(bad, &liberr);
+        if (w->lib) {
+          store_recovered = TRUE;
+          store_mirror_folders = library_mirror_load();
+        }
+      }
+      if (!w->lib) {
+        g_warning("[cascara] library store unavailable (%s) — running "
+                  "without the library",
+                  liberr ? liberr->message : "unknown error");
+        g_clear_error(&liberr);
+      }
+      g_free(quar);
+      g_free(bad);
     } else {
       /* Favorites migration (RELEASE_GOALS 0.4.0 §3): favorites.kf is
        * read once, its stars moved into the store's star column, then
@@ -502,6 +554,8 @@ int main(int argc, char **argv) {
   w->browser_bound = NULL;
   browser_tree_free(w->browser_tree);
   w->browser_tree = NULL;
+  g_ptr_array_free(store_mirror_folders, TRUE); /* §4 recovery replay */
+  store_mirror_folders = NULL;
   g_clear_pointer(&w->browser_desc, g_free);
   g_clear_object(&w->cover_pixbuf);
   g_free(w->cover_for_path);

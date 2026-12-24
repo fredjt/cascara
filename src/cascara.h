@@ -522,6 +522,12 @@ char *file_stem(const char *path);
 void show_alert_on(GtkWidget *parent, const char *message, char *detail );
 void show_alert(AppWin *w, const char *message, char *detail );
 void show_toast(AppWin *w, const char *message);
+
+/* §4 "Corrupt-store resilience": TRUE when this launch's library_open()
+ * was refused and a fresh store was built in its place. The registered-
+ * folders mirror (library-folders.ini) carries the folder list across the
+ * store's death; on_activate replays it and the launch rescan re-indexes. */
+gboolean store_recovered_flag(void);
 void player_watch_bus(gpointer w, Player *p);
 void player_attach(AppWin *w, GstElement *pipe, AudioTrace *trace);
 void prewarm_start(AppWin *w);
@@ -566,6 +572,18 @@ void advance(AppWin *w, int delta);
 void auto_advance(AppWin *w);
 void toggle_play_pause(AppWin *w);
 char *settings_path(void);
+
+/* The registered-folders mirror (RELEASE_GOALS 0.4.0 §4 "Corrupt-store
+ * resilience"): cascara/library-folders.ini beside settings.ini, rewritten
+ * whenever a registration changes. settings_save() rewrites settings.ini
+ * from scratch, so the mirror lives in its own file and survives both
+ * that rewrite and the store's death. main.c reads it when a store was
+ * refused and rebuilt, and replays the registrations. save takes a
+ * GPtrArray of paths (borrowed, not freed); load owns its array (free
+ * with g_ptr_array_free(arr, TRUE)) and returns NULL when the mirror is
+ * absent or unreadable, which callers treat as "nothing mirrored". */
+void library_mirror_save(GPtrArray *folders);
+GPtrArray *library_mirror_load(void);
 void settings_load(AppWin *w);
 void settings_save(AppWin *w);
 void save_session(AppWin *w);

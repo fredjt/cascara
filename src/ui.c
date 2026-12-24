@@ -1406,6 +1406,91 @@ void settings_save(AppWin *w) {
   g_free(path);
 }
 
+/* ------------------------------------------------------------------ */
+/* The registered-folders mirror (RELEASE_GOALS 0.4.0 §4              */
+/* "Corrupt-store resilience")                                       */
+/* ------------------------------------------------------------------ */
+/*
+ * A refused store takes its folders table with it, and the store is the
+ * only other home for that list — so the list also lives in its own file,
+ * cascara/library-folders.ini beside settings.ini (its own file because
+ * settings_save() rewrites settings.ini from scratch and would drop any
+ * group added to it). Every registration change rewrites it; main.c reads
+ * it when library_open() was refused and a fresh store was built, and
+ * replays the registrations before the launch rescan runs.
+ */
+static char *library_mirror_path(void) {
+  const char *xdg = g_getenv("XDG_CONFIG_HOME");
+  if (xdg && xdg[0])
+    return g_build_filename(xdg, "cascara", "library-folders.ini", NULL);
+  return g_build_filename(g_get_user_config_dir(), "cascara",
+                          "library-folders.ini", NULL);
+}
+
+void library_mirror_save(GPtrArray *folders) {
+  char *path = library_mirror_path();
+  char *dir = g_path_get_dirname(path);
+  if (g_mkdir_with_parents(dir, 0755) < 0 &&
+      !g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+    g_free(dir);
+    g_free(path);
+    return; /* not fatal: the mirror just won't survive a store loss */
+  }
+  g_free(dir);
+  GKeyFile *kf = g_key_file_new();
+  const char **arr = NULL;
+  if (folders && folders->len > 0) {
+    arr = g_new(const char *, folders->len + 1);
+    for (guint i = 0; i < folders->len; i++)
+      arr[i] = folders->pdata[i];
+    arr[folders->len] = NULL;
+  }
+  g_key_file_set_string_list(kf, "mirror", "folders", arr,
+                             folders ? folders->len : 0);
+  g_free(arr); /* the strings inside are borrowed from `folders` */
+  char *data = g_key_file_to_data(kf, NULL, NULL);
+  if (data) {
+    g_file_set_contents(path, data, -1, NULL); /* best effort */
+    g_free(data);
+  } else {
+    g_key_file_free(kf);
+    g_free(path);
+    return;
+  }
+  g_key_file_free(kf);
+  g_free(path);
+}
+
+GPtrArray *library_mirror_load(void) {
+  char *path = library_mirror_path();
+  GKeyFile *kf = g_key_file_new();
+  if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    g_key_file_free(kf);
+    g_free(path);
+    return NULL;
+  }
+  gsize n = 0;
+  gchar **list = g_key_file_get_string_list(kf, "mirror", "folders", &n,
+                                            NULL);
+  GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+  for (gsize i = 0; list && i < n; i++)
+    g_ptr_array_add(out, g_strdup(list[i]));
+  g_strfreev(list);
+  g_key_file_free(kf);
+  g_free(path);
+  return out;
+}
+
+/* Rewrite the mirror from the store — called after every registration
+ * change so the mirror never lags the store. */
+static void library_mirror_refresh(AppWin *w) {
+  if (!w->lib)
+    return;
+  GPtrArray *folders = library_list_folders(w->lib, NULL);
+  library_mirror_save(folders);
+  g_ptr_array_free(folders, TRUE);
+}
+
 gboolean on_tick(gpointer user_data) {
   AppWin *w = user_data;
 
@@ -2875,6 +2960,8 @@ static void on_lib_unregister_clicked(GtkButton *b, gpointer user_data) {
               err->message);
     g_clear_error(&err);
   }
+  if (ok) /* §4: the mirror follows every registration change */
+    library_mirror_refresh(w);
   char *msg =
       ok ? g_strdup_printf(
                _("Unregistered %s — its tracks left the library; "
@@ -3318,6 +3405,9 @@ void on_add_folder_opened(GObject *obj, GAsyncResult *res,
       g_warning("[cascara] could not register folder %s: %s", path,
                 regerr ? regerr->message : "unknown error");
     g_clear_error(&regerr);
+    /* §4 "Corrupt-store resilience": keep the mirror in step — the store
+     * is the source of truth, the mirror only survives its death. */
+    library_mirror_refresh(w);
     /* Live monitoring (0.4.0 §1): watch the tree under the registered
      * path — the store's normalized key, so the unregister side (which
      * hands us store keys) drops the same watch. A folder that cannot be
@@ -4309,6 +4399,30 @@ static gboolean mon_probe_cb(gpointer user_data) {
   return G_SOURCE_CONTINUE;
 }
 
+/* Corrupt-store recovery probe (RELEASE_GOALS 0.4.0 §4 E2E):
+ * CASCARA_STORE_PROBE=1 makes the window, once the launch rescan has
+ * settled, report the recovery facts — whether this launch rebuilt a
+ * refused store, the toast text, the replayed folder count and the
+ * re-indexed track count — and quit. tests/store_recovery_e2e.sh drives
+ * it: corrupt the store between launches and assert the whole cycle. */
+static gboolean store_probe_cb(gpointer user_data) {
+  AppWin *w = user_data;
+  if (launch_scan_owed(w))
+    return G_SOURCE_CONTINUE;
+  const char *toast =
+      w->toast_label ? gtk_label_get_text(GTK_LABEL(w->toast_label)) : "";
+  gint64 tracks = w->lib ? library_count(w->lib, NULL) : -1;
+  GPtrArray *folders = w->lib ? library_list_folders(w->lib, NULL) : NULL;
+  g_printerr("[store-probe] recovered=%d toast=%s folders=%u tracks=%" G_GINT64_FORMAT "\n",
+             store_recovered_flag(), toast, folders ? folders->len : 0,
+             tracks);
+  if (folders)
+    g_ptr_array_free(folders, TRUE);
+  if (w->app)
+    g_application_quit(G_APPLICATION(w->app));
+  return G_SOURCE_REMOVE;
+}
+
 void on_window_map(GtkWidget *win, gpointer user_data) {
   AppWin *w = user_data;
   /* Position restore and the drift-guard capture are X11-only: on Wayland
@@ -4333,6 +4447,8 @@ void on_window_map(GtkWidget *win, gpointer user_data) {
     g_timeout_add(400, fav_probe_cb, w);
   if (g_getenv("CASCARA_MON_PROBE"))
     g_timeout_add(200, mon_probe_cb, w);
+  if (g_getenv("CASCARA_STORE_PROBE"))
+    g_timeout_add(200, store_probe_cb, w);
 }
 
 void build_window(AppWin *w) {

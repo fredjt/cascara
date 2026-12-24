@@ -300,6 +300,17 @@ add_test(NAME libmon
          COMMAND test_libmon)
 set_tests_properties(libmon PROPERTIES TIMEOUT 60)
 
+# Scale & robustness pass (RELEASE_GOALS 0.4.0 §4): the measurement
+# instrument — cold-index / warm-start / query-latency / store-size over the
+# generated fixture library (tests/make_fixture_library.py). Not a ctest
+# gate: the CI bench job runs it with a 5k fixture and the numbers are
+# recorded with the commit, so a slow machine still produces honest
+# numbers instead of a red suite.
+add_executable(test_scale tests/bench_scale.cpp src/library.c src/metadata.cpp)
+target_include_directories(test_scale PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_scale PRIVATE PkgConfig::GLIB2 PkgConfig::GIO2
+                                            PkgConfig::SQLITE3)
+
 # Library store CLI (RELEASE_GOALS 0.4.0 §1 "Folder registration"):
 # register/unregister/list/dump/count a store from the command line.
 # tests/library_e2e.sh seeds and inspects the store around real app runs
